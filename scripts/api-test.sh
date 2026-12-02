@@ -1,0 +1,749 @@
+#!/usr/bin/env bash
+# 真实 API 测试：启动实际二进制，通过 HTTP 覆盖管理页、运行期设置、分析补跑、
+# 扫描、查询、筛选、分页、图片条件请求、SSE、错误码与方法不允许。
+# 任何断言失败都以非 0 退出。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+PORT=${PORT:-18091}
+BASE="http://127.0.0.1:$PORT"
+ADMIN="a-token"
+READ="r-token"
+SERVICE_TZ=${SERVICE_TZ:-UTC}
+TMP=$(mktemp -d)
+BODY=""
+STATUS=""
+PID=""
+export TZ="$SERVICE_TZ"
+
+fail() {
+  echo "FAIL: $*" >&2
+  if [ -f "$TMP/server.log" ]; then
+    echo "--- server log ---" >&2
+    tail -50 "$TMP/server.log" >&2
+  fi
+  exit 1
+}
+
+expect_status() {
+  [ "$STATUS" = "$1" ] || fail "$2: HTTP $STATUS, want $1; body=$BODY"
+}
+
+expect_code() {
+  case "$BODY" in
+    *"\"code\":$1"*) ;;
+    *) fail "$2: code != $1; body=$BODY" ;;
+  esac
+}
+
+expect_contains() {
+  case "$BODY" in
+    *"$1"*) ;;
+    *) fail "$2: missing '$1'; body=$BODY" ;;
+  esac
+}
+
+expect_not_contains() {
+  case "$BODY" in
+    *"$1"*) fail "$2: unexpected '$1'; body=$BODY" ;;
+  esac
+}
+
+header_value() {
+  local file=$1 name=$2
+  tr -d '\r' < "$file" | awk -v wanted="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" '
+    tolower($1) == wanted ":" {
+      sub(/^[^:]*:[[:space:]]*/, "")
+      print
+      exit
+    }'
+}
+
+request() {
+  local method=$1 path=$2 token=${3:-} payload=${4:-} ctype=${5:-application/json}
+  local args=(-sS -X "$method" -o "$TMP/body" -w '%{http_code}')
+  if [ -n "$token" ]; then
+    args+=(-H "Authorization: Bearer $token")
+  fi
+  if [ -n "$payload" ]; then
+    args+=(-H "Content-Type: $ctype" -d "$payload")
+  fi
+  STATUS=$(curl "${args[@]}" "$BASE$path")
+  BODY=$(cat "$TMP/body")
+}
+
+request_file() {
+  local method=$1 path=$2 token=$3 ctype=$4 file=$5
+  local args=(-sS -X "$method" -o "$TMP/body" -w '%{http_code}')
+  if [ -n "$token" ]; then
+    args+=(-H "Authorization: Bearer $token")
+  fi
+  args+=(-H "Content-Type: $ctype" --data-binary "@$file")
+  STATUS=$(curl "${args[@]}" "$BASE$path")
+  BODY=$(cat "$TMP/body")
+}
+
+item_count() {
+  printf '%s' "$1" | grep -o '"metadata_status"' | wc -l | tr -d ' '
+}
+
+start_scan() {
+  local payload=${1:-'{}'}
+  request POST /api/v1/scan "$ADMIN" "$payload"
+  expect_status 200 "scan start"
+  expect_code 0 "scan start"
+  TASK_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  [ -n "$TASK_ID" ] || fail "scan task id missing: $BODY"
+}
+
+wait_scan() {
+  local attempt
+  for attempt in $(seq 1 200); do
+    request GET "/api/v1/scan/$TASK_ID" "$READ"
+    expect_status 200 "scan status"
+    case "$BODY" in
+      *'"status":"succeeded"'*) return 0 ;;
+      *'"status":"failed"'*) fail "scan failed: $BODY" ;;
+    esac
+    sleep 0.05
+  done
+  fail "scan timed out: $BODY"
+}
+
+wait_scan_failed() {
+  local attempt
+  for attempt in $(seq 1 200); do
+    request GET "/api/v1/scan/$TASK_ID" "$READ"
+    expect_status 200 "scan status"
+    case "$BODY" in
+      *'"status":"failed"'*)
+        expect_contains '"code":1303' "failed scan code"
+        return 0
+        ;;
+      *'"status":"succeeded"'*) fail "scan should have failed: $BODY" ;;
+    esac
+    sleep 0.05
+  done
+  fail "failed scan timed out: $BODY"
+}
+
+if command -v lsof >/dev/null 2>&1 && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  fail "port $PORT is already in use (set PORT=... to override)"
+fi
+
+mkdir -p "$TMP/media/ABC-123" "$TMP/media/DEF-456" "$TMP/empty" "$TMP/data"
+printf 'video-bytes' > "$TMP/media/ABC-123/ABC-123.mkv"
+cat > "$TMP/media/ABC-123/ABC-123.nfo" <<'NFO'
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<movie>
+  <title>ABC-123 API 测试</title>
+  <plot>简介</plot>
+  <year>2025</year>
+  <runtime>100</runtime>
+  <studio>API Studio</studio>
+  <genre>Drama</genre>
+  <tag>api-tag</tag>
+  <actor><name>API Actor</name><role>Lead</role><order>0</order></actor>
+</movie>
+NFO
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' \
+  | base64 -d > "$TMP/media/ABC-123/poster.png"
+
+printf 'video-bytes-2' > "$TMP/media/DEF-456/DEF-456.mkv"
+cat > "$TMP/media/DEF-456/DEF-456.nfo" <<'NFO'
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<movie>
+  <title>DEF-456 待补刮</title>
+  <year>2024</year>
+  <actor><name>Second Actor</name></actor>
+</movie>
+NFO
+
+cat > "$TMP/config.json" <<CFG
+{
+  "listen": "127.0.0.1:$PORT",
+  "data_dir": "$TMP/data",
+  "tokens": {"read": "$READ", "admin": "$ADMIN"},
+  "libraries": [
+    {"id": "lib", "name": "API", "roots": ["$TMP/media"]},
+    {"id": "empty", "name": "Empty", "roots": ["$TMP/empty"]}
+  ],
+  "sidecar": {"primary": "nfo", "emit": ["nfo"]},
+  "scan": {"workers": 2},
+  "analysis": {
+    "auto_new": false,
+    "backfill_on_start": false,
+    "workers": 1,
+    "ffmpeg": "$TMP/no-ffmpeg",
+    "ffprobe": "$TMP/no-ffprobe"
+  }
+}
+CFG
+
+cat > "$TMP/settings.json" <<JSON
+{
+  "analysis": {
+    "auto_new": false,
+    "backfill_on_start": false,
+    "workers": 2,
+    "frames": 6,
+    "width": 72,
+    "height": 72,
+    "timeout_seconds": 30
+  },
+  "similarity": {
+    "visual": 0.125,
+    "rhythm": 0.125,
+    "audio": 0.125,
+    "tag": 0.125,
+    "genre": 0.125,
+    "cast": 0.125,
+    "series_studio": 0.125,
+    "quality": 0.125
+  },
+  "schedules": {
+    "scan": {
+      "enabled": false,
+      "mode": "daily",
+      "interval_minutes": 1440,
+      "daily_time": "03:00"
+    },
+    "analysis": {
+      "enabled": false,
+      "mode": "interval",
+      "interval_minutes": 60,
+      "daily_time": "04:00"
+    }
+  }
+}
+JSON
+sed 's/"mode": "interval"/"mode": "hourly"/' \
+  "$TMP/settings.json" > "$TMP/settings-invalid-mode.json"
+
+go build -o "$TMP/vfast" ./cmd/vfast
+
+start_server() {
+  "$TMP/vfast" -config "$TMP/config.json" -log-level error > "$TMP/server.log" 2>&1 &
+  PID=$!
+  local attempt
+  for attempt in $(seq 1 100); do
+    if curl -sf "$BASE/health" >/dev/null; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  fail "server did not become ready"
+}
+
+stop_server() {
+  if [ -n "${PID:-}" ]; then
+    kill "$PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+    PID=""
+  fi
+}
+
+trap stop_server EXIT
+start_server
+
+# 健康检查与认证
+request GET /health
+expect_status 200 health
+expect_code 0 health
+expect_contains '"message":"ok"' health
+curl -sS -D "$TMP/health.headers" -o /dev/null -H 'X-Request-ID: interface-test' "$BASE/health"
+REQUEST_ID=$(tr -d '\r' < "$TMP/health.headers" | awk 'tolower($1)=="x-request-id:"{print $2}')
+[ "$REQUEST_ID" = "interface-test" ] || fail "request id echo: $REQUEST_ID"
+request GET /api/v1/items
+expect_status 401 "missing token"
+expect_code 1100 "missing token"
+request GET /api/v1/items wrong-token
+expect_status 401 "invalid token"
+expect_code 1101 "invalid token"
+request POST /api/v1/scan "$READ" '{}'
+expect_status 403 "read token cannot administer"
+expect_code 1103 "read token cannot administer"
+request GET /api/v1/items "$ADMIN"
+expect_status 200 "admin can read"
+expect_code 0 "admin can read"
+request GET '/api/v1/items?api_key=r-token'
+expect_status 200 "query api key"
+expect_code 0 "query api key"
+
+# 内嵌管理页：公共静态壳，不携带任何令牌，并带安全响应头
+ADMIN_PAGE_STATUS=$(curl -sS -D "$TMP/admin.headers" -o "$TMP/admin.html" -w '%{http_code}' "$BASE/admin")
+[ "$ADMIN_PAGE_STATUS" = 200 ] || fail "admin page HTTP $ADMIN_PAGE_STATUS"
+[ "$(header_value "$TMP/admin.headers" Content-Type)" = "text/html; charset=utf-8" ] \
+  || fail "admin content type: $(header_value "$TMP/admin.headers" Content-Type)"
+[ "$(header_value "$TMP/admin.headers" Cache-Control)" = "no-store" ] || fail "admin cache control"
+[ "$(header_value "$TMP/admin.headers" X-Content-Type-Options)" = "nosniff" ] || fail "admin nosniff"
+[ "$(header_value "$TMP/admin.headers" X-Frame-Options)" = "DENY" ] || fail "admin frame policy"
+case "$(header_value "$TMP/admin.headers" Content-Security-Policy)" in
+  *"default-src 'self'"*) ;;
+  *) fail "admin content security policy missing" ;;
+esac
+grep -Fq '<!doctype html>' "$TMP/admin.html" || fail "admin html shell missing"
+grep -Fq '<title>vfast · 配置</title>' "$TMP/admin.html" || fail "admin title missing"
+grep -Fq 'id="token"' "$TMP/admin.html" || fail "admin token field missing"
+if grep -Fq "$ADMIN" "$TMP/admin.html" || grep -Fq "$READ" "$TMP/admin.html"; then
+  fail "admin static shell must not embed credentials"
+fi
+request GET /admin/
+expect_status 200 "admin page trailing slash"
+expect_contains '<!doctype html>' "admin page trailing slash"
+
+# 访问令牌：管理员签发、只读令牌认证、列表不泄露明文、吊销立即生效
+request GET /api/v1/tokens
+expect_status 401 "tokens missing token"
+expect_code 1100 "tokens missing token"
+request GET /api/v1/tokens "$READ"
+expect_status 403 "tokens read token"
+expect_code 1103 "tokens read token"
+request GET "/api/v1/tokens?api_key=$ADMIN"
+expect_status 401 "tokens query admin token"
+expect_code 1100 "tokens query admin token"
+request POST /api/v1/tokens "$READ" '{"name":"read-only","role":"read"}'
+expect_status 403 "tokens create read token"
+expect_code 1103 "tokens create read token"
+request POST /api/v1/tokens "$ADMIN" '{"name":" ","role":"read"}'
+expect_status 400 "tokens invalid name"
+expect_code 1001 "tokens invalid name"
+request POST /api/v1/tokens "$ADMIN" '{"name":"bad","role":"owner"}'
+expect_status 400 "tokens invalid role"
+expect_code 1001 "tokens invalid role"
+request POST /api/v1/tokens "$ADMIN" not-json
+expect_status 400 "tokens invalid body"
+expect_code 1003 "tokens invalid body"
+request POST /api/v1/tokens "$ADMIN" '{"name":"API 测试","role":"read"}'
+expect_status 200 "tokens create"
+expect_code 0 "tokens create"
+expect_contains '"item":' "tokens create item"
+expect_contains '"role":"read"' "tokens create role"
+expect_contains '"token":"vfast_' "tokens create secret"
+TOKEN_SECRET=$(printf '%s' "$BODY" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+TOKEN_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([0-9a-f][0-9a-f]*\)".*/\1/p')
+[ -n "$TOKEN_SECRET" ] || fail "generated token secret missing: $BODY"
+[ -n "$TOKEN_ID" ] || fail "generated token id missing: $BODY"
+request GET /api/v1/items "$TOKEN_SECRET"
+expect_status 200 "generated read token"
+expect_code 0 "generated read token"
+request POST /api/v1/scan "$TOKEN_SECRET" '{}'
+expect_status 403 "generated read token cannot administer"
+expect_code 1103 "generated read token cannot administer"
+request GET /api/v1/tokens "$ADMIN"
+expect_status 200 "tokens list"
+expect_code 0 "tokens list"
+expect_contains "$TOKEN_ID" "tokens list id"
+expect_contains 'API 测试' "tokens list name"
+expect_contains '"token_prefix":"vfast_' "tokens list prefix"
+expect_not_contains "$TOKEN_SECRET" "tokens list secret"
+
+# 设置与分析补跑的管理端点只接受管理员 Bearer，不接受 ?api_key=
+request GET /api/v1/settings
+expect_status 401 "settings missing token"
+expect_code 1100 "settings missing token"
+request GET /api/v1/settings "$READ"
+expect_status 403 "settings read token"
+expect_code 1103 "settings read token"
+request GET "/api/v1/settings?api_key=$ADMIN"
+expect_status 401 "settings query admin token"
+expect_code 1100 "settings query admin token"
+request GET "/api/v1/settings?api_key=$READ"
+expect_status 401 "settings query read token"
+expect_code 1100 "settings query read token"
+
+request GET /api/v1/settings "$ADMIN"
+expect_status 200 "settings get"
+expect_code 0 "settings get"
+for field in analysis similarity schedules runtime default_similarity timezone; do
+  expect_contains "\"$field\":" "settings get field $field"
+done
+for field in auto_new backfill_on_start workers frames width height timeout_seconds; do
+  expect_contains "\"$field\":" "settings analysis field $field"
+done
+for field in visual rhythm audio tag genre cast series_studio quality; do
+  expect_contains "\"$field\":" "settings similarity field $field"
+done
+for field in items analyzed feature_total feature_ok feature_failed pending; do
+  expect_contains "\"$field\":" "settings runtime field $field"
+done
+expect_contains '"mode":"daily"' "settings schedule daily mode"
+expect_contains '"interval_minutes":' "settings schedule interval"
+expect_contains '"daily_time":"' "settings schedule daily time"
+TIMEZONE=$(printf '%s' "$BODY" | sed -n 's/.*"timezone":"\([^"]*\)".*/\1/p')
+[ -n "$TIMEZONE" ] || fail "settings timezone missing: $BODY"
+case "$TIMEZONE" in
+  *"$SERVICE_TZ"*) ;;
+  *) fail "settings timezone '$TIMEZONE' does not identify $SERVICE_TZ" ;;
+esac
+[ "$(printf '%s' "$BODY" | grep -o '"schedules":' | wc -l | tr -d ' ')" -ge 2 ] \
+  || fail "settings payload must contain settings schedules and runtime schedules: $BODY"
+
+request_file PUT /api/v1/settings "$READ" application/json "$TMP/settings.json"
+expect_status 403 "settings put read token"
+expect_code 1103 "settings put read token"
+request_file PUT "/api/v1/settings?api_key=$ADMIN" "" application/json "$TMP/settings.json"
+expect_status 401 "settings put query admin token"
+expect_code 1100 "settings put query admin token"
+request PUT /api/v1/settings "$ADMIN" not-json
+expect_status 400 "settings invalid body"
+expect_code 1003 "settings invalid body"
+request_file PUT /api/v1/settings "$ADMIN" application/json "$TMP/settings-invalid-mode.json"
+expect_status 400 "settings invalid mode"
+expect_code 1001 "settings invalid mode"
+[ ! -f "$TMP/data/settings.json" ] || fail "invalid settings must not persist"
+
+request POST /api/v1/analysis/backfill
+expect_status 401 "backfill missing token"
+expect_code 1100 "backfill missing token"
+request POST /api/v1/analysis/backfill "$READ" '{}'
+expect_status 403 "backfill read token"
+expect_code 1103 "backfill read token"
+request POST "/api/v1/analysis/backfill?api_key=$ADMIN" "" '{}'
+expect_status 401 "backfill query admin token"
+expect_code 1100 "backfill query admin token"
+request POST /api/v1/analysis/backfill "$ADMIN" '{}'
+expect_status 200 "backfill empty database"
+expect_code 0 "backfill empty database"
+expect_contains '"queued":0' "backfill empty database"
+
+request_file PUT /api/v1/settings "$ADMIN" application/json "$TMP/settings.json"
+expect_status 200 "settings put"
+expect_code 0 "settings put"
+expect_contains '"auto_new":false' "settings put auto_new"
+expect_contains '"workers":2' "settings put workers"
+expect_contains '"frames":6' "settings put frames"
+expect_contains '"width":72' "settings put width"
+expect_contains '"height":72' "settings put height"
+expect_contains '"timeout_seconds":30' "settings put timeout"
+for field in visual rhythm audio tag genre cast series_studio quality; do
+  expect_contains "\"$field\":0.125" "settings put weight $field"
+done
+expect_contains '"mode":"daily"' "settings put daily schedule"
+expect_contains '"mode":"interval"' "settings put interval schedule"
+expect_contains '"default_similarity":' "settings put default similarity"
+TIMEZONE=$(printf '%s' "$BODY" | sed -n 's/.*"timezone":"\([^"]*\)".*/\1/p')
+case "$TIMEZONE" in
+  *"$SERVICE_TZ"*) ;;
+  *) fail "settings put timezone '$TIMEZONE' does not identify $SERVICE_TZ" ;;
+esac
+
+[ -f "$TMP/data/settings.json" ] || fail "settings.json was not persisted"
+grep -q '"auto_new": false' "$TMP/data/settings.json" || fail "persisted auto_new"
+grep -q '"workers": 2' "$TMP/data/settings.json" || fail "persisted workers"
+grep -q '"frames": 6' "$TMP/data/settings.json" || fail "persisted frames"
+grep -q '"mode": "interval"' "$TMP/data/settings.json" || fail "persisted schedule mode"
+if stat -f '%Lp' "$TMP/data/settings.json" >/dev/null 2>&1; then
+  [ "$(stat -f '%Lp' "$TMP/data/settings.json")" = 600 ] || fail "settings.json permissions"
+else
+  [ "$(stat -c '%a' "$TMP/data/settings.json")" = 600 ] || fail "settings.json permissions"
+fi
+
+# workers 数量按启动时设置生效；重启后仍从 data_dir/settings.json 加载
+stop_server
+start_server
+request GET /api/v1/settings "$ADMIN"
+expect_status 200 "settings after restart"
+expect_code 0 "settings after restart"
+expect_contains '"auto_new":false' "settings restart auto_new"
+expect_contains '"workers":2' "settings restart workers"
+expect_contains '"frames":6' "settings restart frames"
+expect_contains '"mode":"interval"' "settings restart schedule"
+request GET /api/v1/items "$TOKEN_SECRET"
+expect_status 200 "generated token after restart"
+expect_code 0 "generated token after restart"
+
+# 请求体契约：Content-Type 与大小限制
+request POST /api/v1/scan "$ADMIN" '{}' 'text/plain'
+expect_status 415 "unsupported content type"
+expect_code 1004 "unsupported content type"
+head -c 1100000 /dev/zero | tr '\0' 'a' > "$TMP/pad.txt"
+{ printf '{"pad":"'; cat "$TMP/pad.txt"; printf '"}'; } > "$TMP/big.json"
+request_file POST /api/v1/scan "$ADMIN" application/json "$TMP/big.json"
+expect_status 413 "oversized body"
+expect_code 1005 "oversized body"
+
+# 扫描与错误分支
+request POST /api/v1/scan "$ADMIN" not-json
+expect_status 400 "invalid scan body"
+expect_code 1003 "invalid scan body"
+request POST /api/v1/scan "$ADMIN" '{"library":"missing"}'
+expect_status 404 "missing scan library"
+expect_code 1700 "missing scan library"
+start_scan '{}'
+wait_scan
+expect_contains '"added":2' "initial scan added"
+expect_contains '"code":0' "initial scan"
+
+# 补跑返回的是持久化入队数；分析后台可继续失败/重试，不依赖 ffmpeg 成功
+request POST /api/v1/analysis/backfill "$ADMIN" '{}'
+expect_status 200 "analysis backfill"
+expect_code 0 "analysis backfill"
+BACKFILL_QUEUED=$(printf '%s' "$BODY" | sed -n 's/.*"queued":\([0-9][0-9]*\).*/\1/p')
+[ "$BACKFILL_QUEUED" = 2 ] || fail "backfill queued = '$BACKFILL_QUEUED', want 2; body=$BODY"
+request GET /api/v1/analysis/status "$READ"
+expect_status 200 "analysis backfill persisted"
+expect_code 0 "analysis backfill persisted"
+expect_contains '"pending":2' "analysis backfill persisted"
+
+# 多库：查询维度、空库扫描、单库扫描别名
+request GET /api/v1/libraries "$READ"
+expect_code 0 libraries
+expect_contains '"id":"empty"' libraries
+expect_contains '"items":0' libraries
+request GET '/api/v1/items?limit=10&library=empty' "$READ"
+expect_code 0 empty-library-filter
+[ "$(item_count "$BODY")" = 0 ] || fail "empty library filter: $BODY"
+request GET /api/v1/libraries/empty/stats "$READ"
+expect_code 0 empty-library-stats
+expect_contains '"movies":0' empty-library-stats
+start_scan '{"library":"empty"}'
+wait_scan
+expect_contains '"status":"succeeded"' empty-library-scan
+expect_contains '"total":0' empty-library-scan
+start_scan '{"library_id":"lib"}'
+wait_scan
+expect_contains '"skipped":2' library-alias-scan
+
+# 条目、完整性、聚合
+request GET '/api/v1/items?limit=10&with_total=true' "$READ"
+expect_status 200 items
+expect_code 0 items
+expect_contains '"total":2' items
+[ "$(item_count "$BODY")" = 2 ] || fail "items count: $BODY"
+ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ -n "$ITEM_ID" ] || fail "item id missing: $BODY"
+
+request GET "/api/v1/items/$ITEM_ID" "$READ"
+expect_code 0 "item detail"
+expect_contains '"metadata_status":"complete"' "item detail"
+request GET "/api/v1/items/$ITEM_ID/related" "$READ"
+expect_code 0 "item related"
+request GET "/api/v1/items/$ITEM_ID/similar?limit=10" "$READ"
+expect_status 200 "item similar"
+expect_code 0 "item similar"
+expect_contains '"items"' "item similar"
+request GET "/api/v1/items/$ITEM_ID/similar?limit=x" "$READ"
+expect_status 400 "similar bad limit"
+expect_code 1001 "similar bad limit"
+request GET /api/v1/items/missing/similar "$READ"
+expect_status 404 "similar missing item"
+expect_code 1200 "similar missing item"
+request GET /api/v1/analysis/status "$READ"
+expect_status 200 "analysis status"
+expect_code 0 "analysis status"
+expect_contains '"enabled":true' "analysis status"
+expect_contains '"feature_version":1' "analysis status"
+request GET /api/v1/items/missing "$READ"
+expect_status 404 "missing item"
+expect_code 1200 "missing item"
+
+request GET /api/v1/incomplete "$READ"
+expect_code 0 incomplete
+[ "$(item_count "$BODY")" = 1 ] || fail "incomplete should contain 1 item: $BODY"
+expect_contains '"metadata_status":"incomplete"' incomplete
+
+request GET '/api/v1/changes?since=0' "$READ"
+expect_code 0 changes
+expect_contains "$ITEM_ID" changes
+
+for kind in genres tags studios years; do
+  request GET "/api/v1/$kind" "$READ"
+  expect_code 0 "$kind"
+  expect_contains '"items"' "$kind"
+done
+request GET /api/v1/studios "$READ"
+expect_contains 'API Studio' studios
+
+# 筛选
+while IFS='|' read -r query expected; do
+  request GET "/api/v1/items?limit=10&$query" "$READ"
+  expect_code 0 "filter $query"
+  [ "$(item_count "$BODY")" = "$expected" ] || fail "filter $query count: $BODY"
+done <<'EOF'
+library=lib|2
+type=Movie|2
+type=Series|0
+year=2025|1
+year=2024|1
+genre=Drama|1
+studio=API%20Studio|1
+tag=api-tag|1
+tag=missing|0
+q=API-123|0
+q=DEF-456|1
+sort=year&order=desc|2
+EOF
+request GET '/api/v1/items?limit=abc' "$READ"
+expect_status 400 "bad limit"
+expect_code 1001 "bad limit"
+request GET '/api/v1/items?year=x' "$READ"
+expect_status 400 "bad year"
+expect_code 1001 "bad year"
+request GET '/api/v1/items?year=10000' "$READ"
+expect_status 400 "out of range year"
+expect_code 1002 "out of range year"
+request GET '/api/v1/items?type=Bogus' "$READ"
+expect_status 400 "bad type"
+expect_code 1001 "bad type"
+request GET '/api/v1/items?limit=10' "$READ"
+expect_code 0 "items without total"
+expect_not_contains '"total"' "items without total"
+
+# 游标分页
+request GET '/api/v1/items?limit=1' "$READ"
+expect_code 0 "page one"
+CURSOR=$(printf '%s' "$BODY" | sed -n 's/.*"next_cursor":"\([^"]*\)".*/\1/p')
+[ -n "$CURSOR" ] || fail "next_cursor missing: $BODY"
+FIRST_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+CURSOR_URL=$(printf '%s' "$CURSOR" | tr '+/' '-_' | sed 's/=/%3D/g')
+request GET "/api/v1/items?limit=1&cursor=$CURSOR_URL" "$READ"
+expect_code 0 "page two"
+SECOND_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ -n "$SECOND_ID" ] && [ "$FIRST_ID" != "$SECOND_ID" ] || fail "cursor paging duplicated: $BODY"
+request GET '/api/v1/items?cursor=bad' "$READ"
+expect_status 400 "invalid cursor"
+expect_code 1006 "invalid cursor"
+
+# 索引重建/重扫后旧游标仍应可用
+start_scan '{}'
+wait_scan
+expect_contains '"skipped":2' "rescan before cursor reuse"
+request GET "/api/v1/items?limit=1&cursor=$CURSOR_URL" "$READ"
+expect_code 0 "cursor after rescan"
+CURSOR_REUSE_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ "$CURSOR_REUSE_ID" = "$SECOND_ID" ] || fail "cursor changed after rescan: $CURSOR_REUSE_ID != $SECOND_ID"
+
+# 人物
+request GET '/api/v1/people?limit=10' "$READ"
+expect_code 0 people
+[ "$(printf '%s' "$BODY" | grep -o '"total":2' | wc -l | tr -d ' ')" = 1 ] || fail "people total: $BODY"
+PERSON_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ -n "$PERSON_ID" ] || fail "person id missing: $BODY"
+request GET "/api/v1/people/$PERSON_ID" "$READ"
+expect_code 0 person
+request GET "/api/v1/people/$PERSON_ID/items" "$READ"
+expect_code 0 person-items
+request GET "/api/v1/people/$PERSON_ID/related" "$READ"
+expect_code 0 person-related
+request GET /api/v1/people/missing "$READ"
+expect_status 404 "missing person"
+expect_code 1200 "missing person"
+request GET "/api/v1/people/$PERSON_ID/images/Primary" "$READ"
+expect_status 404 "person image missing"
+expect_code 1200 "person image missing"
+request GET /api/v1/people/missing/images/Primary "$READ"
+expect_status 404 "missing person image"
+expect_code 1200 "missing person image"
+request GET "/api/v1/people?q=API" "$READ"
+expect_code 0 person-search
+expect_contains '"total":1' person-search
+request GET "/api/v1/items?limit=10&person_id=$PERSON_ID" "$READ"
+expect_code 0 person-id-alias
+[ "$(item_count "$BODY")" = 1 ] || fail "person_id filter: $BODY"
+
+request GET '/api/v1/items?limit=10&person=missing' "$READ"
+[ "$(item_count "$BODY")" = 0 ] || fail "missing person filter: $BODY"
+
+# 库、状态
+request GET /api/v1/libraries "$READ"
+expect_code 0 libraries
+expect_contains '"items":2' libraries
+request GET /api/v1/libraries/lib/stats "$READ"
+expect_code 0 library-stats
+expect_contains '"movies":2' library-stats
+request GET /api/v1/status "$READ"
+expect_code 0 status
+expect_contains '"items":2' status
+
+# 图片与条件请求
+IMAGE_URL="$BASE/api/v1/items/$ITEM_ID/images/Primary?api_key=$READ"
+IMAGE_STATUS=$(curl -sS -o "$TMP/image.out" -w '%{http_code}' "$IMAGE_URL")
+[ "$IMAGE_STATUS" = 200 ] || fail "image HTTP $IMAGE_STATUS"
+[ "$(wc -c < "$TMP/image.out" | tr -d ' ')" -gt 0 ] || fail "image body empty"
+curl -sS -D "$TMP/image.headers" -o /dev/null "$IMAGE_URL"
+ETAG=$(tr -d '\r' < "$TMP/image.headers" | awk 'tolower($1)=="etag:"{print $2}')
+[ -n "$ETAG" ] || fail "image etag missing"
+IMAGE_CT=$(tr -d '\r' < "$TMP/image.headers" | awk 'tolower($1)=="content-type:"{print $2}')
+case "$IMAGE_CT" in
+  image/png*) ;;
+  *) fail "image content type: $IMAGE_CT" ;;
+esac
+IMAGE_304=$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: $ETAG" "$IMAGE_URL")
+[ "$IMAGE_304" = 304 ] || fail "image conditional HTTP $IMAGE_304"
+IMAGE_BAD=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/v1/items/$ITEM_ID/images/Primary?api_key=$READ&index=x")
+[ "$IMAGE_BAD" = 400 ] || fail "image bad index HTTP $IMAGE_BAD"
+IMAGE_NEG=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/v1/items/$ITEM_ID/images/Primary?api_key=$READ&index=-1")
+[ "$IMAGE_NEG" = 400 ] || fail "image negative index HTTP $IMAGE_NEG"
+IMAGE_UNKNOWN=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/v1/items/$ITEM_ID/images/Nope?api_key=$READ")
+[ "$IMAGE_UNKNOWN" = 404 ] || fail "image unknown type HTTP $IMAGE_UNKNOWN"
+RANGE_STATUS=$(curl -sS -H 'Range: bytes=0-1' -o "$TMP/range.out" -w '%{http_code}' "$IMAGE_URL")
+[ "$RANGE_STATUS" = 206 ] || fail "image range HTTP $RANGE_STATUS"
+[ "$(wc -c < "$TMP/range.out" | tr -d ' ')" = 2 ] || fail "image range length"
+
+# SSE：先建立连接，再触发扫描，读取事件流
+curl -sN --max-time 3 "$BASE/api/v1/events?api_key=$READ" > "$TMP/events.txt" &
+SSE_PID=$!
+sleep 0.3
+start_scan '{}'
+wait_scan
+wait "$SSE_PID" 2>/dev/null || true
+grep -q 'event: scan' "$TMP/events.txt" || fail "SSE scan event missing: $(cat "$TMP/events.txt")"
+curl -sN --max-time 1 -H 'Last-Event-ID: 0' "$BASE/api/v1/events?api_key=$READ" > "$TMP/replay.txt" || true
+grep -q 'event: scan' "$TMP/replay.txt" || fail "SSE replay missing: $(cat "$TMP/replay.txt")"
+
+# 重扫应全部跳过
+start_scan '{}'
+wait_scan
+expect_contains '"skipped":2' "rescan skipped"
+
+# 根目录不可访问：扫描任务失败，且不得清空已有条目
+mv "$TMP/media" "$TMP/media-offline"
+start_scan '{}'
+wait_scan_failed
+expect_contains '"status":"failed"' "failed scan task"
+request GET '/api/v1/items?limit=10' "$READ"
+[ "$(item_count "$BODY")" = 2 ] || fail "failed scan should not remove items: $BODY"
+mv "$TMP/media-offline" "$TMP/media"
+start_scan '{}'
+wait_scan
+expect_contains '"skipped":2' "recovery scan"
+
+# 删除媒体文件后扫描应同步移除条目
+mv "$TMP/media/DEF-456/DEF-456.mkv" "$TMP/removed.mkv"
+start_scan '{}'
+wait_scan
+expect_contains '"removed":1' "removal scan"
+request GET '/api/v1/items?limit=10' "$READ"
+[ "$(item_count "$BODY")" = 1 ] || fail "item not removed: $BODY"
+
+# 契约错误分支
+request POST /api/v1/items "$ADMIN"
+expect_status 405 "method not allowed"
+expect_code 1008 "method not allowed"
+request POST "/api/v1/items/$ITEM_ID/similar" "$ADMIN"
+expect_status 405 "similar method not allowed"
+expect_code 1008 "similar method not allowed"
+request GET /api/v1/openapi.json "$READ"
+expect_status 501 "openapi"
+expect_code 1904 "openapi"
+request GET /no/such/route "$READ"
+expect_status 404 "unknown route"
+expect_code 1200 "unknown route"
+request GET /api/v1/scan/missing "$READ"
+expect_status 404 "missing task"
+expect_code 1300 "missing task"
+
+request DELETE "/api/v1/tokens/$TOKEN_ID" "$ADMIN"
+expect_status 200 "revoke generated token"
+expect_code 0 "revoke generated token"
+expect_contains '"revoked_at":' "revoke generated token timestamp"
+request GET /api/v1/items "$TOKEN_SECRET"
+expect_status 401 "revoked token"
+expect_code 1101 "revoked token"
+request DELETE "/api/v1/tokens/$TOKEN_ID" "$ADMIN"
+expect_status 200 "idempotent token revoke"
+expect_code 0 "idempotent token revoke"
+
+echo "API tests passed (port $PORT, admin page/settings/backfill/tokens, auth, 2 items, SSE, ETag, cursor)"

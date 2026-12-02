@@ -1,0 +1,34 @@
+{
+  "listen": "127.0.0.1:8090",
+  "data_dir": "./data",
+  "scan_on_start": false,
+  "tokens": {
+    "read": "dev-read-token",
+    "admin": "dev-admin-token"
+  },
+  "libraries": [
+    {
+      "id": "japan",
+      "name": "日本",
+      "roots": ["/volume1/media/japan"]
+    }
+  ],
+  "sidecar": {
+    "primary": "nfo",
+    "emit": ["nfo"]
+  },
+  "scan": {
+    "workers": 4
+  },
+  "analysis": {
+    "auto_new": true,
+    "backfill_on_start": false,
+    "workers": 1,
+    "frames": 8,
+    "width": 96,
+    "height": 96,
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "timeout_seconds": 120
+  }
+}

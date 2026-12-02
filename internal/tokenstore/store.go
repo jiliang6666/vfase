@@ -1,0 +1,279 @@
+// Package tokenstore 持久化并校验管理页面签发的随机 API 令牌。
+package tokenstore
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+)
+
+const (
+	// RoleRead 只能访问只读接口。
+	RoleRead = "read"
+	// RoleAdmin 可以访问只读和管理接口。
+	RoleAdmin = "admin"
+
+	tokenPrefix = "vfast_"
+	nameLimit   = 64
+)
+
+var (
+	// ErrNotFound 表示令牌不存在。
+	ErrNotFound = errors.New("token not found")
+	// ErrInvalidName 表示令牌名称不符合要求。
+	ErrInvalidName = errors.New("token name must be 1-64 characters")
+	// ErrInvalidRole 表示令牌权限不属于 read/admin。
+	ErrInvalidRole = errors.New("token role must be read or admin")
+)
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('read', 'admin')),
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_created ON auth_tokens(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_revoked ON auth_tokens(revoked_at);
+`
+
+// Token 是可对外展示的令牌元数据，不包含明文或哈希。
+type Token struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Role      string `json:"role"`
+	Prefix    string `json:"token_prefix"`
+	CreatedAt int64  `json:"created_at"`
+	RevokedAt int64  `json:"revoked_at,omitempty"`
+}
+
+// Issued 是创建令牌的结果；Secret 只应在创建响应中返回一次。
+type Issued struct {
+	Token  Token  `json:"item"`
+	Secret string `json:"token"`
+}
+
+// Store 是 users.db 中 auth_tokens 表的句柄。
+//
+// active 保存未吊销令牌的哈希到权限映射，让每次 API 认证只需内存查找。
+type Store struct {
+	db      *sql.DB
+	writeMu sync.Mutex
+	mu      sync.RWMutex
+	active  map[string]string
+}
+
+// Open 打开（必要时创建）users.db。
+func Open(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create users dir: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open users: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping users: %w", err)
+	}
+	return &Store{db: db, active: make(map[string]string)}, nil
+}
+
+// Close 关闭底层连接。
+func (s *Store) Close() error { return s.db.Close() }
+
+// Migrate 建立或升级认证表结构。
+func (s *Store) Migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
+		return fmt.Errorf("migrate tokens: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?)`,
+		time.Now().Unix()); err != nil {
+		return fmt.Errorf("record token migration: %w", err)
+	}
+	return nil
+}
+
+// Load 把所有未吊销令牌载入内存；服务启动和写入后调用。
+func (s *Store) Load(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT token_hash, role FROM auth_tokens WHERE revoked_at IS NULL`)
+	if err != nil {
+		return fmt.Errorf("load tokens: %w", err)
+	}
+	defer rows.Close()
+	active := make(map[string]string)
+	for rows.Next() {
+		var hash, role string
+		if err := rows.Scan(&hash, &role); err != nil {
+			return fmt.Errorf("scan token: %w", err)
+		}
+		active[hash] = role
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate tokens: %w", err)
+	}
+	s.mu.Lock()
+	s.active = active
+	s.mu.Unlock()
+	return nil
+}
+
+// Authenticate 返回令牌对应的权限；明文不会写入数据库。
+func (s *Store) Authenticate(token string) (string, bool) {
+	if token == "" {
+		return "", false
+	}
+	hash := hashToken(token)
+	s.mu.RLock()
+	role, ok := s.active[hash]
+	s.mu.RUnlock()
+	return role, ok
+}
+
+// List 返回全部令牌元数据，包括已吊销记录。
+func (s *Store) List(ctx context.Context) ([]Token, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, name, role, token_prefix, created_at, COALESCE(revoked_at, 0)
+FROM auth_tokens
+ORDER BY created_at DESC, id`)
+	if err != nil {
+		return nil, fmt.Errorf("list tokens: %w", err)
+	}
+	defer rows.Close()
+	items := make([]Token, 0)
+	for rows.Next() {
+		var item Token
+		if err := rows.Scan(&item.ID, &item.Name, &item.Role, &item.Prefix, &item.CreatedAt, &item.RevokedAt); err != nil {
+			return nil, fmt.Errorf("scan token list: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate token list: %w", err)
+	}
+	return items, nil
+}
+
+// Create 生成 256 位随机令牌，只保存 SHA-256 哈希，并返回一次明文。
+func (s *Store) Create(ctx context.Context, name, role string) (Issued, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > nameLimit {
+		return Issued{}, ErrInvalidName
+	}
+	if role != RoleRead && role != RoleAdmin {
+		return Issued{}, ErrInvalidRole
+	}
+	secret, err := randomToken()
+	if err != nil {
+		return Issued{}, err
+	}
+	id, err := randomID()
+	if err != nil {
+		return Issued{}, err
+	}
+	now := time.Now().Unix()
+	item := Token{
+		ID:        id,
+		Name:      name,
+		Role:      role,
+		Prefix:    preview(secret),
+		CreatedAt: now,
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO auth_tokens(id, name, role, token_hash, token_prefix, created_at)
+VALUES(?,?,?,?,?,?)`,
+		item.ID, item.Name, item.Role, hashToken(secret), item.Prefix, item.CreatedAt); err != nil {
+		return Issued{}, fmt.Errorf("insert token: %w", err)
+	}
+	if err := s.Load(ctx); err != nil {
+		return Issued{}, err
+	}
+	return Issued{Token: item, Secret: secret}, nil
+}
+
+// Revoke 吊销令牌并立即从内存认证表移除；重复吊销保持成功。
+func (s *Store) Revoke(ctx context.Context, id string) (Token, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var item Token
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, name, role, token_prefix, created_at, COALESCE(revoked_at, 0)
+FROM auth_tokens WHERE id = ?`, id).
+		Scan(&item.ID, &item.Name, &item.Role, &item.Prefix, &item.CreatedAt, &item.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Token{}, ErrNotFound
+	}
+	if err != nil {
+		return Token{}, fmt.Errorf("find token: %w", err)
+	}
+	now := time.Now().Unix()
+	if item.RevokedAt == 0 {
+		item.RevokedAt = now
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE auth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`,
+		now, id); err != nil {
+		return Token{}, fmt.Errorf("revoke token: %w", err)
+	}
+	if err := s.Load(ctx); err != nil {
+		return Token{}, err
+	}
+	return item, nil
+}
+
+func hashToken(token string) string {
+	hash := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(hash[:])
+}
+
+func randomToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate token: %w", err)
+	}
+	return tokenPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func randomID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate token id: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func preview(token string) string {
+	const length = 13
+	if len(token) <= length {
+		return token
+	}
+	return token[:length]
+}

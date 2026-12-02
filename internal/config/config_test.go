@@ -1,0 +1,152 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadAppliesDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, `{"tokens":{"admin":"secret"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Listen != "127.0.0.1:8090" || cfg.DataDir != "./data" {
+		t.Errorf("defaults = %+v", cfg)
+	}
+	if cfg.Sidecar.Primary != "nfo" || len(cfg.Sidecar.Emit) != 1 || cfg.Sidecar.Emit[0] != "nfo" {
+		t.Errorf("sidecar defaults = %+v", cfg.Sidecar)
+	}
+	if cfg.Scan.Workers != 4 {
+		t.Errorf("workers = %d", cfg.Scan.Workers)
+	}
+	if !cfg.Analysis.AutoNew || cfg.Analysis.BackfillOnStart ||
+		cfg.Analysis.Workers != 1 || cfg.Analysis.Frames != 8 ||
+		cfg.Analysis.Width != 96 || cfg.Analysis.Height != 96 ||
+		cfg.Analysis.FFmpeg != "ffmpeg" || cfg.Analysis.FFprobe != "ffprobe" {
+		t.Errorf("analysis defaults = %+v", cfg.Analysis)
+	}
+	if cfg.Tokens.Read != "secret" {
+		t.Errorf("read token should fall back to admin, got %q", cfg.Tokens.Read)
+	}
+}
+
+func TestLoadRejectsBadInput(t *testing.T) {
+	if _, err := Load(filepath.Join(t.TempDir(), "missing.json")); err == nil {
+		t.Fatal("missing file should fail")
+	}
+	if _, err := Load(writeConfig(t, `{`)); err == nil {
+		t.Fatal("invalid json should fail")
+	}
+}
+
+func TestValidate(t *testing.T) {
+	base := Config{
+		Tokens:  Tokens{Admin: "a"},
+		Sidecar: Sidecar{Primary: "nfo"},
+	}
+	valid := base
+	valid.Libraries = []Library{{ID: "lib-1", Roots: []string{"/volume1/a"}}}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"missing admin", func(c *Config) { c.Tokens.Admin = "" }, "tokens.admin"},
+		{"bad primary", func(c *Config) { c.Sidecar.Primary = "xml" }, "sidecar.primary"},
+		{"bad emit", func(c *Config) { c.Sidecar.Emit = []string{"yaml"} }, "sidecar.emit"},
+		{"empty library id", func(c *Config) { c.Libraries[0].ID = "" }, "library.id"},
+		{"bad library id", func(c *Config) { c.Libraries[0].ID = "bad id" }, "library.id"},
+		{"duplicate library", func(c *Config) { c.Libraries = append(c.Libraries, c.Libraries[0]) }, "重复"},
+		{"relative root", func(c *Config) { c.Libraries[0].Roots = []string{"media"} }, "绝对路径"},
+		{"bad analysis workers", func(c *Config) { c.Analysis.Workers = 17 }, "analysis.workers"},
+		{"bad analysis frames", func(c *Config) { c.Analysis.Frames = 1 }, "analysis.frames"},
+		{"bad analysis size", func(c *Config) { c.Analysis.Width = 8 }, "analysis.width/height"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			cfg.Libraries = append([]Library(nil), valid.Libraries...)
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want contains %q", err, tc.want)
+			}
+		})
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+}
+
+func TestNestedRoots(t *testing.T) {
+	cfg := Config{
+		Tokens:  Tokens{Admin: "a"},
+		Sidecar: Sidecar{Primary: "nfo"},
+		Libraries: []Library{
+			{ID: "a", Roots: []string{"/volume1/media"}},
+			{ID: "b", Roots: []string{"/volume1/media/sub"}},
+		},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("nested roots should fail")
+	}
+	cfg.Libraries = []Library{
+		{ID: "a", Roots: []string{"/volume1/media"}},
+		{ID: "b", Roots: []string{"/volume2/media"}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("sibling roots rejected: %v", err)
+	}
+}
+
+func TestLibraryEnabled(t *testing.T) {
+	if !(Library{}).IsEnabled() {
+		t.Fatal("default should be enabled")
+	}
+	disabled := false
+	if (Library{Enabled: &disabled}).IsEnabled() {
+		t.Fatal("explicit false should be disabled")
+	}
+	enabled := true
+	if !(Library{Enabled: &enabled}).IsEnabled() {
+		t.Fatal("explicit true should be enabled")
+	}
+}
+
+func TestWorkersDefault(t *testing.T) {
+	cfg := Config{Tokens: Tokens{Admin: "a"}, Sidecar: Sidecar{Primary: "json"}, Scan: Scan{Workers: -1}}
+	cfg.applyDefaults()
+	if cfg.Scan.Workers != 4 {
+		t.Fatalf("workers = %d", cfg.Scan.Workers)
+	}
+	if cfg.Sidecar.Emit[0] != "json" {
+		t.Fatalf("emit should default to primary, got %v", cfg.Sidecar.Emit)
+	}
+}
+
+func TestLoadValidationError(t *testing.T) {
+	if _, err := Load(writeConfig(t, `{"tokens":{}}`)); err == nil {
+		t.Fatal("Load should surface validate errors")
+	}
+}
+
+func TestIsWithinError(t *testing.T) {
+	if isWithin("relative-path", "/absolute-path") {
+		t.Fatal("mixing relative and absolute paths should not be considered within")
+	}
+	if !isWithin("/volume1/media/sub", "/volume1/media") {
+		t.Fatal("child should be within parent")
+	}
+}

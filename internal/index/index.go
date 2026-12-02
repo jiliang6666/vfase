@@ -1,0 +1,501 @@
+// Package index 提供 vfast 的内存查询索引。
+//
+// 索引在一次扫描结束后整体构建，构建完成后只读；所有查询都在内存中完成，
+// 不访问 catalog.db。倒排索引承担过滤与聚合，预排序序列承担排序，
+// 分页游标记录条目 ID 与排序键，翻页开销与页深度无关。
+package index
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"vfast/internal/feature"
+	"vfast/internal/model"
+)
+
+// 排序方式，取值见 Query.Sort。
+const (
+	// SortName 按 sort_name 排序，缺失时回退 name，再回退条目 ID。
+	SortName = "name"
+	// SortAdded 按 date_created 排序，缺失时回退 updated_at。
+	SortAdded = "added"
+	// SortYear 按 production_year 排序。
+	SortYear = "year"
+)
+
+// 分页默认值与上限。
+const (
+	// DefaultLimit 是未指定 limit 时每页条数。
+	DefaultLimit = 50
+	// MaxLimit 是单页条数上限，超出的请求会被截断。
+	MaxLimit = 500
+)
+
+// versionCounter 是全局自增的索引版本号，用于识别游标与索引是否同步。
+var versionCounter atomic.Uint64
+
+// Stats 描述索引规模。
+type Stats struct {
+	// Items 是条目总数。
+	Items int `json:"items"`
+	// People 是人物总数。
+	People int `json:"people"`
+	// Libraries 是出现过的媒体库数量。
+	Libraries int `json:"libraries"`
+	// Types 是条目类型分布。
+	Types map[string]int `json:"types"`
+	// Analyzed 是具备有效零模型特征的条目数。
+	Analyzed int `json:"analyzed"`
+}
+
+// sortEntry 是预排序序列的一项：排序键与条目 ID。
+//
+// 时间与年份使用定宽数字串，字典序即数值序；ID 作为次级键，保证全序，
+// 并且与条目一一对应，游标才能按 (键, ID) 二分定位。
+type sortEntry struct {
+	key string
+	id  string
+}
+
+// Index 是不可变的内存索引。
+//
+// Build 之后的索引不再修改，查询侧无需加锁；需要更新时整体重建再替换指针。
+type Index struct {
+	version uint64
+
+	items       []model.Item
+	itemIndex   map[string]int
+	people      []model.Person
+	personIndex map[string]int
+
+	byLibrary map[string][]string
+	byType    map[string][]string
+	byYear    map[int][]string
+	byGenre   map[string][]string
+	byTag     map[string][]string
+	byStudio  map[string][]string
+
+	// personItems 是人物参与的全部条目；actorItems 只收录演员。
+	personItems map[string][]string
+	actorItems  map[string][]string
+	personLibs  map[string]map[string]struct{}
+
+	genreLabels  map[string]string
+	tagLabels    map[string]string
+	studioLabels map[string]string
+	tagIDF       map[string]float64
+	genreIDF     map[string]float64
+
+	features map[string]feature.Feature
+	weights  SimilarityWeights
+
+	haystack       map[string]string
+	peopleHaystack map[string]string
+
+	orders      map[string][]sortEntry
+	ranks       map[string]map[string]int
+	peopleOrder []sortEntry
+	peopleRanks map[string]int
+
+	stats Stats
+}
+
+// Build 构建一个新的只读索引。
+//
+// 同 ID 的条目以最后一次出现的为准；每次 Build 都会让版本号自增，
+// 客户端可以据此识别过期游标。
+func Build(items []model.Item, people []model.Person) *Index {
+	return BuildWithFeatures(items, people, nil)
+}
+
+// BuildWithFeatures 构建带视频特征的内存索引。
+func BuildWithFeatures(items []model.Item, people []model.Person, features []feature.Feature) *Index {
+	ix := &Index{
+		version:        versionCounter.Add(1),
+		itemIndex:      make(map[string]int, len(items)),
+		personIndex:    make(map[string]int, len(people)),
+		byLibrary:      make(map[string][]string),
+		byType:         make(map[string][]string),
+		byYear:         make(map[int][]string),
+		byGenre:        make(map[string][]string),
+		byTag:          make(map[string][]string),
+		byStudio:       make(map[string][]string),
+		personItems:    make(map[string][]string),
+		actorItems:     make(map[string][]string),
+		personLibs:     make(map[string]map[string]struct{}),
+		genreLabels:    make(map[string]string),
+		tagLabels:      make(map[string]string),
+		studioLabels:   make(map[string]string),
+		tagIDF:         make(map[string]float64),
+		genreIDF:       make(map[string]float64),
+		features:       make(map[string]feature.Feature),
+		weights:        DefaultSimilarityWeights().Normalized(),
+		haystack:       make(map[string]string, len(items)),
+		peopleHaystack: make(map[string]string, len(people)),
+		orders:         make(map[string][]sortEntry, 3),
+		ranks:          make(map[string]map[string]int, 3),
+	}
+
+	for _, value := range features {
+		if value.ItemID != "" {
+			ix.features[value.ItemID] = value
+		}
+	}
+
+	// 目录条目按 ID 去重，后写入的覆盖先写入的。
+	itemMap := make(map[string]model.Item, len(items))
+	for _, item := range items {
+		itemMap[item.ID] = item
+	}
+	ix.items = make([]model.Item, 0, len(itemMap))
+	for _, item := range itemMap {
+		ix.items = append(ix.items, item)
+	}
+	sort.Slice(ix.items, func(i, j int) bool { return ix.items[i].ID < ix.items[j].ID })
+
+	personMap := make(map[string]model.Person, len(people))
+	for _, person := range people {
+		personMap[person.ID] = person
+	}
+	ix.people = make([]model.Person, 0, len(personMap))
+	for _, person := range personMap {
+		ix.people = append(ix.people, person)
+	}
+	sort.Slice(ix.people, func(i, j int) bool { return ix.people[i].ID < ix.people[j].ID })
+
+	libraries := make(map[string]struct{})
+	types := make(map[string]int)
+
+	for position := range ix.items {
+		item := &ix.items[position]
+		id := item.ID
+		ix.itemIndex[id] = position
+
+		if item.LibraryID != "" {
+			ix.byLibrary[item.LibraryID] = append(ix.byLibrary[item.LibraryID], id)
+			libraries[item.LibraryID] = struct{}{}
+		}
+		if item.Type != "" {
+			key := normalizeValue(item.Type)
+			ix.byType[key] = append(ix.byType[key], id)
+			types[item.Type]++
+		}
+		if item.ProductionYear > 0 {
+			ix.byYear[item.ProductionYear] = append(ix.byYear[item.ProductionYear], id)
+		}
+		seenGenres := make(map[string]struct{}, len(item.Genres))
+		for _, genre := range item.Genres {
+			key := normalizeValue(genre)
+			if key == "" {
+				continue
+			}
+			if _, ok := seenGenres[key]; ok {
+				continue
+			}
+			seenGenres[key] = struct{}{}
+			ix.byGenre[key] = append(ix.byGenre[key], id)
+			if _, ok := ix.genreLabels[key]; !ok {
+				ix.genreLabels[key] = strings.TrimSpace(genre)
+			}
+		}
+		seenTags := make(map[string]struct{}, len(item.Tags))
+		for _, tag := range item.Tags {
+			key := normalizeValue(tag)
+			if key == "" {
+				continue
+			}
+			if _, ok := seenTags[key]; ok {
+				continue
+			}
+			seenTags[key] = struct{}{}
+			ix.byTag[key] = append(ix.byTag[key], id)
+			if _, ok := ix.tagLabels[key]; !ok {
+				ix.tagLabels[key] = strings.TrimSpace(tag)
+			}
+		}
+		seenStudios := make(map[string]struct{}, len(item.Studios))
+		for _, studio := range item.Studios {
+			key := normalizeValue(studio)
+			if key == "" {
+				continue
+			}
+			if _, ok := seenStudios[key]; ok {
+				continue
+			}
+			seenStudios[key] = struct{}{}
+			ix.byStudio[key] = append(ix.byStudio[key], id)
+			if _, ok := ix.studioLabels[key]; !ok {
+				ix.studioLabels[key] = strings.TrimSpace(studio)
+			}
+		}
+		seenPeople := make(map[string]struct{}, len(item.People))
+		seenActors := make(map[string]struct{}, len(item.People))
+		for _, ref := range item.People {
+			if ref.PersonID == "" {
+				continue
+			}
+			if _, ok := seenPeople[ref.PersonID]; !ok {
+				seenPeople[ref.PersonID] = struct{}{}
+				ix.personItems[ref.PersonID] = append(ix.personItems[ref.PersonID], id)
+			}
+			if isActor(ref) {
+				if _, ok := seenActors[ref.PersonID]; !ok {
+					seenActors[ref.PersonID] = struct{}{}
+					ix.actorItems[ref.PersonID] = append(ix.actorItems[ref.PersonID], id)
+				}
+			}
+			if item.LibraryID != "" {
+				libs := ix.personLibs[ref.PersonID]
+				if libs == nil {
+					libs = make(map[string]struct{})
+					ix.personLibs[ref.PersonID] = libs
+				}
+				libs[item.LibraryID] = struct{}{}
+			}
+		}
+		ix.haystack[id] = buildHaystack(item)
+	}
+
+	for position := range ix.people {
+		person := &ix.people[position]
+		ix.personIndex[person.ID] = position
+		ix.peopleHaystack[person.ID] = strings.ToLower(person.Name + " " + person.OriginalName)
+	}
+
+	ix.buildOrders()
+	ix.buildPeopleOrder()
+	ix.buildFeatureIDF()
+
+	ix.stats = Stats{
+		Items:     len(ix.items),
+		People:    len(ix.people),
+		Libraries: len(libraries),
+		Types:     types,
+	}
+	for _, item := range ix.items {
+		if value, ok := ix.features[item.ID]; ok &&
+			value.Valid() && value.Fingerprint == item.Fingerprint {
+			ix.stats.Analyzed++
+		}
+	}
+	return ix
+}
+
+// buildFeatureIDF 为标签与题材计算平滑 IDF，稀有标签获得更高权重。
+func (ix *Index) buildFeatureIDF() {
+	itemCount := float64(len(ix.items))
+	for key, ids := range ix.byTag {
+		ix.tagIDF[key] = math.Log((itemCount+1)/(float64(len(ids))+1)) + 1
+	}
+	for key, ids := range ix.byGenre {
+		ix.genreIDF[key] = math.Log((itemCount+1)/(float64(len(ids))+1)) + 1
+	}
+}
+
+// buildOrders 生成各排序方式的预排序序列与名次表。
+func (ix *Index) buildOrders() {
+	for _, kind := range []string{SortName, SortAdded, SortYear} {
+		entries := make([]sortEntry, len(ix.items))
+		for position := range ix.items {
+			entries[position] = sortEntry{
+				key: ix.sortKey(kind, &ix.items[position]),
+				id:  ix.items[position].ID,
+			}
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].key != entries[j].key {
+				return entries[i].key < entries[j].key
+			}
+			return entries[i].id < entries[j].id
+		})
+		ranks := make(map[string]int, len(entries))
+		for position := range entries {
+			ranks[entries[position].id] = position
+		}
+		ix.orders[kind] = entries
+		ix.ranks[kind] = ranks
+	}
+}
+
+// buildPeopleOrder 生成按姓名排序的人物序列。
+func (ix *Index) buildPeopleOrder() {
+	entries := make([]sortEntry, len(ix.people))
+	for position := range ix.people {
+		entries[position] = sortEntry{
+			key: personSortKey(ix.people[position]),
+			id:  ix.people[position].ID,
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].key != entries[j].key {
+			return entries[i].key < entries[j].key
+		}
+		return entries[i].id < entries[j].id
+	})
+	ix.peopleOrder = entries
+	ix.peopleRanks = make(map[string]int, len(entries))
+	for position := range entries {
+		ix.peopleRanks[entries[position].id] = position
+	}
+}
+
+// Len 返回条目总数。
+func (ix *Index) Len() int { return len(ix.items) }
+
+// Version 返回索引版本号，每次 Build 自增。
+func (ix *Index) Version() uint64 { return ix.version }
+
+// Stats 返回索引规模统计。
+func (ix *Index) Stats() Stats {
+	types := make(map[string]int, len(ix.stats.Types))
+	for key, count := range ix.stats.Types {
+		types[key] = count
+	}
+	return Stats{
+		Items:     ix.stats.Items,
+		People:    ix.stats.People,
+		Libraries: ix.stats.Libraries,
+		Types:     types,
+		Analyzed:  ix.stats.Analyzed,
+	}
+}
+
+// Item 按 ID 返回条目。
+func (ix *Index) Item(id string) (model.Item, bool) {
+	position, ok := ix.itemIndex[id]
+	if !ok {
+		return model.Item{}, false
+	}
+	return ix.items[position], true
+}
+
+// Feature 按条目 ID 返回特征。
+func (ix *Index) Feature(id string) (feature.Feature, bool) {
+	value, ok := ix.features[id]
+	return value, ok
+}
+
+// Person 按 ID 返回人物。
+func (ix *Index) Person(id string) (model.Person, bool) {
+	position, ok := ix.personIndex[id]
+	if !ok {
+		return model.Person{}, false
+	}
+	return ix.people[position], true
+}
+
+// sortKey 返回条目在指定排序方式下的排序键。
+func (ix *Index) sortKey(kind string, item *model.Item) string {
+	switch kind {
+	case SortAdded:
+		return addedKey(item)
+	case SortYear:
+		return yearKey(item)
+	default:
+		return nameKey(item)
+	}
+}
+
+// entryKey 返回指定条目的排序键，用于生成游标。
+func (ix *Index) entryKey(kind, id string) string {
+	position, ok := ix.itemIndex[id]
+	if !ok {
+		return ""
+	}
+	return ix.sortKey(kind, &ix.items[position])
+}
+
+// nameKey 是名称排序键：sort_name 缺失时回退 name，再回退条目 ID。
+func nameKey(item *model.Item) string {
+	value := strings.TrimSpace(item.SortName)
+	if value == "" {
+		value = strings.TrimSpace(item.Name)
+	}
+	if value == "" {
+		value = item.ID
+	}
+	return strings.ToLower(value)
+}
+
+// addedKey 是加入时间排序键：date_created 缺失或无法解析时回退 updated_at。
+func addedKey(item *model.Item) string {
+	if seconds, ok := parseTime(item.DateCreated); ok {
+		return fmt.Sprintf("%020d", seconds)
+	}
+	if item.UpdatedAt > 0 {
+		return fmt.Sprintf("%020d", item.UpdatedAt)
+	}
+	return strings.Repeat("0", 20)
+}
+
+// yearKey 是年份排序键，年份缺失时排在最前。
+func yearKey(item *model.Item) string {
+	if item.ProductionYear <= 0 {
+		return "00000000"
+	}
+	return fmt.Sprintf("%08d", item.ProductionYear)
+}
+
+// personSortKey 是人物排序键，姓名缺失时回退人物 ID。
+func personSortKey(person model.Person) string {
+	value := strings.TrimSpace(person.Name)
+	if value == "" {
+		value = person.ID
+	}
+	return strings.ToLower(value)
+}
+
+// timeLayouts 是可接受的日期格式，兼容 NFO 与 sidecar 的常见写法。
+var timeLayouts = []string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04:05",
+	"2006-01-02",
+}
+
+// parseTime 解析时间字符串，失败时返回 false。
+func parseTime(value string) (int64, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	for _, layout := range timeLayouts {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.Unix(), true
+		}
+	}
+	return 0, false
+}
+
+// normalizeValue 归一化维度取值（类型、标签、工作室）。
+func normalizeValue(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+// isActor 判断条目上的人物关联是否为演员。
+func isActor(ref model.ItemPerson) bool {
+	if ref.Type != "" {
+		return strings.EqualFold(ref.Type, model.RoleActor)
+	}
+	return strings.EqualFold(ref.Role, model.RoleActor)
+}
+
+// buildHaystack 构造条目检索用的关键词串：名称、原名与演员名。
+func buildHaystack(item *model.Item) string {
+	var builder strings.Builder
+	builder.WriteString(item.Name)
+	builder.WriteByte(' ')
+	builder.WriteString(item.OriginalTitle)
+	for _, ref := range item.People {
+		if isActor(ref) {
+			builder.WriteByte(' ')
+			builder.WriteString(ref.Name)
+		}
+	}
+	return strings.ToLower(builder.String())
+}

@@ -1,0 +1,101 @@
+# vfast 接口测试矩阵
+
+状态：P1 · 更新于 2026-12-02
+
+两层测试同时存在：
+
+- `internal/api/*_test.go`：进程内 `httptest`，覆盖 handler、参数解析、错误码，以及分析队列、后台重载与陈旧指纹丢弃。
+- `scripts/api-test.sh`：启动真实二进制，通过 HTTP 覆盖认证、扫描、查询、分页、图片、SSE、相似检索、分析状态与失败恢复。
+
+任何新增端点或修改响应语义，都必须同时补充这两层中适用的断言。
+
+## 认证与通用契约
+
+| 场景 | 期望 | 覆盖 |
+|---|---|---|
+| 无凭据访问只读接口 | HTTP 401 / `1100` | script + unit |
+| 错误 token | HTTP 401 / `1101` | script + unit |
+| 只读 token 调用管理员接口 | HTTP 403 / `1103` | script + unit |
+| 管理员 token 访问只读接口 | HTTP 200 | script + unit |
+| 查询参数 `api_key` | HTTP 200 | script + unit |
+| `X-Request-ID` 透传 | 响应头回显 | script |
+| 未知路径 | HTTP 404 / `1200` | script + unit |
+| 已知路径错误方法 | HTTP 405 / `1008` | script + unit |
+| panic 兜底 | HTTP 500 / `1900` | unit |
+| 请求体 Content-Type 非 JSON | HTTP 415 / `1004` | script + unit |
+| 请求体超过 1MB | HTTP 413 / `1005` | script + unit |
+| 非法 JSON | HTTP 400 / `1003` | script + unit |
+| 随机令牌签发 | 明文仅返回一次，哈希落 `users.db`，可立即认证 | script + unit |
+| 随机令牌权限 | 只读令牌可查询、不可管理；管理员令牌可管理 | script + unit |
+| 令牌列表 | 不泄露明文/哈希，包含吊销状态 | script + unit |
+| 吊销令牌 | 立即 401 / `1101`，重复吊销幂等 | script + unit |
+
+## 媒体库与扫描
+
+| 方法 | 路径 | 成功覆盖 | 错误覆盖 |
+|---|---|---|---|
+| GET | `/api/v1/libraries` | 多库列表、条目计数 | 无索引时降级为 0 |
+| GET | `/api/v1/libraries/{id}/stats` | 类型计数、空库 | 库不存在 `1700` |
+| POST | `/api/v1/scan` | 全库、单库、`library_id` 别名、空库 | 只读 Key `1103`、库不存在 `1700`、非法 JSON `1003`、错误 Content-Type `1004`、超限 `1005` |
+| GET | `/api/v1/scan/{taskId}` | 运行中、成功、失败 | 任务不存在 `1300` |
+| POST | `/api/v1/scan`（根目录不可访问） | 任务失败 `1303`，已有条目不被删除 | 恢复后重扫正常 |
+
+## 条目 / 人物 / 聚合
+
+| 方法 | 路径 | 成功覆盖 | 错误覆盖 |
+|---|---|---|---|
+| GET | `/api/v1/items` | 库/类型/年份/类型标签/标签/工作室/人物/关键词筛选、三种排序、`with_total` | 非法 limit `1001`、非法年份 `1001`、越界年份 `1002`、非法类型 `1001`、非法游标 `1006` |
+| GET | `/api/v1/items`（游标） | limit=1 连续翻页、重建索引后旧游标复用 | 重复/遗漏断言 |
+| GET | `/api/v1/items/{id}` | 完整字段、`metadata_status` | 不存在 `1200` |
+| GET | `/api/v1/items/{id}/related` | 条目 + 演职人员 + 相似项 | 不存在 `1200`、非法 limit `1001` |
+| GET | `/api/v1/items/{id}/similar` | 特征优先、元数据回退、分数与原因 | 不存在 `1200`、非法 limit `1001`、错误方法 `1008` |
+| GET | `/api/v1/items/{id}/images/{type}` | 200、ETag/304、Range 206、Content-Type | 类型不存在 404、index 非法/负数 400、文件丢失 404 |
+| GET | `/api/v1/people` | 列表、关键词、分页 | 非法 limit `1001`、非法游标 `1006` |
+| GET | `/api/v1/people/{id}` | 详情 | 不存在 `1200` |
+| GET | `/api/v1/people/{id}/items` | 跨库作品集 | 人物不存在 `1200`、非法 limit `1001` |
+| GET | `/api/v1/people/{id}/related` | 合作演员、相似人物 | 不存在 `1200`、非法 limit `1001` |
+| GET | `/api/v1/people/{id}/images/{type}` | 已配置图片 200 | 无图片/人物不存在 404 |
+| GET | `/api/v1/genres`、`tags`、`studios`、`years` | 取值与计数 | 无索引 500 `1900` |
+| GET | `/api/v1/changes` | `since` 增量 | 非法 since `1001` |
+| GET | `/api/v1/incomplete` | 缺失字段清单 | 非法 limit `1001` |
+
+## 相似检索与分析
+
+| 场景 | 期望 | 覆盖 |
+|---|---|---|
+| 相似条目 | HTTP 200 / `code=0`，返回 `item` 与 `items` | script + unit |
+| 无特征回退 | 使用标签、题材、演员、系列、工作室计算相似度 | unit |
+| 分析状态（启用） | HTTP 200 / `enabled:true`、`feature_version`、队列与特征统计 | script + unit |
+| 分析状态（未启用） | HTTP 200 / `enabled:false`，仅返回特征版本 | unit |
+| 分析状态（存储故障） | HTTP 500 / `1900` | unit |
+| 入队去重与队列满 | 重复 ID 不重复入队，满队列回滚标记 | unit |
+| 补跑与恢复 | 缺失/过期特征入队；持久化任务恢复 | unit |
+| 单条分析成功/失败/跳过 | 成功写特征并发 `analysis.finished`；失败记录重试并发 `analysis.failed`；有效特征不重算 | unit |
+| 取消与陈旧指纹 | 取消不记失败；提取期间指纹变化时丢弃结果并删除任务 | unit |
+| 外部特征变化 | 统计变化触发索引重载，未变化不触发 | unit |
+| `vfast analyze` | 选择/排序/limit/library/force、部分失败、全失败、取消与初始化失败 | cmd unit |
+
+## 事件与服务状态
+
+| 方法 | 路径 | 成功覆盖 | 错误覆盖 |
+|---|---|---|---|
+| GET | `/health` | 存活、条目数、最后扫描时间 | 无 |
+| GET | `/api/v1/status` | 版本、运行时长、索引版本、类型分布 | 无索引时降级 |
+| GET | `/api/v1/events` | 实时 `scan.progress` / `scan.finished`、`Last-Event-ID` 重放、心跳 | 未认证 `1100` |
+| GET | `/api/v1/openapi.json` | 占位返回 `1904` | — |
+
+## 访问令牌
+
+| 方法 | 路径 | 成功覆盖 | 错误覆盖 |
+|---|---|---|---|
+| GET | `/api/v1/tokens` | 空列表、有效/已吊销记录、按创建时间倒序 | 未认证 `1100`、只读 `1103`、仅 `api_key` 401 |
+| POST | `/api/v1/tokens` | 只读/管理员令牌、名称去除首尾空格、明文只返回一次 | 非法名称/角色 `1001`、非法 JSON `1003`、错误 Content-Type `1004`、超限 `1005` |
+| DELETE | `/api/v1/tokens/{id}` | 立即失效、重复吊销幂等、列表显示 `revoked_at` | 不存在 `1200`、未认证 `1100`、只读 `1103` |
+
+## 已知缺口（尚未实现或未覆盖）
+
+- 媒体库写接口：`POST/PATCH/DELETE /api/v1/libraries`、根目录增删。
+- 文件维护：`/api/v1/plans`、`/operations`。
+- 播放与用户数据：P2/P3 的 `playback-info`、`stream`、`progress`、`user-data`。
+- 受管图片上传与 `maxWidth` 缩放。
+- SSE 事件里的 `plan.*` 与 `item.changed`（当前只发布扫描事件）。

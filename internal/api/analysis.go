@@ -1,0 +1,379 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"time"
+
+	"vfast/internal/feature"
+	"vfast/internal/featurestore"
+)
+
+type similarItemView struct {
+	// Item 是候选条目及其元数据完整度。
+	Item itemView `json:"item"`
+	// Score 是候选集内归一化后的综合相似度。
+	Score float64 `json:"score"`
+	// VisualScore/RhythmScore/AudioScore 是零模型内容通道得分。
+	VisualScore float64 `json:"visual_score"`
+	RhythmScore float64 `json:"rhythm_score"`
+	AudioScore  float64 `json:"audio_score"`
+	// TagScore/GenreScore/CastScore 是元数据回退通道得分。
+	TagScore   float64 `json:"tag_score"`
+	GenreScore float64 `json:"genre_score"`
+	CastScore  float64 `json:"cast_score"`
+	// Duplicate 表示采样帧 pHash 判定为近重复。
+	Duplicate bool `json:"duplicate,omitempty"`
+	// PhashDistance 是最近采样帧的汉明距离，仅在有有效 pHash 时返回。
+	PhashDistance int `json:"phash_distance,omitempty"`
+	// Reasons 是人类可读的相似原因，最多保留四条。
+	Reasons []string `json:"reasons,omitempty"`
+}
+
+// handleItemSimilar 处理 GET /api/v1/items/{id}/similar。
+//
+// 权限：read。优先使用零模型视觉、节奏、音频特征；缺少特征时回退到
+// 标签、题材、演员、系列与工作室。limit 默认 20，最大 200。
+// 条目不存在返回 1200，limit 非法返回 1001，索引未建立返回 1900。
+func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
+	ix := s.currentIndex()
+	if ix == nil {
+		respondError(w, CodeInternal)
+		return
+	}
+	item, ok := ix.Item(r.PathValue("id"))
+	if !ok {
+		respondError(w, CodeNotFound)
+		return
+	}
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil {
+			respondError(w, CodeInvalidParam)
+			return
+		}
+		limit = value
+	}
+	results := ix.WithSimilarityWeights(s.currentSettings().Similarity).Similar(item.ID, limit)
+	items := make([]similarItemView, 0, len(results))
+	for _, result := range results {
+		items = append(items, similarItemView{
+			Item:          viewItem(result.Item),
+			Score:         result.Score,
+			VisualScore:   result.VisualScore,
+			RhythmScore:   result.RhythmScore,
+			AudioScore:    result.AudioScore,
+			TagScore:      result.TagScore,
+			GenreScore:    result.GenreScore,
+			CastScore:     result.CastScore,
+			Duplicate:     result.Duplicate,
+			PhashDistance: result.PhashDistance,
+			Reasons:       result.Reasons,
+		})
+	}
+	respondOK(w, map[string]interface{}{
+		"item":  viewItem(item),
+		"items": items,
+	})
+}
+
+// handleAnalysisStatus 处理 GET /api/v1/analysis/status。
+//
+// 权限：read。返回分析库是否启用、特征版本、内存队列长度、持久化待处理
+// 任务数、特征统计与最近分析时间。分析库故障返回 1900。
+func (s *Server) handleAnalysisStatus(w http.ResponseWriter, r *http.Request) {
+	if s.analysis == nil {
+		respondOK(w, map[string]interface{}{
+			"enabled":         false,
+			"feature_version": feature.Version,
+		})
+		return
+	}
+	stats, err := s.analysis.Stats(r.Context())
+	if err != nil {
+		respondError(w, CodeInternal)
+		return
+	}
+	pending, _ := s.analysis.PendingJobs(r.Context())
+	respondOK(w, map[string]interface{}{
+		"enabled":          true,
+		"feature_version":  feature.Version,
+		"queued":           len(s.analysisQueue),
+		"pending":          pending,
+		"total":            stats.Total,
+		"ok":               stats.OK,
+		"failed":           stats.Failed,
+		"last_analyzed_at": stats.LastAnalyzedAt,
+	})
+}
+
+// enqueueAnalysis 把条目加入持久化任务表和内存队列。
+//
+// 只接受当前索引中存在的条目；重复 ID 由 pushAnalysis 去重。
+// 返回本次真正入队的条目数。
+func (s *Server) enqueueAnalysis(ids []string) int {
+	if s.analysis == nil || len(ids) == 0 {
+		return 0
+	}
+	ix := s.currentIndex()
+	if ix == nil {
+		return 0
+	}
+	queued := 0
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		item, ok := ix.Item(id)
+		if !ok {
+			continue
+		}
+		if err := s.analysis.EnqueueJob(s.analysisCtx, item.ID, item.Fingerprint); err != nil {
+			s.log.Warn("enqueue analysis job failed", "item_id", id, "error", err)
+			continue
+		}
+		if s.pushAnalysis(id) {
+			queued++
+		}
+	}
+	return queued
+}
+
+// StartAnalysisBackfill 将缺失或过期特征加入后台队列。
+func (s *Server) StartAnalysisBackfill(ctx context.Context) (int, error) {
+	return s.queueAnalysisBackfill(ctx, true)
+}
+
+func (s *Server) requestAnalysisBackfill(ctx context.Context, retryFailed bool) (int, error) {
+	if s.analysis == nil {
+		return 0, errors.New("analysis database unavailable")
+	}
+	s.startAnalysisWorkers()
+	return s.queueAnalysisBackfill(ctx, retryFailed)
+}
+
+func (s *Server) queueAnalysisBackfill(ctx context.Context, retryFailed bool) (int, error) {
+	if s.analysis == nil {
+		return 0, nil
+	}
+	snapshot, err := s.store.LoadSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	existing, err := s.analysis.LoadAll(ctx)
+	if err != nil {
+		return 0, err
+	}
+	byItem := make(map[string]feature.Feature, len(existing))
+	for _, value := range existing {
+		byItem[value.ItemID] = value
+	}
+	var jobs []featurestore.Job
+	for _, item := range snapshot.Items {
+		value, ok := byItem[item.ID]
+		if !ok || value.Fingerprint != item.Fingerprint || !value.Valid() {
+			jobs = append(jobs, featurestore.Job{ItemID: item.ID, Fingerprint: item.Fingerprint})
+		}
+	}
+	ids, err := s.analysis.EnqueueBackfill(ctx, jobs, retryFailed)
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		s.pushAnalysis(id)
+	}
+	return len(ids), nil
+}
+
+// ResumeAnalysis 将持久化的待处理任务重新放回内存队列。
+func (s *Server) ResumeAnalysis(ctx context.Context) error {
+	return s.enqueueDueJobs(ctx, 0)
+}
+
+// startAnalysisWorkers 启动配置数量的分析 worker 与一个调度器。
+func (s *Server) startAnalysisWorkers() {
+	if s.analysis == nil {
+		return
+	}
+	s.analysisWorkMu.Lock()
+	defer s.analysisWorkMu.Unlock()
+	if s.analysisWorked || s.analysisCtx.Err() != nil {
+		return
+	}
+	s.analysisWorked = true
+	for range s.analysisWorkerCount {
+		s.analysisWG.Add(1)
+		go s.analysisWorker(s.analysisCtx)
+	}
+	s.analysisWG.Add(1)
+	go s.analysisDispatcher(s.analysisCtx)
+}
+
+// analysisDispatcher 负责周期任务：刷新脏索引、恢复到期任务、检测外部特征变化。
+//
+// 重载与到期检查使用不同周期，均由同一调度协程串行处理；ctx 结束时退出。
+func (s *Server) analysisDispatcher(ctx context.Context) {
+	defer s.analysisWG.Done()
+	reloadTicker := time.NewTicker(2 * time.Second)
+	dueTicker := time.NewTicker(5 * time.Second)
+	defer reloadTicker.Stop()
+	defer dueTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-reloadTicker.C:
+			if s.analysisDirty.Swap(false) {
+				if err := s.ReloadIndex(ctx); err != nil {
+					s.analysisDirty.Store(true)
+					s.log.Warn("reload index after analysis failed", "error", err)
+				}
+			}
+		case <-dueTicker.C:
+			if err := s.enqueueDueJobs(ctx, 200); err != nil {
+				s.log.Warn("load due analysis jobs failed", "error", err)
+			}
+			s.detectExternalAnalysisChanges(ctx)
+		}
+	}
+}
+
+// detectExternalAnalysisChanges 比较分析库统计快照，发现其他进程写入特征时
+// 标记索引为脏，等待下一次重载。
+//
+// 首次调用只建立基线，不触发重载；统计查询失败时保留原状态。
+func (s *Server) detectExternalAnalysisChanges(ctx context.Context) {
+	if s.analysis == nil {
+		return
+	}
+	stats, err := s.analysis.Stats(ctx)
+	if err != nil {
+		return
+	}
+	key := fmt.Sprintf("%d:%d:%d", stats.Total, stats.OK, stats.LastAnalyzedAt)
+	previous, _ := s.analysisState.Load().(string)
+	s.analysisState.Store(key)
+	if previous != "" && previous != key {
+		s.analysisDirty.Store(true)
+	}
+}
+
+// analysisWorker 串行消费分析队列，直到服务上下文结束。
+func (s *Server) analysisWorker(ctx context.Context) {
+	defer s.analysisWG.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case itemID := <-s.analysisQueue:
+			s.analyzeItem(ctx, itemID)
+		}
+	}
+}
+
+// pushAnalysis 尝试把条目放入内存队列。
+//
+// 同一 ID 只允许存在一个在途任务；队列满时回滚去重标记并返回 false。
+func (s *Server) pushAnalysis(itemID string) bool {
+	s.analysisMu.Lock()
+	if _, exists := s.analysisQueued[itemID]; exists {
+		s.analysisMu.Unlock()
+		return false
+	}
+	s.analysisQueued[itemID] = struct{}{}
+	s.analysisMu.Unlock()
+	select {
+	case s.analysisQueue <- itemID:
+		return true
+	default:
+		s.analysisMu.Lock()
+		delete(s.analysisQueued, itemID)
+		s.analysisMu.Unlock()
+		return false
+	}
+}
+
+// enqueueDueJobs 读取已到重试时间的持久化任务并放回内存队列。
+func (s *Server) enqueueDueJobs(ctx context.Context, limit int) error {
+	if s.analysis == nil {
+		return nil
+	}
+	jobs, err := s.analysis.DueJobs(ctx, limit)
+	if err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		s.pushAnalysis(job.ItemID)
+	}
+	return nil
+}
+
+// analyzeItem 提取并保存单个条目的特征。
+//
+// 流程：校验条目仍在索引中 -> 命中有效特征则跳过 -> 调用 ffmpeg/ffprobe
+// 提取 -> 再次确认指纹未变化 -> 写 analysis.db 并删除任务。
+// 失败时记录 analysis_runs、安排退避重试并发布 analysis.failed 事件。
+func (s *Server) analyzeItem(ctx context.Context, itemID string) {
+	defer func() {
+		s.analysisMu.Lock()
+		delete(s.analysisQueued, itemID)
+		s.analysisMu.Unlock()
+	}()
+	if s.analysis == nil {
+		return
+	}
+	ix := s.currentIndex()
+	if ix == nil {
+		return
+	}
+	item, ok := ix.Item(itemID)
+	if !ok {
+		_ = s.analysis.DeleteJob(ctx, itemID)
+		return
+	}
+	if existing, ok, err := s.analysis.Get(ctx, itemID); err == nil && ok &&
+		existing.Fingerprint == item.Fingerprint &&
+		existing.Version == feature.Version &&
+		existing.Status == "ok" {
+		_ = s.analysis.DeleteJob(ctx, itemID)
+		return
+	}
+
+	started := time.Now().Unix()
+	value, err := s.currentExtractor().Extract(ctx, item.Path)
+	if err != nil {
+		if ctx.Err() == nil {
+			if saveErr := s.analysis.SaveFailed(ctx, itemID, item.Fingerprint, started, err); saveErr != nil {
+				s.log.Warn("record analysis failure failed", "item_id", itemID, "error", saveErr)
+			}
+			if failErr := s.analysis.FailJob(ctx, itemID, err); failErr != nil {
+				s.log.Warn("record analysis retry failed", "item_id", itemID, "error", failErr)
+			}
+			s.log.Warn("analyze video failed", "item_id", itemID, "error", err)
+			s.events.Publish("analysis.failed", map[string]string{"item_id": itemID, "error": err.Error()})
+		}
+		return
+	}
+	value.ItemID = itemID
+	value.Fingerprint = item.Fingerprint
+	if latest := s.currentIndex(); latest != nil {
+		current, ok := latest.Item(itemID)
+		if !ok || current.Fingerprint != item.Fingerprint {
+			_ = s.analysis.DeleteJob(ctx, itemID)
+			return
+		}
+	}
+	if err := s.analysis.Save(ctx, value); err != nil {
+		s.log.Warn("save video feature failed", "item_id", itemID, "error", err)
+		return
+	}
+	if err := s.analysis.DeleteJob(ctx, itemID); err != nil {
+		s.log.Warn("delete completed analysis job failed", "item_id", itemID, "error", err)
+	}
+	s.analysisDirty.Store(true)
+	s.events.Publish("analysis.finished", map[string]string{"item_id": itemID})
+}

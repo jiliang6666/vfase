@@ -1,0 +1,1272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vfast · 配置</title>
+  <style>
+    :root {
+      --paper: #e8eeea;
+      --panel: #f5f7f2;
+      --ink: #17231e;
+      --muted: #5b6a62;
+      --line: #c3cec6;
+      --accent: #0d5a50;
+      --accent-soft: #d6e6df;
+      --signal: #a65e2e;
+      --danger: #9b3b2f;
+      --mono: "SFMono-Regular", "Cascadia Mono", "Roboto Mono", Consolas, monospace;
+      --sans: "Avenir Next", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        linear-gradient(90deg, rgba(13, 90, 80, .035) 1px, transparent 1px) 0 0 / 88px 88px,
+        var(--paper);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.55;
+    }
+
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    a { color: inherit; }
+    :focus-visible { outline: 2px solid var(--signal); outline-offset: 3px; }
+
+    .page {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 26px 30px 108px;
+    }
+
+    .masthead {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 28px;
+      padding-bottom: 18px;
+      border-bottom: 2px solid var(--ink);
+    }
+
+    .brand { display: flex; align-items: center; gap: 16px; }
+    .mark {
+      width: 56px;
+      height: 56px;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--ink);
+      background: var(--ink);
+      color: var(--panel);
+      font-family: var(--serif);
+      font-size: 30px;
+      line-height: 1;
+    }
+
+    .kicker {
+      margin: 0 0 2px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: .12em;
+    }
+
+    h1 {
+      margin: 0;
+      font-family: var(--serif);
+      font-size: clamp(30px, 4vw, 46px);
+      font-weight: 500;
+      letter-spacing: -.035em;
+      line-height: 1;
+    }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 7px 20px;
+      padding-bottom: 3px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      text-align: right;
+    }
+
+    .status-strip strong { color: var(--ink); font-weight: 600; }
+
+    .shell {
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 52px;
+      align-items: start;
+      padding-top: 34px;
+    }
+
+    .rail {
+      position: sticky;
+      top: 24px;
+      display: grid;
+      gap: 28px;
+    }
+
+    .rail-label {
+      margin: 0 0 8px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .token-row { display: flex; gap: 8px; }
+    .token-row input {
+      min-width: 0;
+      flex: 1;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 2px;
+      background: var(--panel);
+      color: var(--ink);
+    }
+
+    .rail-nav { display: grid; border-top: 1px solid var(--line); }
+    .rail-nav a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 0;
+      border-bottom: 1px solid var(--line);
+      text-decoration: none;
+    }
+    .rail-nav a::after { content: "↘"; color: var(--muted); font-family: var(--mono); }
+    .rail-nav a:hover { color: var(--accent); }
+
+    .rail-note {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.65;
+    }
+
+    .chapter {
+      display: grid;
+      grid-template-columns: 180px minmax(0, 1fr);
+      gap: 34px;
+      padding: 30px 0 34px;
+      border-top: 1px solid var(--line);
+      scroll-margin-top: 18px;
+    }
+    .chapter:last-child { border-bottom: 1px solid var(--line); }
+
+    .chapter h2 {
+      margin: 0;
+      font-family: var(--serif);
+      font-size: 29px;
+      font-weight: 500;
+      letter-spacing: -.025em;
+      line-height: 1.1;
+    }
+
+    .chapter-intro {
+      margin: 8px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.65;
+    }
+
+    .chapter-body { min-width: 0; }
+    .field {
+      display: grid;
+      grid-template-columns: minmax(150px, 1fr) minmax(140px, 230px);
+      gap: 22px;
+      align-items: center;
+      min-height: 52px;
+      border-bottom: 1px solid rgba(195, 206, 198, .65);
+    }
+    .field:last-child { border-bottom: 0; }
+    .field-label { display: grid; gap: 2px; }
+    .field-label strong { font-weight: 600; }
+    .field-label small { color: var(--muted); font-size: 12px; }
+
+    .field input[type="text"],
+    .field input[type="number"],
+    .field input[type="time"],
+    .field select {
+      width: 100%;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 2px;
+      background: rgba(245, 247, 242, .78);
+      color: var(--ink);
+    }
+
+    .field input[type="number"] { font-family: var(--mono); }
+    .field input:disabled, .field select:disabled { opacity: .5; }
+
+    .switch {
+      justify-self: end;
+      position: relative;
+      width: 46px;
+      height: 26px;
+    }
+    .switch input { position: absolute; opacity: 0; }
+    .switch span {
+      display: block;
+      width: 46px;
+      height: 26px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: #dfe7e1;
+      transition: background .18s ease, border-color .18s ease;
+    }
+    .switch span::after {
+      content: "";
+      position: absolute;
+      top: 4px;
+      left: 4px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      transition: transform .18s ease;
+    }
+    .switch input:checked + span { background: var(--accent); border-color: var(--accent); }
+    .switch input:checked + span::after { transform: translateX(20px); border-color: var(--accent); }
+    .switch input:focus-visible + span { outline: 2px solid var(--signal); outline-offset: 3px; }
+
+    .weight-list { display: grid; gap: 2px; }
+    .weight-row {
+      display: grid;
+      grid-template-columns: 120px minmax(0, 1fr) 50px;
+      gap: 16px;
+      align-items: center;
+      min-height: 44px;
+      border-bottom: 1px solid rgba(195, 206, 198, .55);
+    }
+    .weight-row:last-child { border-bottom: 0; }
+    .weight-row label { font-size: 13px; }
+    .weight-row output {
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 12px;
+      text-align: right;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+
+    .weight-total {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 18px;
+      padding-top: 16px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .weight-total strong { color: var(--ink); font-family: var(--mono); font-size: 13px; }
+
+    .schedule-block {
+      margin-top: 22px;
+      padding: 0 0 4px 18px;
+      border-left: 2px solid var(--accent);
+    }
+    .schedule-block:first-child { margin-top: 0; }
+    .schedule-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 8px;
+    }
+    .schedule-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
+    .schedule-meta {
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.7;
+    }
+    .schedule-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px 18px;
+    }
+    .schedule-grid label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+    .schedule-grid input, .schedule-grid select {
+      width: 100%;
+      padding: 8px 9px;
+      border: 1px solid var(--line);
+      border-radius: 2px;
+      background: rgba(245, 247, 242, .78);
+      color: var(--ink);
+    }
+
+    .token-create {
+      padding-bottom: 18px;
+      border-bottom: 1px solid rgba(195, 206, 198, .65);
+    }
+    .token-form-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 150px auto;
+      gap: 12px;
+      align-items: end;
+    }
+    .token-form-grid label {
+      display: grid;
+      gap: 5px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .token-form-grid input,
+    .token-form-grid select {
+      width: 100%;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: 2px;
+      background: rgba(245, 247, 242, .78);
+      color: var(--ink);
+    }
+    .token-form-grid button { white-space: nowrap; }
+    .token-help { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+
+    .token-reveal {
+      margin: 18px 0;
+      padding: 16px 18px;
+      border: 1px solid var(--accent);
+      background: var(--accent-soft);
+    }
+    .token-reveal h3 { margin: 0; font-size: 16px; font-weight: 600; }
+    .token-reveal p { margin: 5px 0 0; font-size: 12px; }
+    .token-reveal textarea {
+      width: 100%;
+      min-height: 66px;
+      margin-top: 12px;
+      padding: 10px;
+      resize: vertical;
+      border: 1px solid var(--accent);
+      border-radius: 2px;
+      background: var(--panel);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .token-reveal .actions { margin-top: 10px; }
+
+    .token-list-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-top: 24px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--line);
+    }
+    .token-list-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
+    .token-status { min-height: 19px; margin: 9px 0 0; color: var(--muted); font-size: 12px; }
+    .token-status.bad { color: var(--danger); }
+    .token-list { display: grid; gap: 0; margin: 8px 0 0; padding: 0; list-style: none; }
+    .token-item {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 16px;
+      align-items: center;
+      padding: 13px 0;
+      border-bottom: 1px solid rgba(195, 206, 198, .55);
+    }
+    .token-item:last-child { border-bottom: 0; }
+    .token-item.is-revoked .token-name { color: var(--muted); }
+    .token-identity { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+    .token-name { overflow-wrap: anywhere; font-weight: 600; }
+    .token-badge {
+      padding: 1px 7px;
+      border: 1px solid currentColor;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.6;
+    }
+    .token-badge.active { color: var(--accent); }
+    .token-badge.revoked { color: var(--danger); }
+    .token-role { color: var(--accent); font-family: var(--mono); font-size: 11px; }
+    .token-prefix { color: var(--ink); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+    .token-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px 16px;
+      margin-top: 4px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.6;
+      overflow-wrap: anywhere;
+    }
+    .token-item button { padding: 7px 11px; }
+    .hidden { display: none !important; }
+
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+    button {
+      border: 1px solid var(--ink);
+      border-radius: 2px;
+      padding: 10px 15px;
+      background: transparent;
+      color: var(--ink);
+      transition: background .16s ease, color .16s ease, border-color .16s ease;
+    }
+    button:hover { background: var(--ink); color: var(--panel); }
+    button.primary { border-color: var(--accent); background: var(--accent); color: var(--panel); }
+    button.primary:hover { background: #08483f; border-color: #08483f; }
+    button.ghost { border-color: var(--line); color: var(--muted); }
+    button.ghost:hover { border-color: var(--ink); background: transparent; color: var(--ink); }
+    button.danger { border-color: var(--danger); color: var(--danger); }
+    button.danger:hover { border-color: var(--danger); background: var(--danger); color: var(--panel); }
+    button:disabled { opacity: .45; cursor: wait; }
+
+    .savebar {
+      position: fixed;
+      z-index: 5;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      border-top: 1px solid var(--line);
+      background: rgba(232, 238, 234, .94);
+      backdrop-filter: blur(12px);
+    }
+    .savebar-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 13px 30px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+    .save-note { color: var(--muted); font-size: 12px; }
+    .save-actions { display: flex; gap: 8px; }
+
+    .connection {
+      margin: 8px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .connection.ok { color: var(--accent); }
+    .connection.bad { color: var(--danger); }
+
+    .toast {
+      position: fixed;
+      z-index: 10;
+      right: 24px;
+      bottom: 78px;
+      max-width: min(390px, calc(100vw - 48px));
+      padding: 12px 15px;
+      border: 1px solid var(--ink);
+      border-radius: 2px;
+      background: var(--ink);
+      color: var(--panel);
+      font-size: 13px;
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity .18s ease, transform .18s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.bad { border-color: var(--danger); background: var(--danger); }
+
+    @media (max-width: 900px) {
+      .page { padding: 18px 18px 110px; }
+      .masthead { align-items: flex-start; flex-direction: column; }
+      .status-strip { justify-content: flex-start; text-align: left; }
+      .shell { grid-template-columns: 1fr; gap: 26px; }
+      .rail { position: static; grid-template-columns: 1fr; }
+      .rail-nav { display: flex; flex-wrap: wrap; gap: 0 18px; border-top: 0; }
+      .rail-nav a { border-bottom: 0; }
+      .chapter { grid-template-columns: 1fr; gap: 18px; }
+      .field { grid-template-columns: 1fr; gap: 7px; padding: 10px 0; }
+      .switch { justify-self: start; }
+      .schedule-grid { grid-template-columns: 1fr; }
+      .token-form-grid { grid-template-columns: 1fr; }
+      .token-form-grid button { justify-self: start; }
+      .token-item { grid-template-columns: 1fr; gap: 8px; }
+      .token-item button { justify-self: start; }
+      .savebar-inner { padding: 12px 18px; align-items: flex-start; }
+      .save-note { max-width: 42vw; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="masthead">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">V</div>
+        <div>
+          <p class="kicker">vfast</p>
+          <h1>媒体库控制台</h1>
+        </div>
+      </div>
+      <div class="status-strip" id="statusStrip" aria-live="polite">
+        <span>条目 <strong id="statItems">—</strong></span>
+        <span>已分析 <strong id="statAnalyzed">—</strong></span>
+        <span>待处理 <strong id="statPending">—</strong></span>
+        <span>特征失败 <strong id="statFailed">—</strong></span>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="rail">
+        <div>
+          <label class="rail-label" for="token">管理员令牌</label>
+          <div class="token-row">
+            <input id="token" type="password" autocomplete="off" spellcheck="false">
+            <button id="connect" type="button">连接</button>
+          </div>
+          <p class="connection" id="connection">输入管理员令牌后加载配置。</p>
+        </div>
+        <nav class="rail-nav" aria-label="配置导航">
+          <a href="#analysis">功能</a>
+          <a href="#strategy">策略</a>
+          <a href="#schedule">定时任务</a>
+          <a href="#tokens">访问令牌</a>
+        </nav>
+        <p class="rail-note">设置保存在服务端 <code>data_dir/settings.json</code>。配置文件中的预设令牌、库路径和端口仍由 <code>config.json</code> 维护。</p>
+      </aside>
+
+      <main inert>
+        <section class="chapter" id="analysis">
+          <div>
+            <h2>功能</h2>
+            <p class="chapter-intro">采样设置用于后续分析。降低帧数可减少 NAS 的解码负担。</p>
+          </div>
+          <div class="chapter-body">
+            <div class="field">
+              <label class="field-label" for="autoNew">
+                <strong>新增内容自动分析</strong>
+                <small>扫描提交后异步入队，不阻塞扫描接口。</small>
+              </label>
+              <label class="switch"><input id="autoNew" type="checkbox"><span aria-hidden="true"></span></label>
+            </div>
+            <div class="field">
+              <label class="field-label" for="backfillOnStart">
+                <strong>启动时补跑存量</strong>
+                <small>每次启动时检查缺失或过期的特征并入队。</small>
+              </label>
+              <label class="switch"><input id="backfillOnStart" type="checkbox"><span aria-hidden="true"></span></label>
+            </div>
+            <div class="field">
+              <label class="field-label" for="workers"><strong>分析并发</strong><small>修改后重启服务生效。</small></label>
+              <input id="workers" type="number" min="1" max="16" step="1">
+            </div>
+            <div class="field">
+              <label class="field-label" for="frames"><strong>采样帧数</strong><small>每部片用于粗索引的帧数。</small></label>
+              <input id="frames" type="number" min="2" max="64" step="1">
+            </div>
+            <div class="field">
+              <label class="field-label" for="width"><strong>采样宽度</strong><small>与高度共同决定 ffmpeg 缩放尺寸。</small></label>
+              <input id="width" type="number" min="32" max="512" step="1">
+            </div>
+            <div class="field">
+              <label class="field-label" for="height"><strong>采样高度</strong></label>
+              <input id="height" type="number" min="32" max="512" step="1">
+            </div>
+            <div class="field">
+              <label class="field-label" for="timeout"><strong>命令超时</strong><small>单次 ffmpeg / ffprobe 超时，单位秒。</small></label>
+              <input id="timeout" type="number" min="1" max="3600" step="1">
+            </div>
+            <div class="actions">
+              <button id="backfillNow" class="ghost" type="button">立即补跑分析</button>
+              <button id="scanNow" class="ghost" type="button">立即扫描</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="chapter" id="strategy">
+          <div>
+            <h2>策略</h2>
+            <p class="chapter-intro">调整各项对相似结果的影响。保存后按相对权重排序。</p>
+          </div>
+          <div class="chapter-body">
+            <div class="weight-list" id="weights">
+              <div class="weight-row"><label for="wVisual">视觉内容</label><input id="wVisual" data-weight="visual" type="range" min="0" max="100" step="1"><output data-output="visual">50%</output></div>
+              <div class="weight-row"><label for="wRhythm">镜头节奏</label><input id="wRhythm" data-weight="rhythm" type="range" min="0" max="100" step="1"><output data-output="rhythm">10%</output></div>
+              <div class="weight-row"><label for="wAudio">音频氛围</label><input id="wAudio" data-weight="audio" type="range" min="0" max="100" step="1"><output data-output="audio">10%</output></div>
+              <div class="weight-row"><label for="wTag">标签</label><input id="wTag" data-weight="tag" type="range" min="0" max="100" step="1"><output data-output="tag">15%</output></div>
+              <div class="weight-row"><label for="wGenre">题材</label><input id="wGenre" data-weight="genre" type="range" min="0" max="100" step="1"><output data-output="genre">10%</output></div>
+              <div class="weight-row"><label for="wCast">演员</label><input id="wCast" data-weight="cast" type="range" min="0" max="100" step="1"><output data-output="cast">5%</output></div>
+              <div class="weight-row"><label for="wSeries">系列 / 工作室</label><input id="wSeries" data-weight="series_studio" type="range" min="0" max="100" step="1"><output data-output="series_studio">5%</output></div>
+              <div class="weight-row"><label for="wQuality">社区评分</label><input id="wQuality" data-weight="quality" type="range" min="0" max="100" step="1"><output data-output="quality">5%</output></div>
+            </div>
+            <div class="weight-total">
+              <span>权重合计</span>
+              <strong id="weightTotal">—</strong>
+            </div>
+            <div class="actions">
+              <button id="resetWeights" class="ghost" type="button">恢复默认权重</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="chapter" id="schedule">
+          <div>
+            <h2>定时任务</h2>
+            <p class="chapter-intro">时间按服务器时区 <span id="timezone"></span> 计算。</p>
+          </div>
+          <div class="chapter-body">
+            <div class="schedule-block" data-schedule="scan">
+              <div class="schedule-head">
+                <h3>扫描媒体库</h3>
+                <label class="switch"><input data-schedule-enabled type="checkbox" aria-label="启用定时扫描"><span aria-hidden="true"></span></label>
+              </div>
+              <div class="schedule-grid">
+                <label>运行方式
+                  <select data-schedule-mode>
+                    <option value="interval">每隔一段时间</option>
+                    <option value="daily">每天固定时间</option>
+                  </select>
+                </label>
+                <label class="interval-field">间隔（分钟）
+                  <input data-schedule-interval type="number" min="5" max="10080" step="1">
+                </label>
+                <label class="daily-field">每天时间
+                  <input data-schedule-time type="time">
+                </label>
+              </div>
+              <p class="schedule-meta" data-schedule-meta>尚未运行</p>
+            </div>
+
+            <div class="schedule-block" data-schedule="analysis">
+              <div class="schedule-head">
+                <h3>补跑视频分析</h3>
+                <label class="switch"><input data-schedule-enabled type="checkbox" aria-label="启用定时补跑"><span aria-hidden="true"></span></label>
+              </div>
+              <div class="schedule-grid">
+                <label>运行方式
+                  <select data-schedule-mode>
+                    <option value="interval">每隔一段时间</option>
+                    <option value="daily">每天固定时间</option>
+                  </select>
+                </label>
+                <label class="interval-field">间隔（分钟）
+                  <input data-schedule-interval type="number" min="5" max="10080" step="1">
+                </label>
+                <label class="daily-field">每天时间
+                  <input data-schedule-time type="time">
+                </label>
+              </div>
+              <p class="schedule-meta" data-schedule-meta>尚未运行</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="chapter" id="tokens">
+          <div>
+            <h2>访问令牌</h2>
+            <p class="chapter-intro">为播放器、脚本等客户端签发独立凭据。明文仅在创建时返回一次。</p>
+          </div>
+          <div class="chapter-body">
+            <form class="token-create" id="tokenCreateForm">
+              <div class="token-form-grid">
+                <label for="tokenName">名称
+                  <input id="tokenName" name="tokenName" type="text" required autocomplete="off" spellcheck="false" placeholder="例如：NAS 播放器">
+                </label>
+                <label for="tokenRole">权限
+                  <select id="tokenRole" name="tokenRole">
+                    <option value="read" selected>只读</option>
+                    <option value="admin">管理员</option>
+                  </select>
+                </label>
+                <button id="createToken" class="primary" type="submit">生成令牌</button>
+              </div>
+              <p class="token-help">只读可用于查询与播放；管理员还可执行写操作和触发扫描。</p>
+            </form>
+
+            <section class="token-reveal hidden" id="tokenReveal" aria-labelledby="tokenRevealTitle">
+              <h3 id="tokenRevealTitle">新令牌明文</h3>
+              <p>这是唯一一次显示。请立即复制并保存到安全位置；关闭或离开后无法再次查看。</p>
+              <textarea id="issuedToken" rows="2" readonly aria-label="新令牌明文" spellcheck="false"></textarea>
+              <div class="actions">
+                <button id="copyToken" class="primary" type="button">复制令牌</button>
+                <button id="dismissToken" class="ghost" type="button">我已完成保存</button>
+              </div>
+              <p class="token-help">在 NAS HTTP 环境中浏览器可能拒绝剪贴板权限；此时令牌已全选，可按 Ctrl+C 或 ⌘C 手动复制。</p>
+            </section>
+
+            <div class="token-list-head">
+              <h3 id="tokenListTitle">已签发令牌</h3>
+              <button id="refreshTokens" class="ghost" type="button">刷新列表</button>
+            </div>
+            <p class="token-status" id="tokenStatus" role="status" aria-live="polite">输入管理员令牌后加载访问令牌。</p>
+            <ul class="token-list" id="tokenList" aria-labelledby="tokenListTitle" aria-busy="false"></ul>
+            <p class="token-help">config.json 中的预设令牌不会出现在此列表。</p>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <footer class="savebar">
+    <div class="savebar-inner">
+      <span class="save-note" id="saveNote">配置尚未加载</span>
+      <div class="save-actions">
+        <button id="reload" class="ghost" type="button" disabled>重新读取</button>
+        <button id="save" class="primary" type="button" disabled>保存配置</button>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const weightKeys = ["visual", "rhythm", "audio", "tag", "genre", "cast", "series_studio", "quality"];
+    const state = {
+      settings: null,
+      runtime: {},
+      schedules: {},
+      defaultWeights: {},
+      token: "",
+      busy: false,
+      tokens: null,
+      tokensBusy: false,
+      tokenError: "",
+      generatedToken: ""
+    };
+    const main = document.querySelector("main");
+
+    async function api(path, options = {}) {
+      const headers = {Accept: "application/json", ...(options.headers || {})};
+      if (state.token) headers.Authorization = "Bearer " + state.token;
+      if (options.body) headers["Content-Type"] = "application/json";
+      const response = await fetch(path, {...options, headers});
+      let payload;
+      try { payload = await response.json(); } catch (_) { throw new Error("服务端返回了非 JSON 响应"); }
+      if (!response.ok || payload.code !== 0) {
+        const detail = payload.data && payload.data.error ? "：" + payload.data.error : "";
+        throw new Error((payload.message || "请求失败") + detail);
+      }
+      return payload.data;
+    }
+
+    function setConnection(text, kind = "") {
+      const node = $("connection");
+      node.textContent = text;
+      node.className = "connection " + kind;
+    }
+
+    function toast(text, bad = false) {
+      const node = $("toast");
+      node.textContent = text;
+      node.className = "toast show" + (bad ? " bad" : "");
+      clearTimeout(toast.timer);
+      toast.timer = setTimeout(() => { node.className = "toast"; }, 3200);
+    }
+
+    function tokenName(item) {
+      const name = item && typeof item.name === "string" ? item.name.trim() : "";
+      return name || "未命名令牌";
+    }
+
+    function tokenRevoked(item) {
+      return Boolean(item) && item.revoked_at !== null && item.revoked_at !== undefined && item.revoked_at !== "";
+    }
+
+    function tokenRoleText(role) {
+      if (role === "admin") return "管理员";
+      if (role === "read") return "只读";
+      return role ? String(role) : "未知权限";
+    }
+
+    function formatTokenTime(value) {
+      const seconds = Number(value);
+      if (!Number.isFinite(seconds) || seconds <= 0) return "未知时间";
+      const date = new Date(seconds * 1000);
+      if (Number.isNaN(date.getTime())) return "未知时间";
+      return date.toLocaleString("zh-CN", {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
+      });
+    }
+
+    function setTokenBusy(value) {
+      state.tokensBusy = value;
+      $("createToken").disabled = value;
+      $("refreshTokens").disabled = value;
+      $("tokenName").disabled = value;
+      $("tokenRole").disabled = value;
+      $("tokenList").setAttribute("aria-busy", String(value));
+    }
+
+    function renderIssuedToken() {
+      const reveal = $("tokenReveal");
+      const area = $("issuedToken");
+      if (state.generatedToken) {
+        area.value = state.generatedToken;
+        reveal.classList.remove("hidden");
+      } else {
+        area.value = "";
+        reveal.classList.add("hidden");
+      }
+    }
+
+    function tokenRow(item) {
+      const revoked = tokenRevoked(item);
+      const row = document.createElement("li");
+      row.className = "token-item" + (revoked ? " is-revoked" : "");
+
+      const info = document.createElement("div");
+      const identity = document.createElement("div");
+      identity.className = "token-identity";
+
+      const name = document.createElement("span");
+      name.className = "token-name";
+      name.textContent = tokenName(item);
+
+      const badge = document.createElement("span");
+      badge.className = "token-badge " + (revoked ? "revoked" : "active");
+      badge.textContent = revoked ? "已撤销" : "有效";
+
+      const role = document.createElement("span");
+      role.className = "token-role";
+      role.textContent = tokenRoleText(item.role);
+      identity.append(name, badge, role);
+
+      const meta = document.createElement("div");
+      meta.className = "token-meta";
+      const id = document.createElement("span");
+      id.textContent = "ID " + String(item.id ?? "—");
+      const prefix = document.createElement("span");
+      prefix.className = "token-prefix";
+      prefix.textContent = "前缀 " + String(item.token_prefix ?? "—") + "…";
+      const created = document.createElement("span");
+      created.textContent = "创建 " + formatTokenTime(item.created_at);
+      meta.append(id, prefix, created);
+      if (revoked) {
+        const revokedAt = document.createElement("span");
+        revokedAt.textContent = "撤销 " + formatTokenTime(item.revoked_at);
+        meta.append(revokedAt);
+      }
+      info.append(identity, meta);
+      row.append(info);
+
+      if (!revoked) {
+        const revoke = document.createElement("button");
+        revoke.type = "button";
+        revoke.className = "ghost danger";
+        revoke.textContent = "撤销";
+        revoke.setAttribute("aria-label", "撤销令牌 " + tokenName(item));
+        revoke.disabled = state.tokensBusy;
+        revoke.addEventListener("click", () => revokeToken(item));
+        row.append(revoke);
+      }
+      return row;
+    }
+
+    function renderTokens() {
+      const list = $("tokenList");
+      const status = $("tokenStatus");
+      list.replaceChildren();
+      status.className = "token-status";
+
+      if (!state.token) {
+        status.textContent = "输入管理员令牌后加载访问令牌。";
+        return;
+      }
+      if (state.tokensBusy) {
+        status.textContent = "正在读取令牌…";
+        return;
+      }
+      if (state.tokenError) {
+        status.textContent = "令牌列表加载失败：" + state.tokenError;
+        status.classList.add("bad");
+        return;
+      }
+      if (!Array.isArray(state.tokens)) {
+        status.textContent = "尚未加载令牌列表。";
+        return;
+      }
+
+      const revoked = state.tokens.filter(tokenRevoked).length;
+      const active = state.tokens.length - revoked;
+      if (!state.tokens.length) {
+        status.textContent = "尚未签发访问令牌。config.json 中的预设令牌不会显示在这里。";
+        return;
+      }
+      status.textContent = `共 ${state.tokens.length} 个令牌，${active} 个有效，${revoked} 个已撤销。`;
+      for (const item of state.tokens) {
+        if (item && typeof item === "object") list.append(tokenRow(item));
+      }
+    }
+
+    async function loadTokens() {
+      const token = state.token;
+      if (!token) {
+        state.tokens = null;
+        state.tokenError = "";
+        setTokenBusy(false);
+        renderTokens();
+        return;
+      }
+      state.tokenError = "";
+      setTokenBusy(true);
+      renderTokens();
+      try {
+        const data = await api("/api/v1/tokens");
+        if (token !== state.token) return;
+        if (!data || !Array.isArray(data.items)) throw new Error("令牌列表格式无效");
+        state.tokens = data.items;
+      } catch (error) {
+        if (token !== state.token) return;
+        state.tokens = null;
+        state.tokenError = error.message;
+      } finally {
+        if (token === state.token) {
+          setTokenBusy(false);
+          renderTokens();
+        }
+      }
+    }
+
+    async function createToken() {
+      const nameInput = $("tokenName");
+      const name = nameInput.value.trim();
+      if (!name) {
+        nameInput.value = "";
+        nameInput.setCustomValidity("请输入令牌名称");
+        nameInput.reportValidity();
+        nameInput.focus();
+        return;
+      }
+      const role = $("tokenRole").value;
+      if (role !== "read" && role !== "admin") return;
+
+      setTokenBusy(true);
+      try {
+        const data = await api("/api/v1/tokens", {
+          method: "POST",
+          body: JSON.stringify({name, role})
+        });
+        if (!data || typeof data.token !== "string" || !data.token) {
+          throw new Error("服务端未返回令牌明文");
+        }
+        state.generatedToken = data.token;
+        renderIssuedToken();
+        nameInput.value = "";
+        nameInput.setCustomValidity("");
+        $("tokenRole").value = "read";
+        toast("令牌已生成，明文仅显示一次");
+        $("issuedToken").focus();
+        $("issuedToken").select();
+        await loadTokens();
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        setTokenBusy(false);
+      }
+    }
+
+    async function revokeToken(item) {
+      if (!item || item.id === null || item.id === undefined) return;
+      const name = tokenName(item).replace(/\s+/g, " ").slice(0, 80);
+      if (!window.confirm(`确认撤销令牌“${name}”吗？撤销后立即失效，且无法恢复。`)) return;
+
+      setTokenBusy(true);
+      try {
+        const response = await fetch("/api/v1/tokens/" + encodeURIComponent(String(item.id)), {
+          method: "DELETE",
+          headers: {
+            Accept: "application/json",
+            Authorization: "Bearer " + state.token
+          }
+        });
+        if (!response.ok) {
+          let message = "撤销令牌失败";
+          try {
+            const payload = await response.json();
+            const detail = payload.data && payload.data.error ? "：" + payload.data.error : "";
+            message = (payload.message || message) + detail;
+          } catch (_) {}
+          throw new Error(message);
+        }
+        toast("令牌已撤销");
+        await loadTokens();
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        setTokenBusy(false);
+      }
+    }
+
+    async function copyIssuedToken() {
+      if (!state.generatedToken) return;
+      const area = $("issuedToken");
+      area.focus();
+      area.select();
+      area.setSelectionRange(0, area.value.length);
+
+      let copied = false;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(state.generatedToken);
+          copied = true;
+        }
+      } catch (_) {}
+      if (!copied) {
+        try { copied = document.execCommand("copy"); } catch (_) {}
+      }
+      toast(copied ? "令牌已复制" : "已选中令牌，请按 Ctrl+C 或 ⌘C 手动复制");
+    }
+
+    function updateWeightOutput(key) {
+      const input = document.querySelector(`[data-weight="${key}"]`);
+      const output = document.querySelector(`[data-output="${key}"]`);
+      if (input && output) output.textContent = input.value;
+    }
+
+    function updateWeightTotal() {
+      let total = 0;
+      for (const key of weightKeys) {
+        const input = document.querySelector(`[data-weight="${key}"]`);
+        if (input) total += Number(input.value);
+      }
+      $("weightTotal").textContent = Number(total.toFixed(2));
+    }
+
+    function render() {
+      const settings = state.settings || {};
+      const analysis = settings.analysis || {};
+      $("autoNew").checked = Boolean(analysis.auto_new);
+      $("backfillOnStart").checked = Boolean(analysis.backfill_on_start);
+      $("workers").value = analysis.workers ?? 1;
+      $("frames").value = analysis.frames ?? 8;
+      $("width").value = analysis.width ?? 96;
+      $("height").value = analysis.height ?? 96;
+      $("timeout").value = analysis.timeout_seconds ?? 120;
+      const similarity = settings.similarity || state.defaultWeights;
+      for (const key of weightKeys) {
+        const input = document.querySelector(`[data-weight="${key}"]`);
+        input.step = "0.01";
+        input.value = ((similarity[key] ?? 0) * 100).toFixed(2);
+        updateWeightOutput(key);
+      }
+      updateWeightTotal();
+
+      for (const name of ["scan", "analysis"]) {
+        const block = document.querySelector(`[data-schedule="${name}"]`);
+        const schedule = (settings.schedules || {})[name] || {};
+        block.querySelector("[data-schedule-enabled]").checked = Boolean(schedule.enabled);
+        block.querySelector("[data-schedule-mode]").value = schedule.mode || "daily";
+        block.querySelector("[data-schedule-interval]").value = schedule.interval_minutes || 1440;
+        block.querySelector("[data-schedule-time]").value = schedule.daily_time || "03:00";
+        updateScheduleMode(block);
+      }
+      renderStatus();
+    }
+
+    function renderStatus() {
+      $("timezone").textContent = state.timezone || "本地时间";
+      $("statItems").textContent = state.runtime.items ?? "—";
+      $("statAnalyzed").textContent = state.runtime.analyzed ?? "—";
+      $("statPending").textContent = state.runtime.pending ?? "—";
+      $("statFailed").textContent = state.runtime.feature_failed ?? "—";
+      for (const name of ["scan", "analysis"]) {
+        document.querySelector(`[data-schedule="${name}"] [data-schedule-meta]`).textContent = scheduleText(name);
+      }
+      if (!state.settings) {
+        $("saveNote").textContent = "配置尚未加载";
+      } else {
+        $("saveNote").textContent = state.runtime.analysis_available ? "配置已加载" : "分析数据库不可用";
+      }
+    }
+
+    function scheduleText(name) {
+      const status = state.schedules[name] || {};
+      const next = status.next_run_local ? "下次 " + status.next_run_local : "未安排";
+      const last = status.last_run_local ? "上次 " + status.last_run_local : "尚未运行";
+      const result = status.last_result ? " · " + status.last_result : "";
+      return `${last} · ${next}${result}`;
+    }
+
+    function updateScheduleMode(block) {
+      const mode = block.querySelector("[data-schedule-mode]").value;
+      block.querySelector(".interval-field").classList.toggle("hidden", mode !== "interval");
+      block.querySelector(".daily-field").classList.toggle("hidden", mode !== "daily");
+    }
+
+    function collect() {
+      const settings = {
+        analysis: {
+          auto_new: $("autoNew").checked,
+          backfill_on_start: $("backfillOnStart").checked,
+          workers: Number($("workers").value),
+          frames: Number($("frames").value),
+          width: Number($("width").value),
+          height: Number($("height").value),
+          timeout_seconds: Number($("timeout").value)
+        },
+        similarity: {},
+        schedules: {}
+      };
+      for (const key of weightKeys) {
+        settings.similarity[key] = Number(document.querySelector(`[data-weight="${key}"]`).value) / 100;
+      }
+      for (const name of ["scan", "analysis"]) {
+        const block = document.querySelector(`[data-schedule="${name}"]`);
+        settings.schedules[name] = {
+          enabled: block.querySelector("[data-schedule-enabled]").checked,
+          mode: block.querySelector("[data-schedule-mode]").value,
+          interval_minutes: Number(block.querySelector("[data-schedule-interval]").value),
+          daily_time: block.querySelector("[data-schedule-time]").value
+        };
+      }
+      return settings;
+    }
+
+    async function load() {
+      if (!state.token) {
+        setConnection("输入管理员令牌后加载配置。");
+        return;
+      }
+      setBusy(true);
+      setConnection("正在连接…");
+      try {
+        const data = await api("/api/v1/settings");
+        receive(data, true);
+        setConnection("已连接", "ok");
+      } catch (error) {
+        state.settings = null;
+        state.runtime = {};
+        state.schedules = {};
+        renderStatus();
+        setConnection(error.message, "bad");
+        toast(error.message, true);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    function receive(data, updateForm) {
+      state.runtime = data.runtime || {};
+      state.schedules = data.schedules || {};
+      state.defaultWeights = data.default_similarity || {};
+      state.timezone = data.timezone;
+      if (updateForm) {
+        state.settings = data.settings;
+        render();
+      } else {
+        renderStatus();
+      }
+    }
+
+    async function save() {
+      if (!state.settings) return;
+      for (const input of main.querySelectorAll("input:enabled")) {
+        if (!input.closest(".hidden") && !input.reportValidity()) return;
+      }
+      setBusy(true);
+      try {
+        const data = await api("/api/v1/settings", {method: "PUT", body: JSON.stringify(collect())});
+        receive(data, true);
+        toast("配置已保存");
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function run(path, body) {
+      if (!state.settings) return;
+      setBusy(true);
+      try {
+        const data = await api(path, {method: "POST", body: JSON.stringify(body || {})});
+        toast(data.queued == null ? "扫描已启动" : `已入队 ${data.queued} 条`);
+        receive(await api("/api/v1/settings"), false);
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    function setBusy(value) {
+      state.busy = value;
+      main.inert = !state.settings || value;
+      for (const id of ["save", "reload", "scanNow"]) {
+        $(id).disabled = value || !state.settings;
+      }
+      $("backfillNow").disabled = value || !state.runtime.analysis_available;
+      $("connect").disabled = value;
+    }
+
+    $("connect").addEventListener("click", () => {
+      state.token = $("token").value.trim();
+      state.settings = null;
+      state.tokens = null;
+      state.tokenError = "";
+      state.generatedToken = "";
+      renderIssuedToken();
+      setTokenBusy(false);
+      setBusy(false);
+      load();
+      loadTokens();
+    });
+    $("token").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") $("connect").click();
+    });
+    $("save").addEventListener("click", save);
+    $("reload").addEventListener("click", load);
+    $("scanNow").addEventListener("click", () => run("/api/v1/scan", {}));
+    $("backfillNow").addEventListener("click", () => run("/api/v1/analysis/backfill", {}));
+    $("tokenName").addEventListener("input", () => $("tokenName").setCustomValidity(""));
+    $("tokenCreateForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      createToken();
+    });
+    $("refreshTokens").addEventListener("click", loadTokens);
+    $("copyToken").addEventListener("click", copyIssuedToken);
+    $("issuedToken").addEventListener("focus", () => $("issuedToken").select());
+    $("dismissToken").addEventListener("click", () => {
+      state.generatedToken = "";
+      renderIssuedToken();
+    });
+    $("resetWeights").addEventListener("click", () => {
+      for (const key of weightKeys) {
+        const input = document.querySelector(`[data-weight="${key}"]`);
+        input.value = ((state.defaultWeights[key] ?? 0) * 100).toFixed(2);
+        updateWeightOutput(key);
+      }
+      updateWeightTotal();
+    });
+    for (const input of document.querySelectorAll("[data-weight]")) {
+      input.addEventListener("input", () => {
+        updateWeightOutput(input.dataset.weight);
+        updateWeightTotal();
+      });
+    }
+    for (const block of document.querySelectorAll("[data-schedule]")) {
+      block.querySelector("[data-schedule-mode]").addEventListener("change", () => updateScheduleMode(block));
+    }
+
+    setInterval(async () => {
+      if (!state.settings || state.busy || document.hidden) return;
+      const token = state.token;
+      try {
+        const data = await api("/api/v1/settings");
+        if (token === state.token && !state.busy) receive(data, false);
+      } catch (_) {}
+    }, 15000);
+  </script>
+</body>
+</html>
