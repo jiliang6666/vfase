@@ -27,6 +27,11 @@ fi
 echo "== race tests =="
 go test -race -count=1 ./internal/... ./cmd/...
 
+if command -v node >/dev/null 2>&1; then
+  echo "== admin page tests =="
+  node --test internal/api/web/admin.test.cjs
+fi
+
 echo "== live API tests =="
 ./scripts/api-test.sh
 

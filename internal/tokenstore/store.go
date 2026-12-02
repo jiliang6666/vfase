@@ -23,11 +23,15 @@ import (
 const (
 	// RoleRead 只能访问只读接口。
 	RoleRead = "read"
+	// RoleWrite 可以访问只读和写入接口。
+	RoleWrite = "write"
 	// RoleAdmin 可以访问只读和管理接口。
 	RoleAdmin = "admin"
 
 	tokenPrefix = "vfast_"
 	nameLimit   = 64
+
+	tokenSchemaVersion = 2
 )
 
 var (
@@ -35,25 +39,42 @@ var (
 	ErrNotFound = errors.New("token not found")
 	// ErrInvalidName 表示令牌名称不符合要求。
 	ErrInvalidName = errors.New("token name must be 1-64 characters")
-	// ErrInvalidRole 表示令牌权限不属于 read/admin。
-	ErrInvalidRole = errors.New("token role must be read or admin")
+	// ErrInvalidRole 表示令牌权限不属于 read/write/admin。
+	ErrInvalidRole = errors.New("token role must be read, write or admin")
 )
 
-const schemaSQL = `
+const schemaMigrationsSQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
   applied_at INTEGER NOT NULL
 );
+`
 
-CREATE TABLE IF NOT EXISTS auth_tokens (
+const authTokensTableDefinition = `(
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('read', 'admin')),
+  role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
   token_hash TEXT NOT NULL UNIQUE,
   token_prefix TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   revoked_at INTEGER
-);
+)`
+
+const authTokensTableSQL = `
+CREATE TABLE IF NOT EXISTS auth_tokens ` + authTokensTableDefinition + `;
+`
+
+const migrateAuthTokensV2SQL = `
+DROP TABLE IF EXISTS _auth_tokens_v2_migration;
+CREATE TABLE _auth_tokens_v2_migration ` + authTokensTableDefinition + `;
+INSERT INTO _auth_tokens_v2_migration(id, name, role, token_hash, token_prefix, created_at, revoked_at)
+SELECT id, name, role, token_hash, token_prefix, created_at, revoked_at
+FROM auth_tokens;
+DROP TABLE auth_tokens;
+ALTER TABLE _auth_tokens_v2_migration RENAME TO auth_tokens;
+`
+
+const authTokensIndexSQL = `
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_created ON auth_tokens(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_revoked ON auth_tokens(revoked_at);
 `
@@ -108,15 +129,62 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // Migrate 建立或升级认证表结构。
 func (s *Store) Migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin token migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, schemaMigrationsSQL); err != nil {
 		return fmt.Errorf("migrate tokens: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?)`,
-		time.Now().Unix()); err != nil {
+	tableSQL, err := authTokensSchema(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("inspect tokens: %w", err)
+	}
+	if tableSQL == "" {
+		if _, err := tx.ExecContext(ctx, authTokensTableSQL); err != nil {
+			return fmt.Errorf("migrate tokens: %w", err)
+		}
+	} else if isLegacyAuthTokensSchema(tableSQL) {
+		if _, err := tx.ExecContext(ctx, migrateAuthTokensV2SQL); err != nil {
+			return fmt.Errorf("migrate tokens v2: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, authTokensIndexSQL); err != nil {
+		return fmt.Errorf("migrate token indexes: %w", err)
+	}
+	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO schema_migrations(version, applied_at)
+VALUES(1, ?), (?, ?)`, now, tokenSchemaVersion, now); err != nil {
 		return fmt.Errorf("record token migration: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit token migration: %w", err)
+	}
 	return nil
+}
+
+func authTokensSchema(ctx context.Context, tx *sql.Tx) (string, error) {
+	var tableSQL string
+	err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE((
+SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'auth_tokens'
+), '')`).
+		Scan(&tableSQL)
+	return tableSQL, err
+}
+
+func isLegacyAuthTokensSchema(tableSQL string) bool {
+	normalized := strings.ToLower(tableSQL)
+	return strings.Contains(normalized, "check") &&
+		strings.Contains(normalized, "'read'") &&
+		strings.Contains(normalized, "'admin'") &&
+		!strings.Contains(normalized, "'write'")
 }
 
 // Load 把所有未吊销令牌载入内存；服务启动和写入后调用。
@@ -186,17 +254,11 @@ func (s *Store) Create(ctx context.Context, name, role string) (Issued, error) {
 	if name == "" || utf8.RuneCountInString(name) > nameLimit {
 		return Issued{}, ErrInvalidName
 	}
-	if role != RoleRead && role != RoleAdmin {
+	if role != RoleRead && role != RoleWrite && role != RoleAdmin {
 		return Issued{}, ErrInvalidRole
 	}
-	secret, err := randomToken()
-	if err != nil {
-		return Issued{}, err
-	}
-	id, err := randomID()
-	if err != nil {
-		return Issued{}, err
-	}
+	secret := randomToken()
+	id := randomID()
 	now := time.Now().Unix()
 	item := Token{
 		ID:        id,
@@ -254,20 +316,16 @@ func hashToken(token string) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func randomToken() (string, error) {
+func randomToken() string {
 	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate token: %w", err)
-	}
-	return tokenPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+	_, _ = rand.Read(buf)
+	return tokenPrefix + base64.RawURLEncoding.EncodeToString(buf)
 }
 
-func randomID() (string, error) {
+func randomID() string {
 	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate token id: %w", err)
-	}
-	return hex.EncodeToString(buf), nil
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
 }
 
 func preview(token string) string {

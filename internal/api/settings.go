@@ -122,11 +122,13 @@ func (s *Server) settingsPayload(r *http.Request) map[string]any {
 	if zone == "Local" {
 		zone = now.Format("MST")
 	}
+	level, _ := s.credentialLevel(r)
 	return map[string]any{
 		"settings":           s.currentSettings(),
 		"schedules":          s.scheduleStatuses(),
 		"default_similarity": index.DefaultSimilarityWeights(),
 		"timezone":           zone + now.Format(" (UTC-07:00)"),
 		"runtime":            runtime,
+		"can_manage_tokens":  level == accessAdmin,
 	}
 }

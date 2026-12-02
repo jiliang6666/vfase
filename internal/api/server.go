@@ -52,6 +52,7 @@ type Server struct {
 	settingsWriteMu     sync.Mutex
 	settingsMu          sync.RWMutex
 	runtimeSettings     settings.Settings
+	librarySettings     atomic.Pointer[librarySettings]
 	scheduleMu          sync.Mutex
 	scheduleWG          sync.WaitGroup
 	schedules           map[string]scheduledTask
@@ -121,6 +122,7 @@ func New(cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
 		runtimeSettings:     runtimeSettings,
 		schedules:           make(map[string]scheduledTask),
 	}
+	server.librarySettings.Store(server.loadLibrarySettings())
 	if analysisStore != nil && (cfg.Analysis.Workers > 0 || runtimeSettings.Analysis.AutoNew ||
 		runtimeSettings.Analysis.BackfillOnStart || runtimeSettings.Schedules.Analysis.Enabled) {
 		server.startAnalysisWorkers()
@@ -188,19 +190,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/{$}", s.handleAdminPage)
 	// 服务运行状态与 SSE 事件流。
 	s.route(mux, "GET /api/v1/status", s.require(accessRead, s.handleStatus))
-	s.route(mux, "GET /api/v1/settings", s.requireAdminBearer(s.handleSettingsGet))
-	mux.HandleFunc("PUT /api/v1/settings", s.requireAdminBearer(s.handleSettingsPut))
+	s.route(mux, "GET /api/v1/settings", s.requireBearer(accessWrite, s.handleSettingsGet))
+	mux.HandleFunc("PUT /api/v1/settings", s.requireBearer(accessWrite, s.handleSettingsPut))
 	s.route(mux, "GET /api/v1/events", s.require(accessRead, s.handleEvents))
-	s.route(mux, "GET /api/v1/tokens", s.requireAdminBearer(s.handleTokenList))
-	mux.HandleFunc("POST /api/v1/tokens", s.requireAdminBearer(s.handleTokenCreate))
-	s.route(mux, "DELETE /api/v1/tokens/{id}", s.requireAdminBearer(s.handleTokenRevoke))
+	s.route(mux, "GET /api/v1/tokens", s.requireBearer(accessAdmin, s.handleTokenList))
+	mux.HandleFunc("POST /api/v1/tokens", s.requireBearer(accessAdmin, s.handleTokenCreate))
+	s.route(mux, "DELETE /api/v1/tokens/{id}", s.requireBearer(accessAdmin, s.handleTokenRevoke))
 
 	// 媒体库列表与单库统计。
 	s.route(mux, "GET /api/v1/libraries", s.require(accessRead, s.handleLibraries))
 	s.route(mux, "GET /api/v1/libraries/{id}/stats", s.require(accessRead, s.handleLibraryStats))
+	s.route(mux, "GET /api/v1/library-settings", s.requireBearer(accessWrite, s.handleLibrarySettingsGet))
+	s.route(mux, "PUT /api/v1/library-settings/{id}", s.requireBearer(accessWrite, s.handleLibrarySettingsPut))
 
-	// 扫描由管理员触发；状态查询只读。
-	s.route(mux, "POST /api/v1/scan", s.require(accessAdmin, s.handleScanStart))
+	// 扫描需要写权限；状态查询只读。
+	s.route(mux, "POST /api/v1/scan", s.require(accessWrite, s.handleScanStart))
 	s.route(mux, "GET /api/v1/scan/{taskId}", s.require(accessRead, s.handleScanStatus))
 
 	// 条目查询、详情、关联、相似检索与图片。
@@ -211,7 +215,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/items/{id}/images/{type}", s.require(accessRead, s.handleItemImage))
 	// 零模型特征分析状态；未启用分析库时返回 enabled=false。
 	s.route(mux, "GET /api/v1/analysis/status", s.require(accessRead, s.handleAnalysisStatus))
-	s.route(mux, "POST /api/v1/analysis/backfill", s.requireAdminBearer(s.handleAnalysisBackfill))
+	s.route(mux, "POST /api/v1/analysis/backfill", s.requireBearer(accessWrite, s.handleAnalysisBackfill))
 
 	// 人物查询、作品、合作关系与图片。
 	s.route(mux, "GET /api/v1/people", s.require(accessRead, s.handlePeople))
@@ -284,7 +288,7 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 
 // libraryByID 按 ID 查找配置中的媒体库。
 func (s *Server) libraryByID(id string) (config.Library, bool) {
-	for _, library := range s.cfg.Libraries {
+	for _, library := range s.currentLibraries() {
 		if library.ID == id {
 			return library, true
 		}
@@ -295,7 +299,7 @@ func (s *Server) libraryByID(id string) (config.Library, bool) {
 // scanLibraries 把配置中的启用媒体库转换成扫描器输入；libraryID 非空时只保留单库。
 func (s *Server) scanLibraries(libraryID string) []scanner.Library {
 	var out []scanner.Library
-	for _, library := range s.cfg.Libraries {
+	for _, library := range s.currentLibraries() {
 		if !library.IsEnabled() {
 			continue
 		}
@@ -346,7 +350,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
 		"items":          stats.Items,
 		"people":         stats.People,
-		"libraries":      len(s.cfg.Libraries),
+		"libraries":      len(s.currentLibraries()),
 		"types":          stats.Types,
 		"analyzed":       stats.Analyzed,
 		"index_version":  indexVersion,
@@ -360,7 +364,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLibraries(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	var items []map[string]interface{}
-	for _, library := range s.cfg.Libraries {
+	for _, library := range s.currentLibraries() {
 		count := 0
 		if ix != nil {
 			page, err := ix.Items(index.Query{LibraryIDs: []string{library.ID}, Limit: 1, WithTotal: true})

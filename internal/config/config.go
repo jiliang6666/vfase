@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Config 是服务的完整配置，来自一个 JSON 文件。
@@ -175,33 +177,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("sidecar.emit 只能包含 nfo/json，收到 %q", format)
 		}
 	}
-	seen := make(map[string]struct{}, len(c.Libraries))
-	var roots []string
-	for _, library := range c.Libraries {
-		if library.ID == "" {
-			return errors.New("library.id 不能为空")
-		}
-		if !validID(library.ID) {
-			return fmt.Errorf("library.id %q 只能包含字母、数字、下划线与连字符", library.ID)
-		}
-		if _, ok := seen[library.ID]; ok {
-			return fmt.Errorf("library.id %q 重复", library.ID)
-		}
-		seen[library.ID] = struct{}{}
-		for _, root := range library.Roots {
-			clean := filepath.Clean(root)
-			if !filepath.IsAbs(clean) {
-				return fmt.Errorf("library %s 的根目录必须是绝对路径: %q", library.ID, root)
-			}
-			roots = append(roots, clean)
-		}
-	}
-	for i := range roots {
-		for j := i + 1; j < len(roots); j++ {
-			if nested(roots[i], roots[j]) {
-				return fmt.Errorf("根目录不能相互嵌套: %q 与 %q", roots[i], roots[j])
-			}
-		}
+	if err := ValidateLibraries(c.Libraries); err != nil {
+		return err
 	}
 	analysis := c.Analysis
 	if analysis.Workers == 0 {
@@ -232,6 +209,36 @@ func (c Config) Validate() error {
 	}
 	if analysis.TimeoutSeconds < 1 || analysis.TimeoutSeconds > 3600 {
 		return fmt.Errorf("analysis.timeout_seconds 必须在 1 到 3600 之间，收到 %d", analysis.TimeoutSeconds)
+	}
+	return nil
+}
+
+func ValidateLibraries(libraries []Library) error {
+	seen := make(map[string]struct{}, len(libraries))
+	var roots []string
+	for _, library := range libraries {
+		if library.ID == "" {
+			return errors.New("library.id 不能为空")
+		}
+		if !validID(library.ID) {
+			return fmt.Errorf("library.id %q 只能包含字母、数字、下划线与连字符", library.ID)
+		}
+		if _, ok := seen[library.ID]; ok {
+			return fmt.Errorf("library.id %q 重复", library.ID)
+		}
+		seen[library.ID] = struct{}{}
+		for _, root := range library.Roots {
+			clean := norm.NFC.String(filepath.Clean(root))
+			if !filepath.IsAbs(clean) || strings.ContainsRune(root, 0) {
+				return fmt.Errorf("library %s 的根目录必须是有效的绝对路径: %q", library.ID, root)
+			}
+			for _, existing := range roots {
+				if nested(clean, existing) {
+					return fmt.Errorf("根目录不能相互嵌套: %q 与 %q", existing, clean)
+				}
+			}
+			roots = append(roots, clean)
+		}
 	}
 	return nil
 }

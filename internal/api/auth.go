@@ -15,7 +15,8 @@ const (
 	accessNone accessLevel = iota
 	// accessRead 允许只读接口。
 	accessRead
-	// accessAdmin 允许扫描等管理员接口。
+	accessWrite
+	// accessAdmin 允许管理令牌。
 	accessAdmin
 )
 
@@ -32,10 +33,7 @@ const (
 
 // credentialLevel 支持 Bearer 头与 api_key 查询参数（便于播放器/ffmpeg 取流）。
 func (s *Server) credentialLevel(r *http.Request) (accessLevel, authOutcome) {
-	token := ""
-	if header := r.Header.Get("Authorization"); strings.HasPrefix(header, "Bearer ") {
-		token = strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
-	}
+	token := bearerToken(r)
 	if token == "" {
 		token = r.URL.Query().Get("api_key")
 	}
@@ -53,6 +51,8 @@ func (s *Server) credentialLevel(r *http.Request) (accessLevel, authOutcome) {
 			switch role {
 			case tokenstore.RoleAdmin:
 				return accessAdmin, authOK
+			case tokenstore.RoleWrite:
+				return accessWrite, authOK
 			case tokenstore.RoleRead:
 				return accessRead, authOK
 			}
@@ -69,11 +69,18 @@ func secureEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func (s *Server) requireAdminBearer(handler http.HandlerFunc) http.HandlerFunc {
-	check := s.require(accessAdmin, handler)
+func bearerToken(r *http.Request) string {
+	token, present := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !present {
+		return ""
+	}
+	return strings.TrimSpace(token)
+}
+
+func (s *Server) requireBearer(level accessLevel, handler http.HandlerFunc) http.HandlerFunc {
+	check := s.require(level, handler)
 	return func(w http.ResponseWriter, r *http.Request) {
-		token, present := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !present || strings.TrimSpace(token) == "" {
+		if bearerToken(r) == "" {
 			respondError(w, CodeUnauthorized)
 			return
 		}
@@ -95,6 +102,10 @@ func (s *Server) require(level accessLevel, handler http.HandlerFunc) http.Handl
 		}
 		if actual < level {
 			respondError(w, CodeForbidden)
+			return
+		}
+		if actual == accessWrite && level == accessWrite && bearerToken(r) == "" {
+			respondError(w, CodeUnauthorized)
 			return
 		}
 		handler(w, r)

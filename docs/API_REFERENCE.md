@@ -4,11 +4,11 @@
 
 ## 认证与响应
 
-`/health` 和管理页面 `/admin`、`/admin/` 无需认证。其余接口通常使用 `Authorization: Bearer <token>`，也支持查询参数 `api_key`；`admin` 凭据可以访问只读和管理接口，`read` 凭据只能访问只读接口。推荐使用请求头，避免凭据出现在 URL 中。
+`/health` 和管理页面 `/admin`、`/admin/` 无需认证。其余接口使用 `Authorization: Bearer <token>`。只读接口也接受查询参数 `api_key`。
 
 凭据来源有两种：`config.json` 中的引导令牌，以及管理页面通过 `/api/v1/tokens` 签发的随机令牌。随机令牌以 `vfast_` 开头，服务端只保存 SHA-256 哈希；明文只在创建响应中返回一次。吊销后立即失效，重启后仍保持吊销状态。
 
-运行期设置与分析补跑是例外：`GET /api/v1/settings`、`PUT /api/v1/settings` 和 `POST /api/v1/analysis/backfill` 只接受 `Authorization: Bearer <admin-token>`。`read` 凭据返回 403 / `1103`；即使查询参数中提供管理员凭据，也不会被这三个端点接受，请改用 Bearer 请求头。
+权限按 `read`、`write`、`admin` 递增。`read` 可查询，`write` 还可读写运行期与媒体库设置、启动扫描及分析补跑，`admin` 另外可管理访问令牌。运行期设置、媒体库设置、分析补跑和令牌管理只接受 Bearer 凭据。扫描对 `write` 同样要求 Bearer，已有的 `admin` 查询参数方式继续兼容。权限不足返回 403 / `1103`。
 
 除图片、事件流和管理页面外，响应为 JSON：
 
@@ -28,7 +28,7 @@
 | 403 | 1103 | 权限不足 |
 | 404 | 1200 / 1300 / 1700 | 资源 / 扫描任务 / 媒体库不存在 |
 | 405 | 1008 | 已知路径的方法不允许 |
-| 409 | 1301 | 扫描正在进行 |
+| 409 | 1202 / 1301 | 配置写入冲突 / 扫描正在进行 |
 | 413 / 415 | 1005 / 1004 | 请求体过大 / Content-Type 不支持 |
 | 500 | 1900 | 内部错误 |
 | 501 | 1904 | 功能尚未实现 |
@@ -43,7 +43,9 @@
 | `GET /api/v1/events` | read | SSE 事件流 |
 | `GET /api/v1/libraries` | read | 媒体库列表 |
 | `GET /api/v1/libraries/{id}/stats` | read | 单库条目统计 |
-| `POST /api/v1/scan` | admin | 启动异步扫描 |
+| `GET /api/v1/library-settings` | write 或 admin Bearer | 媒体库配置快照 |
+| `PUT /api/v1/library-settings/{id}` | write 或 admin Bearer | 创建或更新单个媒体库 |
+| `POST /api/v1/scan` | write 或 admin | 启动异步扫描 |
 | `GET /api/v1/scan/{taskId}` | read | 扫描任务状态 |
 | `GET /api/v1/items` | read | 条目筛选、排序和游标分页 |
 | `GET /api/v1/items/{id}` | read | 条目详情 |
@@ -51,11 +53,11 @@
 | `GET /api/v1/items/{id}/similar` | read | 带分数与原因的相似条目 |
 | `GET /api/v1/items/{id}/images/{type}` | read | 条目图片 |
 | `GET /api/v1/analysis/status` | read | 特征分析与队列统计 |
-| `POST /api/v1/analysis/backfill` | admin Bearer | 为缺失或过期特征持久化入队 |
-| `GET /api/v1/settings` | admin Bearer | 运行期设置、调度和状态 |
-| `PUT /api/v1/settings` | admin Bearer | 保存运行期设置并应用 |
+| `POST /api/v1/analysis/backfill` | write 或 admin Bearer | 为缺失或过期特征持久化入队 |
+| `GET /api/v1/settings` | write 或 admin Bearer | 运行期设置、调度和状态 |
+| `PUT /api/v1/settings` | write 或 admin Bearer | 保存运行期设置并应用 |
 | `GET /api/v1/tokens` | admin Bearer | 列出发行令牌及吊销状态 |
-| `POST /api/v1/tokens` | admin Bearer | 生成随机只读/管理员令牌 |
+| `POST /api/v1/tokens` | admin Bearer | 生成随机只读、读写或管理员令牌 |
 | `DELETE /api/v1/tokens/{id}` | admin Bearer | 吊销令牌；重复调用幂等 |
 | `GET /api/v1/people` | read | 人物查询 |
 | `GET /api/v1/people/{id}` | read | 人物详情 |
@@ -69,7 +71,7 @@
 
 ## 内嵌管理页
 
-`GET /admin` 与 `GET /admin/` 返回编译期嵌入的静态 HTML 壳，无需认证，也不会在页面中写入管理员或只读令牌。页面通过浏览器 `fetch` 调用设置、扫描和补跑接口；用户在页面中输入管理员令牌后，请求使用 `Authorization: Bearer` 发送。
+`GET /admin` 与 `GET /admin/` 返回编译期嵌入的静态 HTML 壳，无需认证。输入读写或管理员令牌后，页面通过 `Authorization: Bearer` 请求设置、扫描和补跑接口。只有管理员可在页面中管理令牌。
 
 响应类型为 `text/html; charset=utf-8`，并带有 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和仅允许同源资源的 CSP。
 
@@ -78,6 +80,54 @@
 `GET /health` 的 `data` 包含 `status`、`items`、`people`、`analyzed`、`last_scan_at`。`GET /api/v1/status` 还返回 `version`、`uptime_seconds`、`libraries`、`types` 和 `index_version`。时间戳使用 Unix 秒。
 
 `GET /api/v1/libraries` 返回 `data.items`，每项含 `id`、`name`、`enabled`、`roots`、`items`。单库统计返回 `library_id`、`items`、`movies`、`series`、`episodes`。
+
+### 媒体库配置
+
+`GET /api/v1/library-settings` 和 `PUT /api/v1/library-settings/{id}` 接受读写或管理员 Bearer，用于读取和修改媒体库配置。成功响应的 `data.libraries` 是完整媒体库数组，每项包含：
+
+- `id`：媒体库 ID，只能包含字母、数字、下划线和连字符。
+- `name`：非空名称。
+- `enabled`：布尔值；为 `false` 时不参与全库扫描，但配置和已有索引仍保留。
+- `roots`：服务端绝对路径数组。通过 `PUT` 保存时至少填写一个目录。
+
+`PUT` 请求体包含 `name`、`enabled`、`roots` 三个字段，路径中的 ID 是目标库 ID：
+
+```bash
+curl -X PUT 'http://127.0.0.1:8090/api/v1/library-settings/japan' \
+  -H 'Authorization: Bearer <admin-token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"日本影片","enabled":true,"roots":["/srv/media/japan"]}'
+```
+
+保存成功返回与 `GET` 相同的 `data.libraries`。以下响应省略其他媒体库：
+
+```json
+{
+  "code": 0,
+  "data": {
+    "libraries": [
+      {
+        "id": "japan",
+        "name": "日本影片",
+        "enabled": true,
+        "roots": ["/srv/media/japan"]
+      }
+    ]
+  },
+  "message": "ok"
+}
+```
+
+校验规则：
+
+- ID、名称、根目录或全局目录关系非法时返回 400 / `1001`；JSON 非法时返回 400 / `1003`。
+- 全体媒体库的根目录必须互不重复且不能相互嵌套；该校验与 `config.json` 启动校验一致。
+- 保存后立即更新运行期配置与 `GET /api/v1/libraries`。完成扫描后，条目查询会反映目录变更。
+- 配置原子写入 `data_dir/libraries.json`。`config.json` 只作为基础配置：`libraries.json` 中相同 ID 覆盖基础项，新 ID 追加；重启后继续合并并生效。
+- 正在扫描时写入返回 409 / `1202`，且不会写入 `libraries.json`。
+- 如果启动时无法读取有效的 `libraries.json`，管理接口返回 500 / `1900`，扫描也会暂停。修正配置文件后重启服务。
+- 不提供删除整个媒体库的操作，`DELETE` 返回 405 / `1008`；需要停止扫描时使用 `"enabled":false`。
+- 从 `roots` 移除某个根目录后再扫描该库，只为剩余根目录建立可见索引；被移除根目录下的媒体文件本身不会被删除。
 
 `POST /api/v1/scan` 接受空请求体或 JSON。省略库标识时扫描全部启用库；`library_id` 是 `library` 的兼容别名，两者同时提供时优先 `library`。非空请求体要求 `Content-Type: application/json`，上限 1 MiB。
 
@@ -125,7 +175,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 `GET /api/v1/analysis/status` 返回 `enabled` 和 `feature_version`；启用时还包含 `queued`、`pending`、`total`、`ok`、`failed`、`last_analyzed_at`。
 
-`POST /api/v1/analysis/backfill` 为缺失、指纹变化或特征版本过期的条目持久化分析任务，返回 `data.queued`，其值是本次成功写入持久化任务表的条目数，不是瞬时内存队列长度。空库返回 `0`；入队后由后台 worker 异步处理，HTTP 成功不表示 ffmpeg 提取已完成。该端点只接受管理员 Bearer。
+`POST /api/v1/analysis/backfill` 为缺失、指纹变化或特征版本过期的条目持久化分析任务，返回 `data.queued`，其值是本次成功写入持久化任务表的条目数，不是瞬时内存队列长度。空库返回 `0`；入队后由后台 worker 异步处理，HTTP 成功不表示 ffmpeg 提取已完成。该端点接受读写或管理员 Bearer。
 
 ## 访问令牌
 
@@ -137,7 +187,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 {"name":"NAS 播放器","role":"read"}
 ```
 
-`name` 为 1–64 个字符，`role` 为 `read` 或 `admin`。成功响应的 `data` 为：
+`name` 为 1–64 个字符，`role` 为 `read`、`write` 或 `admin`。成功响应的 `data` 为：
 
 ```json
 {
@@ -158,7 +208,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 ### 读取设置
 
-`GET /api/v1/settings` 只接受管理员 Bearer。成功响应的 `data` 包含：
+`GET /api/v1/settings` 接受读写或管理员 Bearer。成功响应的 `data` 包含 `can_manage_tokens`，管理员连接时为 `true`，读写连接时为 `false`。其余字段如下：
 
 - `settings`：可写设置的完整快照。
 - `runtime`：当前索引与分析库状态，包括 `analysis_available`、`items`、`analyzed`、`feature_total`、`feature_ok`、`feature_failed`、`pending`。
@@ -240,7 +290,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 ### 保存设置
 
-`PUT /api/v1/settings` 只接受管理员 Bearer，请求体是完整 `settings` 对象。推荐先 GET，修改所需字段后原样提交整个对象：
+`PUT /api/v1/settings` 接受读写或管理员 Bearer，请求体是完整 `settings` 对象。推荐先 GET，修改所需字段后原样提交整个对象：
 
 ```bash
 curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \

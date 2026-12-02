@@ -109,6 +109,10 @@ func TestNestedRoots(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("sibling roots rejected: %v", err)
 	}
+	cfg.Libraries[0].Roots = []string{"/volume1/caf\u00e9", "/volume1/cafe\u0301"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("roots with equivalent Unicode spelling should fail")
+	}
 }
 
 func TestLibraryEnabled(t *testing.T) {

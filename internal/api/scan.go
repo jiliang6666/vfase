@@ -59,6 +59,9 @@ func (s *Server) startScan(libraryID string) (*ScanTask, int) {
 	if s.scanCtx.Err() != nil {
 		return nil, CodeConflict
 	}
+	if s.librarySettings.Load().loadErr != nil {
+		return nil, CodeConflict
+	}
 
 	if libraryID != "" {
 		if _, ok := s.libraryByID(libraryID); !ok {

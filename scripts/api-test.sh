@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 真实 API 测试：启动实际二进制，通过 HTTP 覆盖管理页、运行期设置、分析补跑、
+# 真实 API 测试：启动实际二进制，通过 HTTP 覆盖管理页、运行期设置、媒体库设置、分析补跑、
 # 扫描、查询、筛选、分页、图片条件请求、SSE、错误码与方法不允许。
 # 任何断言失败都以非 0 退出。
 set -euo pipefail
@@ -50,6 +50,31 @@ expect_not_contains() {
   esac
 }
 
+expect_library_setting() {
+  local id=$1 name=$2 enabled=$3 root=$4 second_root=${5:-}
+  local entry roots="\"roots\":[\"$root\"]"
+  expect_status 200 "library settings $id"
+  expect_code 0 "library settings $id"
+  expect_contains '"data":{"libraries":[' "library settings array"
+  entry=$(printf '%s' "$BODY" | tr '{}' '\n' | grep -F "\"id\":\"$id\"") \
+    || fail "library settings missing $id: $BODY"
+  if [ -n "$second_root" ]; then
+    roots="\"roots\":[\"$root\",\"$second_root\"]"
+  fi
+  case "$entry" in
+    *"\"name\":\"$name\""*) ;;
+    *) fail "library $id name should be $name: $entry" ;;
+  esac
+  case "$entry" in
+    *"\"enabled\":$enabled"*) ;;
+    *) fail "library $id enabled should be $enabled: $entry" ;;
+  esac
+  case "$entry" in
+    *"$roots"*|*"\"roots\":[\"$second_root\",\"$root\"]"*) ;;
+    *) fail "library $id roots differ from expected: $entry" ;;
+  esac
+}
+
 header_value() {
   local file=$1 name=$2
   tr -d '\r' < "$file" | awk -v wanted="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" '
@@ -89,8 +114,8 @@ item_count() {
 }
 
 start_scan() {
-  local payload=${1:-'{}'}
-  request POST /api/v1/scan "$ADMIN" "$payload"
+  local payload=${1:-'{}'} token=${2:-$ADMIN}
+  request POST /api/v1/scan "$token" "$payload"
   expect_status 200 "scan start"
   expect_code 0 "scan start"
   TASK_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -331,15 +356,42 @@ expect_code 0 "generated read token"
 request POST /api/v1/scan "$TOKEN_SECRET" '{}'
 expect_status 403 "generated read token cannot administer"
 expect_code 1103 "generated read token cannot administer"
+request POST /api/v1/tokens "$ADMIN" '{"name":"API 写入","role":"write"}'
+expect_status 200 "tokens create write"
+expect_code 0 "tokens create write"
+expect_contains '"role":"write"' "tokens create write role"
+expect_contains '"token":"vfast_' "tokens create write secret"
+WRITE_TOKEN=$(printf '%s' "$BODY" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+WRITE_TOKEN_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([0-9a-f][0-9a-f]*\)".*/\1/p')
+[ -n "$WRITE_TOKEN" ] || fail "generated write token secret missing: $BODY"
+[ -n "$WRITE_TOKEN_ID" ] || fail "generated write token id missing: $BODY"
+request GET /api/v1/items "$WRITE_TOKEN"
+expect_status 200 "generated write token can read"
+expect_code 0 "generated write token can read"
+request GET "/api/v1/items?api_key=$WRITE_TOKEN"
+expect_status 200 "generated write token query"
+expect_code 0 "generated write token query"
+request GET /api/v1/tokens "$WRITE_TOKEN"
+expect_status 403 "tokens list write token"
+expect_code 1103 "tokens list write token"
+request POST /api/v1/tokens "$WRITE_TOKEN" '{"name":"forbidden","role":"read"}'
+expect_status 403 "tokens create write token"
+expect_code 1103 "tokens create write token"
+request DELETE "/api/v1/tokens/$WRITE_TOKEN_ID" "$WRITE_TOKEN"
+expect_status 403 "tokens revoke write token"
+expect_code 1103 "tokens revoke write token"
 request GET /api/v1/tokens "$ADMIN"
 expect_status 200 "tokens list"
 expect_code 0 "tokens list"
 expect_contains "$TOKEN_ID" "tokens list id"
 expect_contains 'API 测试' "tokens list name"
+expect_contains "$WRITE_TOKEN_ID" "tokens list write id"
+expect_contains 'API 写入' "tokens list write name"
 expect_contains '"token_prefix":"vfast_' "tokens list prefix"
 expect_not_contains "$TOKEN_SECRET" "tokens list secret"
+expect_not_contains "$WRITE_TOKEN" "tokens list write secret"
 
-# 设置与分析补跑的管理端点只接受管理员 Bearer，不接受 ?api_key=
+# 设置与分析补跑的管理端点接受 admin/write Bearer，不接受 ?api_key=
 request GET /api/v1/settings
 expect_status 401 "settings missing token"
 expect_code 1100 "settings missing token"
@@ -352,10 +404,14 @@ expect_code 1100 "settings query admin token"
 request GET "/api/v1/settings?api_key=$READ"
 expect_status 401 "settings query read token"
 expect_code 1100 "settings query read token"
+request GET "/api/v1/settings?api_key=$WRITE_TOKEN"
+expect_status 401 "settings query write token"
+expect_code 1100 "settings query write token"
 
 request GET /api/v1/settings "$ADMIN"
 expect_status 200 "settings get"
 expect_code 0 "settings get"
+expect_contains '"can_manage_tokens":true' "settings admin can manage tokens"
 for field in analysis similarity schedules runtime default_similarity timezone; do
   expect_contains "\"$field\":" "settings get field $field"
 done
@@ -379,6 +435,10 @@ case "$TIMEZONE" in
 esac
 [ "$(printf '%s' "$BODY" | grep -o '"schedules":' | wc -l | tr -d ' ')" -ge 2 ] \
   || fail "settings payload must contain settings schedules and runtime schedules: $BODY"
+request GET /api/v1/settings "$WRITE_TOKEN"
+expect_status 200 "settings get write token"
+expect_code 0 "settings get write token"
+expect_contains '"can_manage_tokens":false' "settings write cannot manage tokens"
 
 request_file PUT /api/v1/settings "$READ" application/json "$TMP/settings.json"
 expect_status 403 "settings put read token"
@@ -386,6 +446,9 @@ expect_code 1103 "settings put read token"
 request_file PUT "/api/v1/settings?api_key=$ADMIN" "" application/json "$TMP/settings.json"
 expect_status 401 "settings put query admin token"
 expect_code 1100 "settings put query admin token"
+request_file PUT "/api/v1/settings?api_key=$WRITE_TOKEN" "" application/json "$TMP/settings.json"
+expect_status 401 "settings put query write token"
+expect_code 1100 "settings put query write token"
 request PUT /api/v1/settings "$ADMIN" not-json
 expect_status 400 "settings invalid body"
 expect_code 1003 "settings invalid body"
@@ -403,10 +466,17 @@ expect_code 1103 "backfill read token"
 request POST "/api/v1/analysis/backfill?api_key=$ADMIN" "" '{}'
 expect_status 401 "backfill query admin token"
 expect_code 1100 "backfill query admin token"
+request POST "/api/v1/analysis/backfill?api_key=$WRITE_TOKEN" "" '{}'
+expect_status 401 "backfill query write token"
+expect_code 1100 "backfill query write token"
 request POST /api/v1/analysis/backfill "$ADMIN" '{}'
 expect_status 200 "backfill empty database"
 expect_code 0 "backfill empty database"
 expect_contains '"queued":0' "backfill empty database"
+request POST /api/v1/analysis/backfill "$WRITE_TOKEN" '{}'
+expect_status 200 "backfill write token"
+expect_code 0 "backfill write token"
+expect_contains '"queued":0' "backfill write token"
 
 request_file PUT /api/v1/settings "$ADMIN" application/json "$TMP/settings.json"
 expect_status 200 "settings put"
@@ -428,6 +498,10 @@ case "$TIMEZONE" in
   *"$SERVICE_TZ"*) ;;
   *) fail "settings put timezone '$TIMEZONE' does not identify $SERVICE_TZ" ;;
 esac
+request_file PUT /api/v1/settings "$WRITE_TOKEN" application/json "$TMP/settings.json"
+expect_status 200 "settings put write token"
+expect_code 0 "settings put write token"
+expect_contains '"can_manage_tokens":false' "settings put write cannot manage tokens"
 
 [ -f "$TMP/data/settings.json" ] || fail "settings.json was not persisted"
 grep -q '"auto_new": false' "$TMP/data/settings.json" || fail "persisted auto_new"
@@ -453,6 +527,10 @@ expect_contains '"mode":"interval"' "settings restart schedule"
 request GET /api/v1/items "$TOKEN_SECRET"
 expect_status 200 "generated token after restart"
 expect_code 0 "generated token after restart"
+request GET /api/v1/settings "$WRITE_TOKEN"
+expect_status 200 "write token after restart"
+expect_code 0 "write token after restart"
+expect_contains '"can_manage_tokens":false' "write token after restart cannot manage tokens"
 
 # 请求体契约：Content-Type 与大小限制
 request POST /api/v1/scan "$ADMIN" '{}' 'text/plain'
@@ -471,10 +549,23 @@ expect_code 1003 "invalid scan body"
 request POST /api/v1/scan "$ADMIN" '{"library":"missing"}'
 expect_status 404 "missing scan library"
 expect_code 1700 "missing scan library"
+request POST "/api/v1/scan?api_key=$WRITE_TOKEN" "" '{}'
+expect_status 401 "scan query write token"
+expect_code 1100 "scan query write token"
 start_scan '{}'
 wait_scan
 expect_contains '"added":2' "initial scan added"
 expect_contains '"code":0' "initial scan"
+start_scan '{}' "$WRITE_TOKEN"
+wait_scan
+expect_contains '"skipped":2' "write token scan"
+request POST "/api/v1/scan?api_key=$ADMIN" "" '{}'
+expect_status 200 "scan query admin token"
+expect_code 0 "scan query admin token"
+TASK_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$TASK_ID" ] || fail "admin query scan task id missing: $BODY"
+wait_scan
+expect_contains '"skipped":2' "scan query admin token compatibility"
 
 # 补跑返回的是持久化入队数；分析后台可继续失败/重试，不依赖 ffmpeg 成功
 request POST /api/v1/analysis/backfill "$ADMIN" '{}'
@@ -746,4 +837,143 @@ request DELETE "/api/v1/tokens/$TOKEN_ID" "$ADMIN"
 expect_status 200 "idempotent token revoke"
 expect_code 0 "idempotent token revoke"
 
-echo "API tests passed (port $PORT, admin page/settings/backfill/tokens, auth, 2 items, SSE, ETag, cursor)"
+# 媒体库设置：新库的条目在原有索引断言结束后再写入。
+LIBRARY_SETTINGS=/api/v1/library-settings
+MULTI_ID=Multi_test-2
+MULTI_PATH="$LIBRARY_SETTINGS/$MULTI_ID"
+ROOT_ONE="$TMP/multi-one"
+ROOT_TWO="$TMP/multi-two"
+VIDEO_ONE="$ROOT_ONE/ROOT-001.mkv"
+VIDEO_TWO="$ROOT_TWO/ROOT-002.mkv"
+mkdir -p "$ROOT_ONE" "$ROOT_TWO"
+printf 'first-root-media' > "$VIDEO_ONE"
+printf 'second-root-media' > "$VIDEO_TWO"
+printf '<movie><title>ROOT-001</title></movie>\n' > "$ROOT_ONE/ROOT-001.nfo"
+printf '<movie><title>ROOT-002</title></movie>\n' > "$ROOT_TWO/ROOT-002.nfo"
+MULTI_PAYLOAD="{\"name\":\"Multi Root\",\"enabled\":true,\"roots\":[\"$ROOT_ONE\",\"$ROOT_TWO\"]}"
+cp "$TMP/config.json" "$TMP/config.original.json"
+
+for method in GET PUT; do
+  endpoint=$LIBRARY_SETTINGS
+  payload=""
+  if [ "$method" = PUT ]; then
+    endpoint=$MULTI_PATH
+    payload=$MULTI_PAYLOAD
+  fi
+  request "$method" "$endpoint" "" "$payload"
+  expect_status 401 "library settings $method missing token"
+  expect_code 1100 "library settings $method missing token"
+  request "$method" "$endpoint" "$READ" "$payload"
+  expect_status 403 "library settings $method read token"
+  expect_code 1103 "library settings $method read token"
+  request "$method" "$endpoint?api_key=$ADMIN" "" "$payload"
+  expect_status 401 "library settings $method query admin token"
+  expect_code 1100 "library settings $method query admin token"
+  request "$method" "$endpoint?api_key=$WRITE_TOKEN" "" "$payload"
+  expect_status 401 "library settings $method query write token"
+  expect_code 1100 "library settings $method query write token"
+done
+
+request GET "$LIBRARY_SETTINGS" "$ADMIN"
+expect_library_setting lib API true "$TMP/media"
+expect_library_setting empty Empty true "$TMP/empty"
+expect_not_contains "\"id\":\"$MULTI_ID\"" "library settings before create"
+request GET "$LIBRARY_SETTINGS" "$WRITE_TOKEN"
+expect_status 200 "library settings write token"
+expect_code 0 "library settings write token"
+expect_library_setting lib API true "$TMP/media"
+expect_library_setting empty Empty true "$TMP/empty"
+request PUT "$MULTI_PATH" "$ADMIN" not-json
+expect_status 400 "library settings invalid JSON"
+expect_code 1003 "library settings invalid JSON"
+request PUT "$LIBRARY_SETTINGS/bad.id" "$ADMIN" "$MULTI_PAYLOAD"
+expect_status 400 "library settings invalid ID"
+expect_code 1001 "library settings invalid ID"
+while IFS='|' read -r description invalid_payload; do
+  request PUT "$MULTI_PATH" "$ADMIN" "$invalid_payload"
+  expect_status 400 "library settings $description"
+  expect_code 1001 "library settings $description"
+done <<EOF
+blank name|{"name":" ","enabled":true,"roots":["$ROOT_ONE"]}
+missing roots|{"name":"Invalid","enabled":true,"roots":[]}
+relative root|{"name":"Invalid","enabled":true,"roots":["relative"]}
+duplicate root|{"name":"Invalid","enabled":true,"roots":["$TMP/media/."]}
+nested root|{"name":"Invalid","enabled":true,"roots":["$TMP/media/ABC-123"]}
+EOF
+if [ -f "$TMP/data/libraries.json" ] && grep -Fq "$MULTI_ID" "$TMP/data/libraries.json"; then
+  fail "invalid library settings must not persist"
+fi
+
+request PUT "$MULTI_PATH" "$ADMIN" "$MULTI_PAYLOAD"
+expect_library_setting "$MULTI_ID" "Multi Root" true "$ROOT_ONE" "$ROOT_TWO"
+expect_library_setting lib API true "$TMP/media"
+expect_library_setting empty Empty true "$TMP/empty"
+[ -f "$TMP/data/libraries.json" ] || fail "libraries.json was not persisted"
+request GET /api/v1/libraries "$READ"
+expect_status 200 "created library read view"
+expect_code 0 "created library read view"
+expect_contains "\"id\":\"$MULTI_ID\"" "created library hot apply"
+request GET "$LIBRARY_SETTINGS" "$ADMIN"
+expect_library_setting "$MULTI_ID" "Multi Root" true "$ROOT_ONE" "$ROOT_TWO"
+request DELETE "$MULTI_PATH" "$ADMIN"
+expect_status 405 "library settings delete"
+expect_code 1008 "library settings delete"
+
+start_scan "{\"library\":\"$MULTI_ID\"}"
+expect_contains "\"library_id\":\"$MULTI_ID\"" "multi-root scan target"
+wait_scan
+expect_contains '"added":2' "multi-root scan added"
+
+request GET "/api/v1/items?library=$MULTI_ID&with_total=true" "$READ"
+expect_status 200 "multi-root query"
+expect_code 0 "multi-root query"
+[ "$(item_count "$BODY")" = 2 ] || fail "multi-root query should return two items: $BODY"
+for media_name in ROOT-001 ROOT-002; do
+  request GET "/api/v1/items?library=$MULTI_ID&q=$media_name" "$READ"
+  expect_status 200 "multi-root query $media_name"
+  expect_code 0 "multi-root query $media_name"
+  [ "$(item_count "$BODY")" = 1 ] || fail "multi-root query should return $media_name: $BODY"
+  expect_contains "\"name\":\"$media_name\"" "multi-root query $media_name"
+  expect_contains "\"library_id\":\"$MULTI_ID\"" "multi-root query $media_name"
+done
+
+request PUT "$MULTI_PATH" "$ADMIN" "{\"name\":\"One Root\",\"enabled\":true,\"roots\":[\"$ROOT_ONE\"]}"
+expect_library_setting "$MULTI_ID" "One Root" true "$ROOT_ONE"
+start_scan "{\"library\":\"$MULTI_ID\"}"
+wait_scan
+expect_contains '"removed":1' "removed-root scan"
+request GET "/api/v1/items?library=$MULTI_ID" "$READ"
+expect_status 200 "removed-root query"
+expect_code 0 "removed-root query"
+[ "$(item_count "$BODY")" = 1 ] || fail "removed-root query should return one item: $BODY"
+expect_contains '"name":"ROOT-001"' "removed-root query"
+expect_not_contains 'ROOT-002' "removed-root query"
+[ "$(cat "$VIDEO_TWO")" = "second-root-media" ] || fail "removed root media must stay on disk"
+
+request PUT "$LIBRARY_SETTINGS/empty" "$WRITE_TOKEN" \
+  "{\"name\":\"Disabled Empty\",\"enabled\":false,\"roots\":[\"$TMP/empty\"]}"
+expect_library_setting empty "Disabled Empty" false "$TMP/empty"
+cmp -s "$TMP/config.original.json" "$TMP/config.json" || fail "library settings must not modify config.json"
+stop_server
+start_server
+request GET "$LIBRARY_SETTINGS" "$ADMIN"
+expect_library_setting "$MULTI_ID" "One Root" true "$ROOT_ONE"
+expect_library_setting empty "Disabled Empty" false "$TMP/empty"
+expect_library_setting lib API true "$TMP/media"
+request GET "$LIBRARY_SETTINGS" "$WRITE_TOKEN"
+expect_status 200 "write token library settings after restart"
+expect_code 0 "write token library settings after restart"
+expect_library_setting empty "Disabled Empty" false "$TMP/empty"
+start_scan "{\"library\":\"$MULTI_ID\"}"
+wait_scan
+expect_contains '"total":1' "multi-root configuration after restart"
+
+request DELETE "/api/v1/tokens/$WRITE_TOKEN_ID" "$ADMIN"
+expect_status 200 "revoke write token"
+expect_code 0 "revoke write token"
+expect_contains '"revoked_at":' "revoke write token timestamp"
+request GET /api/v1/items "$WRITE_TOKEN"
+expect_status 401 "revoked write token"
+expect_code 1101 "revoked write token"
+
+echo "API tests passed (port $PORT, admin page/settings/library-settings/backfill/tokens, write token auth, scans, SSE, ETag, cursor)"

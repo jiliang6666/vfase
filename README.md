@@ -25,7 +25,7 @@
 - 相似影片（内容优先 + 标签/题材 + 低权重演员）、相似演员、复合查询
 - 原生 `/api/v1/*`：条目、人物、聚合维度、变更、待补刮、图片、扫描任务
 - SSE 事件推送（扫描进度/结束/失败，保留最近 1000 条供重连）
-- 只读 Key / 管理员 Key 两种凭据
+- 只读、读写、管理员三种访问令牌权限
 - 管理员页面签发随机访问令牌、查看列表与立即吊销；数据库只保存 SHA-256 哈希
 
 尚未实现（按路线图排期）：
@@ -76,6 +76,10 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 
 ## 配置
 
+浏览器打开 `/admin`，输入读写或管理员令牌后进入「媒体库」。可新建或编辑媒体库，并通过「添加路径」把多个卷或 NAS 挂载目录归到同一个库。例如「日本」可以同时扫描 `/volume1/media/japan` 和 `/volume2/archive/japan`。填写 vfast 服务所在机器可访问的绝对目录，保存后点「扫描此库」即可更新索引。
+
+控制台保存的媒体库配置写入 `data_dir/libraries.json`，即时生效并在重启后保留。同一 ID 的网页设置覆盖 `config.json` 中的基础定义。停用媒体库会停止后续扫描，已有索引会保留。
+
 `config.example.json` 是完整示例。关键项：
 
 | 字段 | 说明 |
@@ -83,7 +87,7 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 | `listen` | HTTP 监听地址，默认只绑定回环 |
 | `data_dir` | `catalog.db` 与运行时数据目录，必须放本地卷 |
 | `tokens.read` | 只读凭据 |
-| `tokens.admin` | 管理员凭据（扫描、未来的写操作） |
+| `tokens.admin` | 管理员凭据（设置、媒体库管理和扫描） |
 | `libraries[].roots` | 绝对路径；同一库可跨卷，根目录之间不能嵌套 |
 | `sidecar.primary` | 权威输入格式：`nfo` 或 `json` |
 | `sidecar.emit` | 后续自动写出的格式列表 |
@@ -112,7 +116,9 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 | GET | `/api/v1/status` | 只读 |
 | GET | `/api/v1/libraries` | 只读 |
 | GET | `/api/v1/libraries/{id}/stats` | 只读 |
-| POST | `/api/v1/scan` | 管理员 |
+| GET | `/api/v1/library-settings` | 读写或管理员 Bearer |
+| PUT | `/api/v1/library-settings/{id}` | 读写或管理员 Bearer |
+| POST | `/api/v1/scan` | 读写或管理员 |
 | GET | `/api/v1/scan/{taskId}` | 只读 |
 | GET | `/api/v1/items` | 只读 |
 | GET | `/api/v1/items/{id}` | 只读 |
@@ -130,7 +136,7 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 | GET | `/api/v1/incomplete` | 只读 |
 | GET | `/api/v1/events` | 只读 |
 | GET | `/api/v1/tokens` | 管理员，列出已签发令牌 |
-| POST | `/api/v1/tokens` | 管理员，生成只读或管理员令牌 |
+| POST | `/api/v1/tokens` | 管理员，生成只读、读写或管理员令牌 |
 | DELETE | `/api/v1/tokens/{id}` | 管理员，吊销令牌 |
 
 条目列表参数：`library`、`type`、`year`、`genre`、`tag`、`studio`、`person`、`q`、
@@ -139,11 +145,11 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 
 ## 管理页面
 
-访问 `http://127.0.0.1:8090/admin` 并输入管理员令牌。页面可以配置自动分析、采样参数和相似度权重，也可以立即扫描或补跑。访问令牌区域可以生成随机只读/管理员令牌、查看列表和立即吊销；明文只在生成时显示一次。
+访问 `http://127.0.0.1:8090/admin` 并输入读写或管理员令牌。页面可以配置媒体库、自动分析、采样参数和相似度权重，也可以立即扫描或补跑。使用管理员令牌连接后，还可以在「访问令牌」中签发只读、读写或管理员令牌、查看列表和吊销凭据。明文只在生成时显示一次。
 
 扫描与补跑各自支持固定间隔或每天指定时间，默认关闭。按服务器本地时区计算，服务停机期间错过的任务不会补执行。页面显示调度器最近一次触发的结果与下次触发时间。
 
-页面设置保存在 `data_dir/settings.json`，签发令牌保存在 `data_dir/users.db`。保存设置后，权重、自动分析和调度立即生效，采样参数用于后续任务。分析并发在重启后生效。`config.json` 中的预设令牌继续作为引导凭据，不会出现在令牌列表里；库路径、监听地址和 FFmpeg 工具路径仍在 `config.json` 中配置。
+页面设置保存在 `data_dir/settings.json`，媒体库配置保存在 `data_dir/libraries.json`，签发令牌保存在 `data_dir/users.db`。保存设置后，权重、自动分析和调度立即生效，采样参数用于后续任务。分析并发在重启后生效。`config.json` 提供预设引导令牌以及监听地址和 FFmpeg 工具路径。预设令牌不会出现在令牌列表里。
 
 ## 开发
 
