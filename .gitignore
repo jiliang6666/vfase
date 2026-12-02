@@ -19,3 +19,6 @@
 .DS_Store
 .idea/
 .vscode/
+
+# 容器构建用产物
+/docker/vfast
