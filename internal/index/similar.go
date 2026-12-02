@@ -56,7 +56,7 @@ func (ix *Index) Similar(itemID string, limit int) []SimilarResult {
 	}
 
 	queryFeature, queryHasFeature := ix.usableFeature(item)
-	candidates := make([]similarityCandidate, 0, len(ix.items)-1)
+	candidates := make([]similarityCandidate, 0, max(0, len(ix.items)-1))
 	for _, other := range ix.items {
 		if other.ID == itemID {
 			continue

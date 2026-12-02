@@ -472,7 +472,7 @@ func rhythmVector(info mediaInfo, diffs []float32) []float32 {
 		durationMinutes = 1
 	}
 	keyframeRate := float64(len(info.KeyframeMS)) / durationMinutes
-	intervals := make([]float64, 0, len(info.KeyframeMS)-1)
+	intervals := make([]float64, 0, maxInt(0, len(info.KeyframeMS)-1))
 	for i := 1; i < len(info.KeyframeMS); i++ {
 		intervals = append(intervals, float64(info.KeyframeMS[i]-info.KeyframeMS[i-1])/1000)
 	}

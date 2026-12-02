@@ -63,7 +63,7 @@ func audioVector(samples []float32) []float32 {
 	silenceRatio := float64(silent) / float64(len(samples))
 	meanAbs := absSum / float64(len(samples))
 
-	flux := make([]float64, 0, len(rmsValues)-1)
+	flux := make([]float64, 0, maxInt(0, len(rmsValues)-1))
 	active := 0
 	for i, value := range rmsValues {
 		if value > 0.01 {
