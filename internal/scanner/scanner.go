@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -78,6 +79,81 @@ func New(store *catalog.Store, primary string, workers int, log *slog.Logger) *S
 		log = slog.Default()
 	}
 	return &Scanner{store: store, workers: workers, primary: primary, log: log}
+}
+
+// DeleteLibrary 删除媒体库及其派生索引；磁盘媒体文件保持不变。
+func (s *Scanner) DeleteLibrary(ctx context.Context, libraryID string) ([]string, error) {
+	return s.store.DeleteLibrary(ctx, libraryID)
+}
+
+// PersistItem lets the metadata API hand an already-validated item back to the
+// scanner-owned catalog writer. It does not write sidecars.
+func (s *Scanner) PersistItem(ctx context.Context, item model.Item) error {
+	return s.store.UpsertItems(ctx, []model.Item{item})
+}
+
+// UpdatePerson persists fields exposed by the Jellyfin person write endpoint.
+func (s *Scanner) UpdatePerson(ctx context.Context, person model.Person) error {
+	return s.store.UpsertPerson(ctx, person)
+}
+
+// WriteItemMetadata atomically writes the configured sidecar and updates the
+// catalog. The scanner remains the only metadata writer.
+func (s *Scanner) WriteItemMetadata(ctx context.Context, item model.Item, meta *sidecar.Metadata) error {
+	if item.Folder == "" {
+		return errors.New("item folder is empty")
+	}
+	path := item.NFOPath
+	if path == "" {
+		path = s.sidecarPath(item)
+	}
+	var data []byte
+	var err error
+	if sidecar.DetectFormat(path) == sidecar.SourceJSON {
+		data, err = sidecar.WriteJSON(meta)
+	} else {
+		data, err = sidecar.WriteNFO(meta)
+	}
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(item.Folder, ".vfast-sidecar-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return err
+	}
+	item.NFOPath = path
+	return s.store.UpsertItems(ctx, []model.Item{item})
+}
+
+func (s *Scanner) sidecarPath(item model.Item) string {
+	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
+	entries, _ := os.ReadDir(item.Folder)
+	for _, format := range []string{s.primary, "nfo", "json"} {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), "."+format) {
+				continue
+			}
+			base := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+			if strings.EqualFold(base, stem) || strings.EqualFold(base, "movie") {
+				return filepath.Join(item.Folder, entry.Name())
+			}
+		}
+	}
+	if s.primary == sidecar.SourceJSON {
+		return filepath.Join(item.Folder, "movie.json")
+	}
+	return filepath.Join(item.Folder, "movie.nfo")
 }
 
 type candidate struct {

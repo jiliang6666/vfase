@@ -233,6 +233,9 @@ func ValidateLibraries(libraries []Library) error {
 				return fmt.Errorf("library %s 的根目录必须是有效的绝对路径: %q", library.ID, root)
 			}
 			for _, existing := range roots {
+				if clean == existing {
+					return fmt.Errorf("根目录重复: %q", clean)
+				}
 				if nested(clean, existing) {
 					return fmt.Errorf("根目录不能相互嵌套: %q 与 %q", existing, clean)
 				}

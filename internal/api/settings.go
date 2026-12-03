@@ -72,7 +72,9 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	defer s.settingsWriteMu.Unlock()
 	if err := settings.Save(s.cfg.DataDir, value); err != nil {
 		s.log.Warn("save runtime settings failed", "error", err)
-		respondError(w, CodeInternal)
+		respondCode(w, CodeInternal, map[string]string{
+			"error": "无法写入运行时设置，请检查数据目录权限、磁盘空间或只读挂载。",
+		})
 		return
 	}
 	s.settingsMu.Lock()
@@ -104,7 +106,19 @@ func (s *Server) settingsPayload(r *http.Request) map[string]any {
 	if ix := s.currentIndex(); ix != nil {
 		stats := ix.Stats()
 		runtime["items"] = stats.Items
+		runtime["people"] = stats.People
+		runtime["libraries"] = stats.Libraries
 		runtime["analyzed"] = stats.Analyzed
+		runtime["types"] = stats.Types
+		runtime["index_version"] = ix.Version()
+	}
+	if lastScan, err := s.store.LastScanAt(r.Context()); err == nil {
+		runtime["last_scan_at"] = lastScan
+	}
+	if s.users != nil {
+		if stats, err := s.users.Stats(r.Context()); err == nil {
+			runtime["behavior"] = stats
+		}
 	}
 	if s.analysis != nil {
 		ctx := r.Context()

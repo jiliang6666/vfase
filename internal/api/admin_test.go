@@ -117,7 +117,8 @@ func TestAdminSettings(t *testing.T) {
 	value.Analysis.Frames = 13
 	raw, _ = json.Marshal(value)
 	_, body = doRequest(t, http.MethodPut, base+"/api/v1/settings", "admin-token", string(raw))
-	if body.Code != CodeInternal || env.srv.currentSettings().Analysis.Frames != 12 {
+	if body.Code != CodeInternal || env.srv.currentSettings().Analysis.Frames != 12 ||
+		!strings.Contains(string(body.Data), "数据目录权限") {
 		t.Fatalf("failed save applied changes: %+v", body)
 	}
 }

@@ -254,6 +254,11 @@ Authorization: Bearer <token>
 
 也接受查询参数 `api_key`（便于播放器、ffmpeg 直接取流）。
 
+Jellyfin 兼容根路径额外接受 `X-Emby-Token`，并接受
+`/Users/AuthenticateByName` 签发的用户 Token。兼容接口返回 Jellyfin 原始 DTO，
+不套用 `{code,data,message}` 信封；完整路由见
+[`API_REFERENCE.md`](API_REFERENCE.md#jellyfin-兼容接口)。
+
 令牌权限：
 
 | 凭据 | 权限 |
@@ -271,6 +276,9 @@ Authorization: Bearer <token>
 | GET | `/api/v1/tokens` | admin Bearer | 列出已签发令牌（不含明文和哈希） |
 | POST | `/api/v1/tokens` | admin Bearer | 生成 256 位随机令牌，明文仅返回一次 |
 | DELETE | `/api/v1/tokens/{id}` | admin Bearer | 立即吊销；重复调用幂等 |
+| DELETE | `/api/v1/library-settings/{id}` | write 或 admin Bearer | 删除媒体库及派生索引，保留磁盘文件 |
+| GET | `/api/v1/api-docs` | read | 返回管理页与兼容路由共用的接口清单 |
+| GET | `/api/v1/openapi.json` | read | OpenAPI 3.1 文档 |
 
 `config.json` 中的预设令牌是引导凭据，不进入管理列表。当前签发的令牌没有有效期，
 `1102` 保留给未来的过期策略。

@@ -163,6 +163,22 @@ func (ix *Index) Items(q Query) (Page, error) {
 	return page, nil
 }
 
+// AllItems returns a copy of all indexed items in stable ID order.
+func (ix *Index) AllItems() []model.Item {
+	if ix == nil {
+		return nil
+	}
+	return append([]model.Item(nil), ix.items...)
+}
+
+// AllPeople returns a copy of all indexed people in stable ID order.
+func (ix *Index) AllPeople() []model.Person {
+	if ix == nil {
+		return nil
+	}
+	return append([]model.Person(nil), ix.people...)
+}
+
 // orderedMatches 返回名次区间内命中的条目 ID，按名次排序。
 //
 // 命中集合较小时按集合遍历再按名次排序；命中集合较大时直接扫描

@@ -773,6 +773,153 @@ RANGE_STATUS=$(curl -sS -H 'Range: bytes=0-1' -o "$TMP/range.out" -w '%{http_cod
 [ "$RANGE_STATUS" = 206 ] || fail "image range HTTP $RANGE_STATUS"
 [ "$(wc -c < "$TMP/range.out" | tr -d ' ')" = 2 ] || fail "image range length"
 
+# Jellyfin 兼容层：认证、视图、条目、人物、工作室、用户数据、播放会话与计划任务。
+request GET "/System/Info?api_key=$ADMIN" ""
+expect_status 200 "jellyfin system info"
+expect_contains '"Version":"10.11.' "jellyfin version"
+request GET "/System/Configuration?api_key=$ADMIN" ""
+expect_status 200 "jellyfin configuration"
+expect_contains '"MinResumePct":5' "jellyfin resume policy"
+request GET "/Users?IsDisabled=false&api_key=$ADMIN" ""
+expect_status 200 "jellyfin users"
+expect_contains '"Name":"vfast"' "jellyfin user list"
+request POST "/Users/AuthenticateByName?api_key=$ADMIN" "" '{"Username":"vfast","Pw":""}'
+expect_status 200 "jellyfin authenticate"
+expect_contains '"AccessToken":"' "jellyfin access token"
+USER_TOKEN=$(printf '%s' "$BODY" | sed -n 's/.*"AccessToken":"\([^"]*\)".*/\1/p')
+[ -n "$USER_TOKEN" ] || fail "jellyfin access token missing: $BODY"
+USER_ID=7f1b6d8d8b8f4a49a6f7666508f0ad14
+request GET "/Users/Me?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin me"
+expect_contains '"Name":"vfast"' "jellyfin me name"
+EMBY_ME_STATUS=$(curl -sS -H "X-Emby-Token: $USER_TOKEN" -o "$TMP/emby-me.json" -w '%{http_code}' "$BASE/Users/Me")
+[ "$EMBY_ME_STATUS" = 200 ] || fail "jellyfin X-Emby-Token HTTP $EMBY_ME_STATUS"
+grep -Fq '"Name":"vfast"' "$TMP/emby-me.json" || fail "jellyfin X-Emby-Token body: $(cat "$TMP/emby-me.json")"
+request GET "/UserViews?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin views"
+expect_contains '"CollectionType":"movies"' "jellyfin views collection"
+PUBLIC_LIBRARY_ID=$(printf '%s' "$BODY" | grep -o '"Id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ -n "$PUBLIC_LIBRARY_ID" ] || fail "public library id missing: $BODY"
+request GET "/Users/$USER_ID/Views?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin legacy views"
+request GET "/Library/MediaFolders?api_key=$ADMIN" ""
+expect_status 200 "jellyfin media folders"
+request GET "/Items/Filters?ParentId=$PUBLIC_LIBRARY_ID&IncludeItemTypes=Movie&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin filters"
+expect_contains '"Drama"' "jellyfin filters genres"
+request GET "/Items?Recursive=true&IncludeItemTypes=Movie&StartIndex=0&Limit=10&SortBy=DateCreated,SortName&SortOrder=Descending,Ascending&EnableTotalRecordCount=true&EnableUserData=true&EnableImages=true&Fields=Overview,Genres,People,Studios,ProviderIds,Tags,CanDelete&SearchTerm=ABC&ParentId=$PUBLIC_LIBRARY_ID&Genres=Drama&Years=2025&IsFavorite=false&HasOverview=true&UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin items"
+expect_contains '"TotalRecordCount":1' "jellyfin items total"
+expect_contains '"Id":"'"$ITEM_ID"'"' "jellyfin items item"
+expect_contains '"CanDelete":true' "jellyfin items can delete"
+request GET "/Items/$ITEM_ID?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin item detail"
+expect_contains '"ImageTags"' "jellyfin item images"
+request GET "/Users/7f1b6d8d8b8f4a49a6f7666508f0ad14/Items/$ITEM_ID?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin legacy item"
+request GET "/Items/$ITEM_ID/Similar?Limit=10&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin similar"
+request GET "/Items/$ITEM_ID/Ancestors?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin ancestors"
+expect_contains '"CollectionFolder"' "jellyfin ancestor library"
+request GET "/Persons?PersonTypes=Actor&EnableImages=true&EnableUserData=true&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin persons"
+expect_contains '"Name":"API Actor"' "jellyfin person list"
+request GET "/Persons/API%20Actor?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin person"
+request GET "/Studios?StartIndex=0&Limit=500&ParentId=$PUBLIC_LIBRARY_ID&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin studios"
+expect_contains '"Name":"API Studio"' "jellyfin studio list"
+request GET "/api/v1/api-docs" "$READ" ""
+expect_status 200 "api docs"
+expect_contains '"group":"Jellyfin"' "api docs compatibility routes"
+
+request GET "/UserItems/$ITEM_ID/UserData?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin user data"
+expect_contains '"PlayCount":0' "jellyfin zero play count"
+request POST "/UserFavoriteItems/$ITEM_ID?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin favorite"
+expect_contains '"IsFavorite":true' "jellyfin favorite value"
+request DELETE "/Users/7f1b6d8d8b8f4a49a6f7666508f0ad14/FavoriteItems/$ITEM_ID?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin legacy unfavorite"
+expect_contains '"IsFavorite":false' "jellyfin unfavorite value"
+request POST "/UserPlayedItems/$ITEM_ID?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin played"
+expect_contains '"Played":true' "jellyfin played value"
+request DELETE "/Users/7f1b6d8d8b8f4a49a6f7666508f0ad14/PlayedItems/$ITEM_ID?api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin legacy unplayed"
+expect_contains '"Played":false' "jellyfin unplayed value"
+
+request POST "/Items/$ITEM_ID/PlaybackInfo?api_key=$USER_TOKEN" "" \
+  '{"UserId":"7f1b6d8d8b8f4a49a6f7666508f0ad14","DeviceProfile":{"Name":"AVScrape"}}'
+expect_status 200 "jellyfin playback info"
+expect_contains '"MediaSources"' "jellyfin playback sources"
+expect_contains '"PlaySessionId"' "jellyfin playback session id"
+MEDIA_SOURCE_ID=$(printf '%s' "$BODY" | sed -n 's/.*"MediaSources":\[{"Id":"\([^"]*\)".*/\1/p')
+[ -n "$MEDIA_SOURCE_ID" ] || fail "media source id missing: $BODY"
+PLAY_SESSION_ID="api-test-session"
+PLAY_STATUS=$(curl -sS -H 'Range: bytes=0-1' -o "$TMP/stream.out" -w '%{http_code}' \
+  "$BASE/Videos/$ITEM_ID/stream?Static=true&MediaSourceId=$MEDIA_SOURCE_ID&api_key=$READ")
+[ "$PLAY_STATUS" = 206 ] || fail "jellyfin stream HTTP $PLAY_STATUS"
+[ "$(cat "$TMP/stream.out")" = "vi" ] || fail "jellyfin stream body: $(cat "$TMP/stream.out")"
+request POST "/Sessions/Playing?api_key=$USER_TOKEN" "" \
+  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PlaylistItemId\":\"api-viewing\",\"PositionTicks\":0,\"PlayMethod\":\"DirectPlay\"}"
+expect_status 204 "jellyfin session start"
+request GET "/Sessions?deviceId=api-test&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin sessions"
+request POST "/Sessions/Playing/Progress?api_key=$USER_TOKEN" "" \
+  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PositionTicks\":120000000,\"PlayMethod\":\"DirectPlay\"}"
+expect_status 204 "jellyfin session progress"
+request GET "/UserItems/$ITEM_ID/UserData?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
+expect_contains '"PlaybackPositionTicks":120000000' "jellyfin progress persisted"
+expect_contains '"PlayCount":1' "jellyfin play count"
+request GET "/UserItems/Resume?ParentId=$PUBLIC_LIBRARY_ID&Limit=5&UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin resume"
+expect_contains "$ITEM_ID" "jellyfin resume item"
+request POST "/Sessions/Playing/Ping?PlaySessionId=$PLAY_SESSION_ID&api_key=$USER_TOKEN" ""
+expect_status 204 "jellyfin session ping"
+request DELETE "/Videos/ActiveEncodings?PlaySessionId=$PLAY_SESSION_ID&api_key=$USER_TOKEN" ""
+expect_status 204 "jellyfin stop encoding"
+request POST "/Sessions/Playing/Stopped?api_key=$USER_TOKEN" "" \
+  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PositionTicks\":180000000}"
+expect_status 204 "jellyfin session stopped"
+request GET "/Sessions?deviceId=api-test&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin sessions after stop"
+expect_not_contains 'api-viewing' "jellyfin stopped session removed"
+
+request GET "/ScheduledTasks?isEnabled=true&api_key=$ADMIN" ""
+expect_status 200 "jellyfin scheduled tasks"
+expect_contains '"Key":"RefreshLibrary"' "jellyfin refresh task"
+request GET "/ScheduledTasks/6f3d780f15134be2a63be6f39d9f4160?api_key=$ADMIN" ""
+expect_status 200 "jellyfin scheduled task"
+request POST "/ScheduledTasks/Running/6f3d780f15134be2a63be6f39d9f4160?api_key=$ADMIN" ""
+expect_status 204 "jellyfin scheduled run"
+for attempt in $(seq 1 200); do
+  request GET "/ScheduledTasks/6f3d780f15134be2a63be6f39d9f4160?api_key=$ADMIN" ""
+  expect_status 200 "jellyfin scheduled progress"
+  case "$BODY" in
+    *'"State":"Idle"'*'"Status":"Completed"'*) break ;;
+  esac
+  sleep 0.05
+done
+expect_contains '"Status":"Completed"' "jellyfin scheduled completed"
+
+request POST "/Items/$ITEM_ID?api_key=$ADMIN" "" \
+  "{\"Name\":\"ABC-123 兼容写回\",\"Overview\":\"兼容简介\",\"Tags\":[\"api-tag\"],\"Genres\":[\"Drama\"],\"Studios\":[{\"Name\":\"API Studio\"}],\"People\":[{\"Name\":\"API Actor\",\"Type\":\"Actor\",\"Role\":\"Lead\"}],\"ProviderIds\":{\"AVScrape\":\"ABC-123\"}}"
+expect_status 204 "jellyfin metadata write"
+request GET "/Items/$ITEM_ID?api_key=$ADMIN" ""
+expect_contains '"Name":"ABC-123 兼容写回"' "jellyfin metadata read"
+grep -Fq 'ABC-123 兼容写回' "$TMP/media/ABC-123/ABC-123.nfo" || fail "metadata write did not update NFO"
+request POST "/Items/$ITEM_ID?api_key=$ADMIN" "" \
+  "{\"Name\":\"ABC-123 API 测试\",\"Overview\":\"简介\",\"Tags\":[\"api-tag\"],\"Genres\":[\"Drama\"],\"Studios\":[{\"Name\":\"API Studio\"}],\"People\":[{\"Name\":\"API Actor\",\"Type\":\"Actor\",\"Role\":\"Lead\"}],\"ProviderIds\":{\"AVScrape\":\"ABC-123\"}}"
+expect_status 204 "jellyfin metadata restore"
+request POST "/Items/$ITEM_ID/Images/Primary/0?api_key=$ADMIN" "" \
+  "$(base64 < "$TMP/media/ABC-123/poster.png" | tr -d '\n')" "image/jpeg"
+expect_status 204 "jellyfin image upload"
+IMAGE_COMPAT=$(curl -sS -o "$TMP/compat-image.out" -w '%{http_code}' \
+  "$BASE/Items/$ITEM_ID/Images/Primary?api_key=$READ")
+[ "$IMAGE_COMPAT" = 200 ] || fail "jellyfin image HTTP $IMAGE_COMPAT"
+
 # SSE：先建立连接，再触发扫描，读取事件流
 curl -sN --max-time 3 "$BASE/api/v1/events?api_key=$READ" > "$TMP/events.txt" &
 SSE_PID=$!
@@ -817,8 +964,9 @@ request POST "/api/v1/items/$ITEM_ID/similar" "$ADMIN"
 expect_status 405 "similar method not allowed"
 expect_code 1008 "similar method not allowed"
 request GET /api/v1/openapi.json "$READ"
-expect_status 501 "openapi"
-expect_code 1904 "openapi"
+expect_status 200 "openapi"
+expect_contains '"openapi":"3.1.0"' "openapi version"
+expect_contains '"/Items/{id}"' "openapi compatibility paths"
 request GET /no/such/route "$READ"
 expect_status 404 "unknown route"
 expect_code 1200 "unknown route"
@@ -874,6 +1022,16 @@ for method in GET PUT; do
   expect_code 1100 "library settings $method query write token"
 done
 
+request DELETE "$LIBRARY_SETTINGS/$MULTI_ID" "" ""
+expect_status 401 "library settings delete missing token"
+expect_code 1100 "library settings delete missing token"
+request DELETE "$LIBRARY_SETTINGS/$MULTI_ID" "$READ" ""
+expect_status 403 "library settings delete read token"
+expect_code 1103 "library settings delete read token"
+request DELETE "$LIBRARY_SETTINGS/$MULTI_ID?api_key=$ADMIN" "" ""
+expect_status 401 "library settings delete query admin token"
+expect_code 1100 "library settings delete query admin token"
+
 request GET "$LIBRARY_SETTINGS" "$ADMIN"
 expect_library_setting lib API true "$TMP/media"
 expect_library_setting empty Empty true "$TMP/empty"
@@ -915,9 +1073,6 @@ expect_code 0 "created library read view"
 expect_contains "\"id\":\"$MULTI_ID\"" "created library hot apply"
 request GET "$LIBRARY_SETTINGS" "$ADMIN"
 expect_library_setting "$MULTI_ID" "Multi Root" true "$ROOT_ONE" "$ROOT_TWO"
-request DELETE "$MULTI_PATH" "$ADMIN"
-expect_status 405 "library settings delete"
-expect_code 1008 "library settings delete"
 
 start_scan "{\"library\":\"$MULTI_ID\"}"
 expect_contains "\"library_id\":\"$MULTI_ID\"" "multi-root scan target"
@@ -967,6 +1122,62 @@ expect_library_setting empty "Disabled Empty" false "$TMP/empty"
 start_scan "{\"library\":\"$MULTI_ID\"}"
 wait_scan
 expect_contains '"total":1' "multi-root configuration after restart"
+
+request DELETE "$MULTI_PATH" "$WRITE_TOKEN" ""
+expect_status 200 "library settings delete"
+expect_code 0 "library settings delete"
+expect_contains '"deleted_items":1' "library settings delete item count"
+expect_not_contains "\"id\":\"$MULTI_ID\"" "library settings delete removes library"
+request GET "/api/v1/items?library=$MULTI_ID" "$READ"
+expect_status 200 "deleted library query"
+expect_code 0 "deleted library query"
+[ "$(item_count "$BODY")" = 0 ] || fail "deleted library items remain: $BODY"
+[ "$(cat "$VIDEO_ONE")" = "first-root-media" ] || fail "deleted library media must stay on disk"
+
+stop_server
+start_server
+request GET "$LIBRARY_SETTINGS" "$ADMIN"
+expect_status 200 "library settings after delete restart"
+expect_code 0 "library settings after delete restart"
+expect_not_contains "\"id\":\"$MULTI_ID\"" "deleted library tombstone after restart"
+expect_library_setting lib API true "$TMP/media"
+
+request DELETE "$LIBRARY_SETTINGS/lib" "$ADMIN" ""
+expect_status 200 "delete base library"
+expect_code 0 "delete base library"
+expect_contains '"deleted_items":1' "delete base library item count"
+expect_not_contains '"id":"lib"' "delete base library removes library"
+request GET /api/v1/items "$READ"
+expect_status 200 "items after base library delete"
+expect_code 0 "items after base library delete"
+[ "$(item_count "$BODY")" = 0 ] || fail "base library items remain: $BODY"
+[ "$(cat "$TMP/media/ABC-123/ABC-123.mkv")" = "video-bytes" ] || fail "base library media must stay on disk"
+
+# 单条删除必须真实移除媒体文件，并在下一次查询中消失。
+COMPAT_LIBRARY=compat-delete
+COMPAT_ROOT="$TMP/compat-delete"
+mkdir -p "$COMPAT_ROOT/CP-001"
+printf 'compat-delete-media' > "$COMPAT_ROOT/CP-001/CP-001.mkv"
+cat > "$COMPAT_ROOT/CP-001/CP-001.nfo" <<'NFO'
+<movie><title>CP-001 Compat Delete</title><year>2026</year></movie>
+NFO
+request PUT "/api/v1/library-settings/$COMPAT_LIBRARY" "$ADMIN" \
+  "{\"name\":\"Compat Delete\",\"enabled\":true,\"roots\":[\"$COMPAT_ROOT\"]}"
+expect_status 200 "compat delete library create"
+expect_code 0 "compat delete library create"
+start_scan "{\"library\":\"$COMPAT_LIBRARY\"}"
+wait_scan
+request GET "/api/v1/items?library=$COMPAT_LIBRARY&with_total=true" "$READ"
+expect_status 200 "compat delete item list"
+COMPAT_ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ -n "$COMPAT_ITEM_ID" ] || fail "compat delete item id missing: $BODY"
+request DELETE "/Items/$COMPAT_ITEM_ID?api_key=$ADMIN" ""
+expect_status 204 "jellyfin item delete"
+[ ! -f "$COMPAT_ROOT/CP-001/CP-001.mkv" ] || fail "jellyfin delete left media file"
+request GET "/Items/$COMPAT_ITEM_ID?api_key=$ADMIN" ""
+expect_status 404 "jellyfin deleted item missing"
+request DELETE "/api/v1/library-settings/$COMPAT_LIBRARY" "$ADMIN" ""
+expect_status 200 "compat delete library cleanup"
 
 request DELETE "/api/v1/tokens/$WRITE_TOKEN_ID" "$ADMIN"
 expect_status 200 "revoke write token"

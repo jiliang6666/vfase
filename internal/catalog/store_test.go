@@ -22,6 +22,25 @@ func newStore(t *testing.T) *Store {
 	return store
 }
 
+func TestStoreUpsertPerson(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	person := model.Person{ID: "person", Name: "One", Overview: "First", UpdatedAt: 1}
+	if err := store.UpsertPerson(ctx, person); err != nil {
+		t.Fatal(err)
+	}
+	person.Name = "Two"
+	person.Overview = "Second"
+	if err := store.UpsertPerson(ctx, person); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.LoadSnapshot(ctx)
+	if err != nil || len(snapshot.People) != 1 ||
+		snapshot.People[0].Name != "Two" || snapshot.People[0].Overview != "Second" {
+		t.Fatalf("people = %+v err=%v", snapshot.People, err)
+	}
+}
+
 func fullItem(id string) model.Item {
 	return model.Item{
 		ID:              id,
@@ -201,6 +220,79 @@ func TestDeleteItems(t *testing.T) {
 	}
 }
 
+func TestDeleteLibrary(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	removed := fullItem("removed")
+	kept := fullItem("kept")
+	kept.LibraryID = "other"
+	kept.People = []model.ItemPerson{{PersonID: "p3", Name: "Actor Three", Type: model.RoleActor}}
+	if err := store.UpsertItems(ctx, []model.Item{removed, kept}); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`INSERT INTO libraries(id, name, enabled, updated_at) VALUES('lib', 'Lib', 1, 1)`,
+		`INSERT INTO library_roots(library_id, path, position) VALUES('lib', '/media', 0)`,
+		`INSERT INTO scan_runs(library_id, started_at, finished_at, stats) VALUES('lib', 1, 2, '{}')`,
+		`INSERT INTO plans(id, library_id, status, created_at) VALUES('plan-1', 'lib', 'done', 1)`,
+		`INSERT INTO plan_steps(id, plan_id, seq, kind, item_id, state) VALUES('step-1', 'plan-1', 0, 'delete', 'removed', 'done')`,
+		`INSERT INTO operations(plan_id, kind, item_id, at) VALUES('plan-1', 'delete', 'removed', 1)`,
+		`INSERT INTO operations(kind, item_id, at) VALUES('delete', 'removed', 2)`,
+		`INSERT INTO item_aliases(alias_id, item_id, reason, created_at) VALUES('alias-1', 'removed', 'test', 1)`,
+		`INSERT INTO identity_merges(alias_id, item_id, reason, created_at) VALUES('alias-1', 'removed', 'test', 1)`,
+		`INSERT INTO person_images(person_id, image_type, path, etag) VALUES('p1', 'primary', '/p1.jpg', 'e1')`,
+	} {
+		if _, err := store.DB().Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ids, err := store.DeleteLibrary(ctx, "lib")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != "removed" {
+		t.Fatalf("deleted ids = %v", ids)
+	}
+	snapshot, err := store.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Items) != 1 || snapshot.Items[0].ID != "kept" {
+		t.Fatalf("items after library delete = %+v", snapshot.Items)
+	}
+	if len(snapshot.People) != 1 || snapshot.People[0].ID != "p3" {
+		t.Fatalf("people after library delete = %+v", snapshot.People)
+	}
+	for _, check := range []struct {
+		query string
+		args  []any
+	}{
+		{`SELECT COUNT(*) FROM items WHERE library_id='lib'`, nil},
+		{`SELECT COUNT(*) FROM libraries WHERE id='lib'`, nil},
+		{`SELECT COUNT(*) FROM library_roots WHERE library_id='lib'`, nil},
+		{`SELECT COUNT(*) FROM scan_runs WHERE library_id='lib'`, nil},
+		{`SELECT COUNT(*) FROM plans WHERE library_id='lib'`, nil},
+		{`SELECT COUNT(*) FROM plan_steps WHERE plan_id='plan-1'`, nil},
+		{`SELECT COUNT(*) FROM operations`, nil},
+		{`SELECT COUNT(*) FROM item_aliases WHERE item_id='removed'`, nil},
+		{`SELECT COUNT(*) FROM identity_merges WHERE item_id='removed'`, nil},
+		{`SELECT COUNT(*) FROM person_images WHERE person_id='p1'`, nil},
+		{`SELECT COUNT(*) FROM people WHERE id IN ('p1','p2')`, nil},
+	} {
+		var count int
+		if err := store.DB().QueryRow(check.query, check.args...).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("library data remains for %q: %d", check.query, count)
+		}
+	}
+	if _, err := store.DeleteLibrary(ctx, ""); err == nil {
+		t.Fatal("empty library id should fail")
+	}
+}
+
 func TestNullOptionalFields(t *testing.T) {
 	store := newStore(t)
 	ctx := context.Background()
@@ -290,6 +382,12 @@ func TestClosedStoreErrors(t *testing.T) {
 	}
 	if err := store.DeleteItems(ctx, []string{"x"}); err == nil {
 		t.Fatal("delete on closed store should fail")
+	}
+	if _, err := store.DeleteLibrary(ctx, "lib"); err == nil {
+		t.Fatal("library delete on closed store should fail")
+	}
+	if err := store.UpsertPerson(ctx, model.Person{ID: "person", Name: "Person"}); err == nil {
+		t.Fatal("person upsert on closed store should fail")
 	}
 	if _, err := store.LoadSnapshot(ctx); err == nil {
 		t.Fatal("snapshot on closed store should fail")

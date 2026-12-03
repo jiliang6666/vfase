@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -277,9 +278,14 @@ func TestChangesIncompleteAndMisc(t *testing.T) {
 		t.Fatalf("bad incomplete limit = %d", body.Code)
 	}
 
-	_, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/openapi.json", "read-token", "")
-	if body.Code != CodeNotImplemented {
-		t.Fatalf("openapi code = %d", body.Code)
+	respOpenAPI, err := http.Get(env.server.URL + "/api/v1/openapi.json?api_key=read-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawOpenAPI, _ := io.ReadAll(respOpenAPI.Body)
+	respOpenAPI.Body.Close()
+	if respOpenAPI.StatusCode != http.StatusOK || !strings.Contains(string(rawOpenAPI), `"openapi"`) {
+		t.Fatalf("openapi status = %d body=%s", respOpenAPI.StatusCode, rawOpenAPI)
 	}
 	_, body = doRequest(t, http.MethodGet, env.server.URL+"/no/such/route", "read-token", "")
 	if body.Code != CodeNotFound {

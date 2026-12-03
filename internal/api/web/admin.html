@@ -207,7 +207,7 @@
 
     .stat-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
       gap: 12px;
       max-width: 1080px;
       margin: 0 auto 22px;
@@ -468,6 +468,64 @@
     .token-create-status { color: var(--muted); }
     .token-create-status:empty { display: none; }
 
+    .doc-toolbar { display: flex; align-items: end; gap: 12px; margin-bottom: 14px; }
+    .doc-toolbar .field { flex: 1; margin: 0; }
+    .doc-groups { display: grid; gap: 16px; }
+    .doc-group {
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .doc-group h3 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 0;
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--line);
+      font-family: var(--display);
+      font-size: 19px;
+      font-weight: 500;
+    }
+    .doc-group h3 span { color: var(--muted); font-family: var(--mono); font-size: 10px; letter-spacing: .08em; }
+    .doc-route {
+      display: grid;
+      grid-template-columns: 74px minmax(190px, .9fr) minmax(220px, 1.3fr) auto;
+      align-items: start;
+      gap: 14px;
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--line);
+    }
+    .doc-route:last-child { border-bottom: 0; }
+    .doc-route:hover { background: var(--surface-sunken); }
+    .doc-method {
+      width: fit-content;
+      padding: 3px 7px;
+      border: 1px solid var(--line-strong);
+      border-radius: 5px;
+      color: var(--accent-strong);
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: .04em;
+    }
+    .doc-method.delete { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
+    .doc-path {
+      display: block;
+      margin-bottom: 4px;
+      overflow-wrap: anywhere;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .doc-summary, .doc-meta { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.55; }
+    .doc-meta strong { color: var(--ink); font-weight: 600; }
+    .doc-copy { padding: 5px 8px; font-size: 11px; }
+    .doc-empty { padding: 22px 18px; color: var(--muted); font-size: 13px; }
+
     .token-reveal {
       margin-top: 13px;
       padding: 19px 21px;
@@ -573,7 +631,8 @@
       background: var(--surface-raised);
     }
     .library-item.is-selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-    .library-item > .button { flex: none; white-space: nowrap; }
+    .library-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+    .library-actions .button { white-space: nowrap; }
     .library-item-copy { min-width: 0; }
     .library-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
     .library-name { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
@@ -661,6 +720,7 @@
     }
     .savebar-inner { display: flex; align-items: center; justify-content: space-between; gap: 24px; max-width: 1080px; margin: 0 auto; }
     .save-note { color: var(--muted); font-size: 12px; }
+    .save-note.bad { color: var(--danger); }
     .save-actions { display: flex; gap: 9px; flex: none; }
 
     .toast {
@@ -753,6 +813,9 @@
       .token-reveal { padding: 16px; }
       .token-item { align-items: flex-start; padding: 12px; }
       .token-item .button { flex: none; }
+      .doc-toolbar { align-items: stretch; flex-direction: column; }
+      .doc-route { grid-template-columns: 62px minmax(0, 1fr); }
+      .doc-route > div, .doc-route > .doc-copy { grid-column: 2; }
       .library-panel { padding: 16px; }
       .library-fields { grid-template-columns: 1fr; }
       .library-item { gap: 10px; }
@@ -822,6 +885,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8" cy="15" r="3"/><path d="m10 13 8-8m-3 0h3v3m-7 2 2 2"/></svg>
             访问令牌
           </a>
+          <a href="#api-docs">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M5 4h11l3 3v13H5V4Z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+            接口文档
+          </a>
         </nav>
       </div>
 
@@ -869,6 +936,26 @@
           </p>
           <strong class="stat-value" id="statFailed">—</strong>
         </article>
+        <article class="stat">
+          <p class="stat-label">收藏</p>
+          <strong class="stat-value" id="statFavorites">—</strong>
+        </article>
+        <article class="stat">
+          <p class="stat-label">已看</p>
+          <strong class="stat-value" id="statPlayed">—</strong>
+        </article>
+        <article class="stat">
+          <p class="stat-label">续播</p>
+          <strong class="stat-value warn" id="statResume">—</strong>
+        </article>
+        <article class="stat">
+          <p class="stat-label">累计播放</p>
+          <strong class="stat-value ink" id="statPlays">—</strong>
+        </article>
+        <article class="stat">
+          <p class="stat-label">活动会话</p>
+          <strong class="stat-value" id="statSessions">—</strong>
+        </article>
       </section>
 
       <section class="connect-card" aria-labelledby="connectTitle">
@@ -905,9 +992,9 @@
                   <h3 id="libraryListTitle">现有媒体库</h3>
                   <p id="librarySettingsStatus" role="status" aria-live="polite">连接后加载媒体库。</p>
                 </div>
-                <button id="refreshLibraries" class="button quiet" type="button">刷新</button>
+                <button id="refreshLibraries" class="button quiet" type="button">刷新状态</button>
               </div>
-              <p class="library-scan-note"><strong>保存后需扫描。</strong>修改只写入媒体库配置；保存并启用后，可用「扫描此库」启动扫描并更新索引。</p>
+              <p class="library-scan-note"><strong>保存后需扫描。</strong>修改只写入媒体库配置；「刷新状态」只读取配置与统计，不会重新扫描。更新条目请使用「扫描此库」或「立即扫描」。</p>
               <div id="libraryList" class="library-list" role="list" aria-busy="false"></div>
             </section>
 
@@ -1162,6 +1249,27 @@
           <ul class="token-list" id="tokenList" aria-labelledby="tokenListTitle" aria-busy="false"></ul>
           <p class="token-help">config.json 中的预设令牌不会出现在此列表。</p>
         </section>
+
+        <section class="section" id="api-docs" aria-labelledby="apiDocsTitle">
+          <div class="section-head">
+            <div class="section-title-wrap">
+              <span class="section-index" aria-hidden="true">06</span>
+              <div>
+                <h2 id="apiDocsTitle">接口文档</h2>
+                <p class="section-intro">同一份路由清单覆盖 vfast 原生接口与 AV Scrape 实际调用的 Jellyfin 兼容接口。可直接复制 curl 模板。</p>
+              </div>
+            </div>
+            <button id="reloadDocs" class="button quiet" type="button">重新加载</button>
+          </div>
+          <div class="doc-toolbar">
+            <label class="field" for="apiDocSearch">
+              <span>搜索路径、方法或说明</span>
+              <input class="input" id="apiDocSearch" type="search" autocomplete="off" spellcheck="false" placeholder="例如 /Items、收藏、Sessions">
+            </label>
+          </div>
+          <p class="token-status" id="apiDocStatus" role="status" aria-live="polite">连接后加载接口文档。</p>
+          <div class="doc-groups" id="apiDocGroups" aria-busy="false"></div>
+        </section>
       </main>
     </div>
   </div>
@@ -1204,6 +1312,9 @@
       connectionVersion: 0,
       connectionBusy: false,
       saveBusy: false,
+      saveMessage: "",
+      saveError: "",
+      settingsDirty: false,
       taskBusy: {scan: false, analysis: false},
       tokens: null,
       tokensBusy: false,
@@ -1219,7 +1330,10 @@
       libraryScanId: "",
       libraryDirty: false,
       libraryMode: "create",
-      libraryEditingId: ""
+      libraryEditingId: "",
+      apiDocs: null,
+      apiDocsBusy: false,
+      apiDocsError: ""
     };
     const libraryUI = {mounted: false};
 
@@ -1262,6 +1376,20 @@
       setConnection(message, "bad");
       toast(message, true);
       $("token").focus();
+    }
+
+    function setSaveNote(message, bad = false) {
+      const note = $("saveNote");
+      note.textContent = message;
+      note.classList.toggle("bad", bad);
+    }
+
+    function markSettingsDirty() {
+      if (!state.settings || state.saveBusy) return;
+      state.settingsDirty = true;
+      state.saveMessage = "";
+      state.saveError = "";
+      setSaveNote("有未保存的更改");
     }
 
     function tokenName(item) {
@@ -1779,6 +1907,48 @@
       populateLibraryEditor(null);
     }
 
+    async function deleteLibrary(library) {
+      if (!library || state.librarySaveBusy) return;
+      if (!state.connectedToken) {
+        promptConnection("请先输入读写或管理员令牌并连接，再删除媒体库。");
+        return;
+      }
+      const name = libraryDisplayName(library);
+      const question = `删除媒体库「${name}」？\n\n` +
+        "将移除该库配置和已收录索引；磁盘上的媒体、NFO 与图片文件不会被删除。此操作不可撤销。";
+      if (typeof window.confirm === "function" && !window.confirm(question)) return;
+
+      state.librarySaveBusy = true;
+      state.libraryLoadVersion++;
+      state.libraryLoadBusy = false;
+      state.libraryError = "";
+      setLibraryListStatus(`正在删除「${name}」…`);
+      applyLibraryAvailability();
+      try {
+        const data = await api("/api/v1/library-settings/" + encodeURIComponent(library.id), {
+          method: "DELETE",
+          token: state.connectedToken
+        });
+        state.libraries = normalizeLibraryList(data);
+        if (state.libraryMode === "edit" && state.libraryEditingId === library.id) {
+          populateLibraryEditor(null);
+        }
+        renderLibraryList();
+        const count = Number(data && data.deleted_items);
+        setLibraryListStatus(
+          `已删除「${name}」，移除 ${Number.isFinite(count) ? count : 0} 条索引；媒体文件保持不变。`
+        );
+        await refreshRuntimeStatus(state.connectedToken);
+        toast(`已删除媒体库「${name}」`);
+      } catch (error) {
+        setLibraryListStatus(`删除「${name}」失败：${error.message}`, true);
+        toast(error.message, true);
+      } finally {
+        state.librarySaveBusy = false;
+        applyLibraryAvailability();
+      }
+    }
+
     function resetLibraryEditor() {
       if (state.librarySaveBusy || !confirmDiscardLibraryChanges()) return;
       if (state.libraryMode === "edit") {
@@ -1872,6 +2042,9 @@
           copy.append(roots);
         }
 
+        const actions = document.createElement("div");
+        actions.className = "library-actions";
+
         const edit = document.createElement("button");
         edit.className = "button ghost";
         edit.type = "button";
@@ -1879,7 +2052,17 @@
         edit.setAttribute("aria-label", "编辑媒体库 " + libraryDisplayName(library));
         edit.disabled = state.librarySaveBusy;
         edit.addEventListener("click", () => openLibraryEditor(library));
-        item.append(copy, edit);
+
+        const remove = document.createElement("button");
+        remove.className = "button danger";
+        remove.type = "button";
+        remove.textContent = "删除";
+        remove.setAttribute("aria-label", "删除媒体库 " + libraryDisplayName(library));
+        remove.disabled = state.librarySaveBusy;
+        remove.addEventListener("click", () => deleteLibrary(library));
+
+        actions.append(edit, remove);
+        item.append(copy, actions);
         list.append(item);
       }
     }
@@ -2076,13 +2259,16 @@
       $("newLibrary").addEventListener("click", startNewLibrary);
       $("resetLibrary").addEventListener("click", resetLibraryEditor);
       $("scanLibrary").addEventListener("click", scanCurrentLibrary);
-      $("refreshLibraries").addEventListener("click", () => {
+      $("refreshLibraries").addEventListener("click", async () => {
         if (!state.connectedToken) {
           setLibraryListStatus("请先输入读写或管理员令牌并连接，再刷新媒体库。", true);
           promptConnection("请先输入读写或管理员令牌并连接，再刷新媒体库。");
           return;
         }
-        loadLibraries(state.token);
+        await Promise.all([
+          loadLibraries(state.connectedToken),
+          refreshRuntimeStatus(state.connectedToken)
+        ]);
       });
       if (typeof window.addEventListener === "function") {
         window.addEventListener("offline", () => {
@@ -2178,13 +2364,25 @@
       $("statAnalyzed").textContent = state.runtime.analyzed ?? "—";
       $("statPending").textContent = state.runtime.pending ?? "—";
       $("statFailed").textContent = state.runtime.feature_failed ?? "—";
+      const behavior = state.runtime.behavior || {};
+      $("statFavorites").textContent = behavior.favorites ?? "—";
+      $("statPlayed").textContent = behavior.played ?? "—";
+      $("statResume").textContent = behavior.resume ?? "—";
+      $("statPlays").textContent = behavior.play_count ?? "—";
+      $("statSessions").textContent = behavior.active_sessions ?? "—";
       for (const name of ["scan", "analysis"]) {
         document.querySelector(`[data-schedule="${name}"] [data-schedule-meta]`).textContent = scheduleText(name);
       }
-      if (!state.settings) {
-        $("saveNote").textContent = "请先在页面顶部连接管理服务";
+      if (state.saveError) {
+        setSaveNote("保存失败：" + state.saveError, true);
+      } else if (state.settingsDirty) {
+        setSaveNote("有未保存的更改");
+      } else if (state.saveMessage) {
+        setSaveNote(state.saveMessage);
+      } else if (!state.settings) {
+        setSaveNote("请先在页面顶部连接管理服务");
       } else {
-        $("saveNote").textContent = state.runtime.analysis_available ? "配置已加载" : "分析数据库不可用";
+        setSaveNote(state.runtime.analysis_available ? "配置已加载" : "分析数据库不可用");
       }
       applyAvailability();
     }
@@ -2259,6 +2457,9 @@
           renderIssuedToken();
           renderTokens();
         }
+        state.saveMessage = "";
+        state.saveError = "";
+        state.settingsDirty = false;
         receive(data, true);
         setConnection(manageTokens ? "已连接 · 管理员" : "已连接 · 读写", "ok");
         return true;
@@ -2289,6 +2490,149 @@
       }
     }
 
+    async function refreshRuntimeStatus(token = state.connectedToken) {
+      if (!token) return false;
+      try {
+        receive(await api("/api/v1/settings", {token}), false);
+        return true;
+      } catch (error) {
+        toast(error.message, true);
+        return false;
+      }
+    }
+
+    function apiDocMatches(route, term) {
+      if (!term) return true;
+      const haystack = [
+        route.method, route.path, route.group, route.summary, route.auth,
+        route.params || "", route.request || "", route.response || ""
+      ].join(" ").toLowerCase();
+      return haystack.includes(term);
+    }
+
+    function renderAPIDocs() {
+      const groups = $("apiDocGroups");
+      const status = $("apiDocStatus");
+      groups.replaceChildren();
+      if (!state.apiDocs) {
+        groups.classList.add("hidden");
+        status.textContent = state.apiDocsError || "连接后加载接口文档。";
+        status.classList.toggle("bad", Boolean(state.apiDocsError));
+        return;
+      }
+      groups.classList.remove("hidden");
+      status.classList.toggle("bad", false);
+      const term = ($("apiDocSearch").value || "").trim().toLowerCase();
+      const rows = state.apiDocs.filter((route) => apiDocMatches(route, term));
+      status.textContent = `显示 ${rows.length} / ${state.apiDocs.length} 个接口 · Jellyfin ${state.jellyfinVersion || "10.11"}`;
+      if (!rows.length) {
+        const empty = document.createElement("p");
+        empty.className = "doc-empty";
+        empty.textContent = "没有匹配的接口。";
+        groups.append(empty);
+        return;
+      }
+      for (const name of ["原生", "Jellyfin"]) {
+        const routes = rows.filter((route) => route.group === name);
+        if (!routes.length) continue;
+        const section = document.createElement("section");
+        section.className = "doc-group";
+        const title = document.createElement("h3");
+        const count = document.createElement("span");
+        count.textContent = routes.length + " ROUTES";
+        title.append(document.createTextNode(name === "原生" ? "vfast 原生 API" : "Jellyfin 兼容 API"), count);
+        section.append(title);
+        for (const route of routes) {
+          const row = document.createElement("article");
+          row.className = "doc-route";
+          const method = document.createElement("span");
+          method.className = "doc-method" + (route.method === "DELETE" ? " delete" : "");
+          method.textContent = route.method;
+          const identity = document.createElement("div");
+          const path = document.createElement("code");
+          path.className = "doc-path";
+          path.textContent = route.path;
+          const summary = document.createElement("p");
+          summary.className = "doc-summary";
+          summary.textContent = route.summary;
+          identity.append(path, summary);
+          const detail = document.createElement("div");
+          const meta = document.createElement("p");
+          meta.className = "doc-meta";
+          const auth = document.createElement("strong");
+          auth.textContent = route.auth || "read";
+          meta.append(auth, document.createTextNode(" · " + route.response));
+          if (route.params) {
+            const params = document.createElement("p");
+            params.className = "doc-meta";
+            params.textContent = "参数 " + route.params;
+            detail.append(params);
+          }
+          if (route.request) {
+            const request = document.createElement("p");
+            request.className = "doc-meta";
+            request.textContent = "请求体 " + route.request;
+            detail.append(request);
+          }
+          detail.append(meta);
+          const copy = document.createElement("button");
+          copy.type = "button";
+          copy.className = "button quiet doc-copy";
+          copy.textContent = "复制 curl";
+          copy.dataset.copyMethod = route.method;
+          copy.dataset.copyPath = route.path;
+          row.append(method, identity, detail, copy);
+          section.append(row);
+        }
+        groups.append(section);
+      }
+    }
+
+    async function loadAPIDocs(token = state.connectedToken) {
+      if (!token) {
+        state.apiDocs = null;
+        state.apiDocsError = "连接后加载接口文档。";
+        renderAPIDocs();
+        return false;
+      }
+      state.apiDocsBusy = true;
+      $("apiDocGroups").setAttribute("aria-busy", "true");
+      state.apiDocsError = "";
+      try {
+        const data = await api("/api/v1/api-docs", {token});
+        state.apiDocs = Array.isArray(data.routes) ? data.routes : [];
+        state.jellyfinVersion = data.jellyfin_version || "";
+        renderAPIDocs();
+        return true;
+      } catch (error) {
+        state.apiDocs = null;
+        state.apiDocsError = error.message;
+        renderAPIDocs();
+        return false;
+      } finally {
+        state.apiDocsBusy = false;
+        $("apiDocGroups").setAttribute("aria-busy", "false");
+      }
+    }
+
+    function curlFor(method, path) {
+      const origin = (window.location && window.location.origin) || "http://127.0.0.1:8090";
+      const token = state.connectedToken || "<YOUR_TOKEN>";
+      const lines = [`curl -X ${method} '${origin}${path}'`, `  -H 'Authorization: Bearer ${token}'`];
+      if (method !== "GET" && method !== "DELETE") lines.push("  -H 'Content-Type: application/json'", "  -d '{}'");
+      return lines.join(" \\\n");
+    }
+
+    async function copyDocCommand(button) {
+      const command = curlFor(button.dataset.copyMethod, button.dataset.copyPath);
+      try {
+        await navigator.clipboard.writeText(command);
+        toast("curl 已复制");
+      } catch (_) {
+        toast("无法写入剪贴板，请手动复制", true);
+      }
+    }
+
     async function save() {
       if (!state.settings || !state.connectedToken) {
         promptConnection("请先输入读写或管理员令牌并连接，再保存配置。");
@@ -2302,13 +2646,29 @@
         }
       }
       state.saveBusy = true;
+      state.saveMessage = "";
+      state.saveError = "";
+      setSaveNote("正在保存配置…");
       setSaveBusy(true);
       try {
         const payload = collect();
-        const data = await api("/api/v1/settings", {method: "PUT", body: JSON.stringify(payload)});
+        const data = await api("/api/v1/settings", {
+          method: "PUT",
+          token: state.connectedToken,
+          body: JSON.stringify(payload)
+        });
+        state.saveMessage = "配置已保存 · " + new Date().toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false
+        });
+        state.settingsDirty = false;
         receive(data, true);
         toast("配置已保存");
       } catch (error) {
+        state.saveError = error.message;
+        setSaveNote("保存失败：" + error.message, true);
         toast(error.message, true);
       } finally {
         state.saveBusy = false;
@@ -2333,9 +2693,13 @@
       button.disabled = true;
       button.textContent = "正在提交…";
       try {
-        const data = await api(path, {method: "POST", body: JSON.stringify(body || {})});
+        const data = await api(path, {
+          method: "POST",
+          token: state.connectedToken,
+          body: JSON.stringify(body || {})
+        });
         toast(data.queued == null ? "扫描已启动" : `已入队 ${data.queued} 条`);
-        receive(await api("/api/v1/settings"), false);
+        await refreshRuntimeStatus();
       } catch (error) {
         toast(error.message, true);
       } finally {
@@ -2368,7 +2732,7 @@
         return;
       }
       if (!(await load(token))) return;
-      await Promise.all([loadTokens(), loadLibraries(token)]);
+      await Promise.all([loadTokens(), loadLibraries(token), loadAPIDocs(token)]);
     });
     $("save").addEventListener("click", save);
     $("reload").addEventListener("click", async () => {
@@ -2380,7 +2744,7 @@
         promptConnection("请先输入读写或管理员令牌，再重新读取配置。");
         return;
       }
-      if (await load(state.token)) await loadLibraries(state.token);
+      if (await load(state.token)) await Promise.all([loadLibraries(state.token), loadAPIDocs(state.token)]);
     });
     $("scanNow").addEventListener("click", () => run("/api/v1/scan", {}));
     $("backfillNow").addEventListener("click", () => run("/api/v1/analysis/backfill", {}));
@@ -2405,6 +2769,22 @@
       loadTokens();
     });
     $("copyToken").addEventListener("click", copyIssuedToken);
+    $("reloadDocs").addEventListener("click", () => {
+      if (!state.connectedToken) {
+        promptConnection("请先连接管理服务，再加载接口文档。");
+        return;
+      }
+      loadAPIDocs();
+    });
+    $("apiDocSearch").addEventListener("input", renderAPIDocs);
+    $("apiDocGroups").addEventListener("click", (event) => {
+      const target = event.target;
+      const button = target && target.dataset && target.dataset.copyMethod
+        ? target
+        : (target && typeof target.closest === "function"
+          ? target.closest("[data-copy-method]") : null);
+      if (button) copyDocCommand(button);
+    });
     $("issuedToken").addEventListener("focus", () => $("issuedToken").select());
     $("dismissToken").addEventListener("click", () => {
       state.generatedToken = "";
@@ -2412,6 +2792,7 @@
     });
     $("resetWeights").addEventListener("click", () => {
       applyDefaultWeights();
+      markSettingsDirty();
       toast(state.connectedToken ? "已恢复默认权重，保存配置后生效" : "已恢复内置默认权重；连接后可保存");
     });
     for (const input of document.querySelectorAll("[data-weight]")) {
@@ -2423,6 +2804,10 @@
     for (const block of document.querySelectorAll("[data-schedule]")) {
       block.querySelector("[data-schedule-mode]").addEventListener("change", () => updateScheduleMode(block));
     }
+    for (const input of document.querySelectorAll("#analysis input, #strategy input, #schedule input, #schedule select")) {
+      input.addEventListener("input", markSettingsDirty);
+      input.addEventListener("change", markSettingsDirty);
+    }
 
     const navLinks = [...document.querySelectorAll(".nav a")];
     if ("IntersectionObserver" in window) {
@@ -2432,10 +2817,10 @@
           if (entry.isIntersecting) visible.add(entry.target.id);
           else visible.delete(entry.target.id);
         }
-        const id = ["overview", "libraries", "analysis", "strategy", "schedule", "tokens"].find((value) => visible.has(value));
+        const id = ["overview", "libraries", "analysis", "strategy", "schedule", "tokens", "api-docs"].find((value) => visible.has(value));
         for (const link of navLinks) link.classList.toggle("active", link.hash === "#" + id);
       }, {rootMargin: "-15% 0px -62% 0px"});
-      for (const id of ["overview", "libraries", "analysis", "strategy", "schedule", "tokens"]) {
+      for (const id of ["overview", "libraries", "analysis", "strategy", "schedule", "tokens", "api-docs"]) {
         const node = $(id);
         if (node) observer.observe(node);
       }
@@ -2443,16 +2828,17 @@
 
     setInterval(async () => {
       if (!state.settings || state.saveBusy || document.hidden) return;
-      const token = state.token;
+      const token = state.connectedToken;
       try {
         const data = await api("/api/v1/settings", {token});
-        if (token === state.token && !state.saveBusy) receive(data, false);
+        if (token === state.connectedToken && !state.saveBusy) receive(data, false);
       } catch (_) {}
     }, 15000);
 
     mountLibrarySettings();
     applyDefaultWeights();
     renderStatus();
+    renderAPIDocs();
     applyAvailability(false);
   </script>
 </body>

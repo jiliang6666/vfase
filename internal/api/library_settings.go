@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -8,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
+	"time"
 
 	"vfast/internal/config"
 )
@@ -20,8 +23,17 @@ const (
 
 type librarySettings struct {
 	overrides []config.Library
+	deleted   map[string]struct{}
 	effective []config.Library
 	loadErr   error
+}
+
+type librarySettingsRecord struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name,omitempty"`
+	Enabled *bool    `json:"enabled,omitempty"`
+	Roots   []string `json:"roots,omitempty"`
+	Deleted bool     `json:"deleted,omitempty"`
 }
 
 type librarySettingsInput struct {
@@ -40,28 +52,75 @@ func upsertLibrary(libraries []config.Library, value config.Library) []config.Li
 	return append(libraries, value)
 }
 
-func mergeLibraries(base, overrides []config.Library) []config.Library {
-	merged := slices.Clone(base)
+func removeLibrary(libraries []config.Library, id string) []config.Library {
+	out := make([]config.Library, 0, len(libraries))
+	for _, library := range libraries {
+		if library.ID != id {
+			out = append(out, library)
+		}
+	}
+	return out
+}
+
+func cloneDeletedLibraries(values map[string]struct{}) map[string]struct{} {
+	cloned := make(map[string]struct{}, len(values))
+	for id := range values {
+		cloned[id] = struct{}{}
+	}
+	return cloned
+}
+
+func mergeLibraries(base, overrides []config.Library, deleted map[string]struct{}) []config.Library {
+	merged := make([]config.Library, 0, len(base)+len(overrides))
+	for _, library := range base {
+		if _, removed := deleted[library.ID]; !removed {
+			merged = append(merged, library)
+		}
+	}
 	for _, library := range overrides {
+		if _, removed := deleted[library.ID]; removed {
+			continue
+		}
 		merged = upsertLibrary(merged, library)
 	}
 	return merged
 }
 
 func (s *Server) loadLibrarySettings() *librarySettings {
-	value := &librarySettings{effective: s.cfg.Libraries}
+	value := &librarySettings{
+		effective: s.cfg.Libraries,
+		deleted:   make(map[string]struct{}),
+	}
 	raw, err := os.ReadFile(filepath.Join(s.cfg.DataDir, librarySettingsFilename))
 	if errors.Is(err, os.ErrNotExist) {
 		return value
 	}
 	if err == nil {
-		err = json.Unmarshal(raw, &value.overrides)
+		var records []librarySettingsRecord
+		err = json.Unmarshal(raw, &records)
+		if err == nil {
+			seen := make(map[string]struct{}, len(records))
+			for _, record := range records {
+				if _, duplicate := seen[record.ID]; duplicate {
+					err = errors.New("媒体库设置中存在重复 ID")
+					break
+				}
+				seen[record.ID] = struct{}{}
+				if record.Deleted {
+					value.deleted[record.ID] = struct{}{}
+					continue
+				}
+				value.overrides = append(value.overrides, config.Library{
+					ID: record.ID, Name: record.Name, Enabled: record.Enabled, Roots: record.Roots,
+				})
+			}
+		}
 	}
 	if err == nil {
 		err = config.ValidateLibraries(value.overrides)
 	}
 	if err == nil {
-		merged := mergeLibraries(value.effective, value.overrides)
+		merged := mergeLibraries(value.effective, value.overrides, value.deleted)
 		if err = config.ValidateLibraries(merged); err == nil {
 			value.effective = merged
 			return value
@@ -72,8 +131,22 @@ func (s *Server) loadLibrarySettings() *librarySettings {
 	return value
 }
 
-func saveLibrarySettings(dataDir string, libraries []config.Library) error {
-	raw, err := json.MarshalIndent(libraries, "", "  ")
+func saveLibrarySettings(dataDir string, overrides []config.Library, deleted map[string]struct{}) error {
+	records := make([]librarySettingsRecord, 0, len(overrides)+len(deleted))
+	for _, library := range overrides {
+		records = append(records, librarySettingsRecord{
+			ID: library.ID, Name: library.Name, Enabled: library.Enabled, Roots: library.Roots,
+		})
+	}
+	ids := make([]string, 0, len(deleted))
+	for id := range deleted {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		records = append(records, librarySettingsRecord{ID: id, Deleted: true})
+	}
+	raw, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -93,17 +166,25 @@ func (s *Server) currentLibraries() []config.Library {
 	return s.librarySettings.Load().effective
 }
 
-func respondLibrarySettings(w http.ResponseWriter, libraries []config.Library) {
-	type libraryView struct {
-		ID      string   `json:"id"`
-		Name    string   `json:"name"`
-		Enabled bool     `json:"enabled"`
-		Roots   []string `json:"roots"`
-	}
-	items := make([]libraryView, 0, len(libraries))
+type librarySettingsView struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Enabled bool     `json:"enabled"`
+	Roots   []string `json:"roots"`
+}
+
+func libraryViews(libraries []config.Library) []librarySettingsView {
+	items := make([]librarySettingsView, 0, len(libraries))
 	for _, library := range libraries {
-		items = append(items, libraryView{library.ID, library.Name, library.IsEnabled(), append([]string{}, library.Roots...)})
+		items = append(items, librarySettingsView{
+			ID: library.ID, Name: library.Name, Enabled: library.IsEnabled(), Roots: append([]string{}, library.Roots...),
+		})
 	}
+	return items
+}
+
+func respondLibrarySettings(w http.ResponseWriter, libraries []config.Library) {
+	items := libraryViews(libraries)
 	respondOK(w, map[string]any{"libraries": items})
 }
 
@@ -161,6 +242,19 @@ func (s *Server) handleLibrarySettingsPut(w http.ResponseWriter, r *http.Request
 	}
 }
 
+func (s *Server) handleLibrarySettingsDelete(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	libraries, deletedItems, code, detail := s.deleteLibrarySettings(r.Context(), r.PathValue("id"))
+	switch {
+	case code == CodeOK:
+		respondOK(w, map[string]any{"libraries": libraryViews(libraries), "deleted_items": deletedItems})
+	case detail != "":
+		respondCode(w, code, map[string]string{"error": detail})
+	default:
+		respondError(w, code)
+	}
+}
+
 func (s *Server) updateLibrarySettings(library config.Library) ([]config.Library, int, string) {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
@@ -177,14 +271,67 @@ func (s *Server) updateLibrarySettings(library config.Library) ([]config.Library
 		}
 	}
 	overrides := upsertLibrary(slices.Clone(current.overrides), library)
-	merged := mergeLibraries(s.cfg.Libraries, overrides)
+	deleted := cloneDeletedLibraries(current.deleted)
+	delete(deleted, library.ID)
+	merged := mergeLibraries(s.cfg.Libraries, overrides, deleted)
 	if err := config.ValidateLibraries(merged); err != nil {
 		return nil, CodeInvalidParam, err.Error()
 	}
-	if err := saveLibrarySettings(s.cfg.DataDir, overrides); err != nil {
+	if err := saveLibrarySettings(s.cfg.DataDir, overrides, deleted); err != nil {
 		s.log.Warn("save library settings failed", "error", err)
-		return nil, CodeInternal, ""
+		return nil, CodeInternal, "无法写入媒体库设置，请检查数据目录权限、磁盘空间或只读挂载。"
 	}
-	s.librarySettings.Store(&librarySettings{overrides: overrides, effective: merged})
+	s.librarySettings.Store(&librarySettings{overrides: overrides, deleted: deleted, effective: merged})
 	return merged, CodeOK, ""
+}
+
+// deleteLibrarySettings 删除媒体库配置与全部派生索引。
+//
+// catalog.db 是派生数据，删除后可通过重新创建同名媒体库并扫描恢复；
+// 磁盘上的媒体、sidecar 与图片文件不会被删除。
+func (s *Server) deleteLibrarySettings(ctx context.Context, id string) ([]config.Library, int, int, string) {
+	s.tasks.mu.Lock()
+	defer s.tasks.mu.Unlock()
+	if len(s.tasks.running) != 0 || s.scanCtx.Err() != nil {
+		return nil, 0, CodeConflict, "等待正在运行的扫描结束后再删除。"
+	}
+	current := s.librarySettings.Load()
+	if current.loadErr != nil {
+		return nil, 0, CodeInternal, librarySettingsLoadMessage
+	}
+	if _, ok := s.libraryByID(id); !ok {
+		return nil, 0, CodeLibraryNotFound, ""
+	}
+
+	operationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	itemIDs, err := s.scanner.DeleteLibrary(operationCtx, id)
+	if err != nil {
+		s.log.Warn("delete library data failed", "library", id, "error", err)
+		return nil, 0, CodeInternal, ""
+	}
+
+	overrides := removeLibrary(slices.Clone(current.overrides), id)
+	deleted := cloneDeletedLibraries(current.deleted)
+	deleted[id] = struct{}{}
+	if err := saveLibrarySettings(s.cfg.DataDir, overrides, deleted); err != nil {
+		s.log.Warn("save library settings failed", "library", id, "error", err)
+		if reloadErr := s.ReloadIndex(operationCtx); reloadErr != nil {
+			s.log.Warn("reload index after failed library delete failed", "error", reloadErr)
+		}
+		return nil, 0, CodeInternal, "无法写入媒体库设置，请检查数据目录权限、磁盘空间或只读挂载。"
+	}
+	effective := mergeLibraries(s.cfg.Libraries, overrides, deleted)
+	s.librarySettings.Store(&librarySettings{overrides: overrides, deleted: deleted, effective: effective})
+
+	if s.analysis != nil && len(itemIDs) > 0 {
+		if err := s.analysis.Delete(operationCtx, itemIDs); err != nil {
+			s.log.Warn("delete removed library features failed", "library", id, "error", err)
+		}
+	}
+	if err := s.ReloadIndex(operationCtx); err != nil {
+		s.log.Warn("reload index after library delete failed", "library", id, "error", err)
+		return nil, len(itemIDs), CodeInternal, ""
+	}
+	return effective, len(itemIDs), CodeOK, ""
 }

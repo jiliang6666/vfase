@@ -36,6 +36,9 @@
 |---|---|---|---|
 | GET | `/api/v1/libraries` | 多库列表、条目计数 | 无索引时降级为 0 |
 | GET | `/api/v1/libraries/{id}/stats` | 类型计数、空库 | 库不存在 `1700` |
+| GET | `/api/v1/library-settings` | 基础库、覆盖库、删除标记合并 | 未认证 `1100`、只读 `1103` |
+| PUT | `/api/v1/library-settings/{id}` | 创建、更新、启停、多根目录、重启保持 | 非法 ID/根目录/嵌套 `1001`、扫描中 `1202` |
+| DELETE | `/api/v1/library-settings/{id}` | 删除覆盖库与基础库、清理索引/人物/扫描历史、重启后保持删除、磁盘文件不变 | 未认证 `1100`、只读 `1103`、库不存在 `1700`、扫描中 `1202` |
 | POST | `/api/v1/scan` | 全库、单库、`library_id` 别名、空库 | 只读 Key `1103`、库不存在 `1700`、非法 JSON `1003`、错误 Content-Type `1004`、超限 `1005` |
 | GET | `/api/v1/scan/{taskId}` | 运行中、成功、失败 | 任务不存在 `1300` |
 | POST | `/api/v1/scan`（根目录不可访问） | 任务失败 `1303`，已有条目不被删除 | 恢复后重扫正常 |
@@ -82,7 +85,8 @@
 | GET | `/health` | 存活、条目数、最后扫描时间 | 无 |
 | GET | `/api/v1/status` | 版本、运行时长、索引版本、类型分布 | 无索引时降级 |
 | GET | `/api/v1/events` | 实时 `scan.progress` / `scan.finished`、`Last-Event-ID` 重放、心跳 | 未认证 `1100` |
-| GET | `/api/v1/openapi.json` | 占位返回 `1904` | — |
+| GET | `/api/v1/openapi.json` | OpenAPI 3.1，包含原生与 Jellyfin 兼容路径 | 未认证 `1100` |
+| GET | `/api/v1/api-docs` | 原生与 Jellyfin 分组路由清单 | 未认证 `1100` |
 
 ## 访问令牌
 
@@ -95,8 +99,24 @@
 
 ## 已知缺口（尚未实现或未覆盖）
 
-- 媒体库写接口：`POST/PATCH/DELETE /api/v1/libraries`、根目录增删。
+- 独立媒体库资源的 `POST/PATCH /api/v1/libraries` 与根目录增删。
 - 文件维护：`/api/v1/plans`、`/operations`。
-- 播放与用户数据：P2/P3 的 `playback-info`、`stream`、`progress`、`user-data`。
-- 受管图片上传与 `maxWidth` 缩放。
+- HLS 转码与硬件转码；当前兼容层只提供直放、明确不返回伪造的 `TranscodingUrl`。
+- 图片 `maxWidth` 缩放；上传/读取、ETag 与 Range 已实现。
 - SSE 事件里的 `plan.*` 与 `item.changed`（当前只发布扫描事件）。
+
+## Jellyfin 兼容层
+
+`scripts/api-test.sh` 启动真实二进制并覆盖以下成功路径：
+
+- `X-Emby-Token` / `?api_key=`、`/Users/AuthenticateByName`、`/Users/Me`
+- `System/Info`、`System/Configuration`、`Users`、`UserViews`、10.8 Views、`Library/MediaFolders`
+- `Items` 搜索/筛选/排序/UserId、详情、10.8 用户详情、Similar、Ancestors、Filters
+- `Persons`、`Persons/{name}`、`Studios`、条目图片与人物图片错误分支
+- `UserData` 读取/写入、收藏/取消、已看/取消、Resume、播放次数幂等
+- `PlaybackInfo`、`Videos/{id}/stream` Range 206、`Sessions/Playing`、Progress、Ping、Stopped、Sessions
+- `ScheduledTasks` 列表/状态/运行/完成、`Videos/ActiveEncodings`
+- `POST /Items/{id}` 元数据写回并核验 NFO、Base64 图片上传、`DELETE /Items/{id}` 真实删除临时媒体
+
+进程内单测另覆盖：错误 Token、无 UserId 的用户筛选、非法认证体、缺失条目、
+非法图片 Base64、播放会话缺失、自动图片类型、计划和用户数据存储迁移。

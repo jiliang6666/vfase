@@ -26,6 +26,7 @@ import (
 	"vfast/internal/scanner"
 	"vfast/internal/settings"
 	"vfast/internal/tokenstore"
+	"vfast/internal/userstore"
 )
 
 // Version 是当前服务版本，构建时可通过 -ldflags 覆盖。
@@ -36,6 +37,7 @@ type Server struct {
 	cfg                 config.Config
 	store               *catalog.Store
 	tokens              *tokenstore.Store
+	users               *userstore.Store
 	scanner             *scanner.Scanner
 	index               atomic.Pointer[index.Index]
 	analysis            *featurestore.Store
@@ -102,10 +104,20 @@ func New(cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
 		tokenStore.Close()
 		tokenStore = nil
 	}
+	userStore, err := userstore.Open(filepath.Join(cfg.DataDir, "users.db"))
+	if err != nil {
+		log.Warn("open user store failed", "error", err)
+		userStore = nil
+	} else if err := userStore.Migrate(context.Background()); err != nil {
+		log.Warn("migrate user store failed", "error", err)
+		userStore.Close()
+		userStore = nil
+	}
 	server := &Server{
 		cfg:                 cfg,
 		store:               store,
 		tokens:              tokenStore,
+		users:               userStore,
 		scanner:             scanner.New(store, cfg.Sidecar.Primary, cfg.Scan.Workers, log),
 		analysis:            analysisStore,
 		analysisQueue:       make(chan string, 4096),
@@ -148,6 +160,9 @@ func (s *Server) Close() {
 	}
 	if s.tokens != nil {
 		_ = s.tokens.Close()
+	}
+	if s.users != nil {
+		_ = s.users.Close()
 	}
 }
 
@@ -202,6 +217,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/libraries/{id}/stats", s.require(accessRead, s.handleLibraryStats))
 	s.route(mux, "GET /api/v1/library-settings", s.requireBearer(accessWrite, s.handleLibrarySettingsGet))
 	s.route(mux, "PUT /api/v1/library-settings/{id}", s.requireBearer(accessWrite, s.handleLibrarySettingsPut))
+	mux.HandleFunc("DELETE /api/v1/library-settings/{id}", s.requireBearer(accessWrite, s.handleLibrarySettingsDelete))
 
 	// 扫描需要写权限；状态查询只读。
 	s.route(mux, "POST /api/v1/scan", s.require(accessWrite, s.handleScanStart))
@@ -233,9 +249,9 @@ func (s *Server) Handler() http.Handler {
 	// 增量变更、待补刮清单与 OpenAPI 占位。
 	s.route(mux, "GET /api/v1/changes", s.require(accessRead, s.handleChanges))
 	s.route(mux, "GET /api/v1/incomplete", s.require(accessRead, s.handleIncomplete))
-	s.route(mux, "GET /api/v1/openapi.json", s.require(accessRead, func(w http.ResponseWriter, r *http.Request) {
-		respondError(w, CodeNotImplemented)
-	}))
+	s.route(mux, "GET /api/v1/openapi.json", s.require(accessRead, s.handleOpenAPI))
+	s.route(mux, "GET /api/v1/api-docs", s.require(accessRead, s.handleAPIDocs))
+	s.registerJellyfinRoutes(mux)
 	// 未知路径统一返回 1200，避免落入默认 404 文本响应。
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)

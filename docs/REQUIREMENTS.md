@@ -16,18 +16,18 @@
 | 元数据完整度体检 | **采纳**。条目携带缺失字段与状态，提供待补刮清单接口 |
 | scrape 回写方式 | **方案 A**：scrape 只写 NFO 与图片，服务扫描入库；不做数据库直写 |
 | 文件维护归属 | **服务提供接口**：重命名、移动、清理由服务实现，走计划—执行两阶段 |
-| 认证 | 只读 Key + 管理员 Key 两种；默认只监听内网 |
+| 认证 | 原生接口使用只读 / 读写 / 管理员 Key；Jellyfin 兼容层同时接受 `X-Emby-Token`、Bearer 与 `?api_key=`，默认只监听内网 |
 | 多媒体库 | 支持；可按库查询，也可跨库统一查询；库是配置单位也是查询维度 |
-| 接口形态 | **只提供原生 `/api/v1/*`**，服务端不实现 Jellyfin 兼容层 |
-| 兼容性位置 | 放在客户端：新增适配层把新 DTO 映射到现有视图模型 |
-| 响应契约 | 所有接口统一返回 `{ code, data, message }`；code 见 [API 契约](API.md) |
+| 接口形态 | **原生 `/api/v1/*` + Jellyfin 兼容根路径**；兼容层覆盖 AV Scrape 实际调用的全部 Jellyfin 路由 |
+| 兼容性位置 | 服务端输出 Jellyfin 原始 DTO；客户端无需维护第二套传输适配 |
+| 响应契约 | 原生接口返回 `{ code, data, message }`；Jellyfin 兼容接口返回原始 Jellyfin DTO 与标准 HTTP 状态码 |
 | 分页 | 原生接口游标分页；兼容层保持 offset |
 | 字段策略 | 原生接口默认返回完整字段，`fields` 为可选白名单 |
 | 库与根目录 | 一个库可由多个根目录组成，**允许跨卷**（如 `/volume1` + `/volume2`） |
 | 相似度定义 | **内容优先**：视觉/节奏/音频为主，标签与题材次之，演员/标题低权重；无特征时回退元数据 |
 | 演员图片 | **由服务完全托管**：受管存储 + 上传接口，av_scrape 通过接口提交 |
 | sidecar 格式 | **同时支持 NFO 与 JSON**，按配置生成；`primary` 为权威输入，其余为派生输出 |
-| Jellyfin 下线 | **不做长期并行**，数据迁移验证完成后直接切换并下线 Jellyfin |
+| Jellyfin 下线 | 兼容层保留为切换与回滚通道；AV Scrape 完成验证后再下线 Jellyfin |
 | 转码规格 | 支持到 **4K（3840×2160）**；直放优先，4K 转码为最后手段且限并发 |
 | 备份 | **频率与保留策略可配置**（hourly/daily/weekly/cron + 保留份数），服务内调度 |
 | NFO 变体 | 先只做 **Jellyfin 变体**，Kodi 变体后续按需 |
@@ -122,10 +122,10 @@ Jellyfin 在过渡期内继续承担播放，P3 之后退出。
 | 编号 | 功能 | 优先级 | 说明 |
 |---|---|---|---|
 | F4.1 | 原生接口 | P0 | `/api/v1/*`，游标分页，字段完整 |
-| F4.2 | 客户端适配层 | P0 | 客户端侧改造：把新 DTO 映射到现有视图模型（客户端工作项） |
-| F4.3 | scrape 侧切换 | P0 | `av_scrape` 的 Python 侧从调 Jellyfin 改为调 vfast（客户端工作项） |
+| F4.2 | Jellyfin 兼容层 | P0 | 服务端根路径输出 Jellyfin DTO，覆盖 AV Scrape 实际调用面 |
+| F4.3 | scrape 侧切换 | P0 | `av_scrape` 的 Swift 与 Python 只需把 Jellyfin 地址切到 vfast |
 | F4.4 | 运维接口 | P0 | `/mnt/*`：日志级别、缓存刷新、数据库维护、备份触发 |
-| F4.5 | 接口自描述 | P1 | `/api/v1/openapi.json` |
+| F4.5 | 接口自描述 | P1 | `/api/v1/openapi.json` 与管理页接口文档，使用同一路由清单 |
 | F4.6 | 认证 | P0 | 两种 API Key：只读 Key（查询）与管理员 Key（写、扫描、文件操作） |
 | F4.7 | 访问范围 | P0 | 默认只监听内网地址；不内置公网暴露能力 |
 
@@ -244,17 +244,17 @@ Jellyfin 在过渡期内继续承担播放，P3 之后退出。
 推荐流程：在维护窗口停 Jellyfin → 拷贝 `library.db` 与 `metadata/` 目录 →
 离线解析导入 → 用 Jellyfin API（此时还没停机的话先做）抽样比对。
 
-### 4.1.2 没有服务端兼容层之后的影响
+### 4.1.2 服务端兼容层的作用
 
 迁移期间 scrape 与客户端都要能从两个数据源读：
 
 ```text
 过渡期：
-  客户端  ──元数据──→  vfast
-          ──播放──→  Jellyfin（配置里 playback_host 指回 Jellyfin）
+  客户端  ──Jellyfin 协议──→  vfast（根路径兼容层）
+          ──未实现的转码能力──→  可临时回退 Jellyfin
 
-  scrape  ──读取──→  vfast
-          ──写 NFO/图片──→  磁盘（不变）
+  scrape  ──Jellyfin 协议──→  vfast
+          ──元数据写回──→  vfast 扫描器 → NFO/图片
           ──不再访问──→  Jellyfin
 ```
 

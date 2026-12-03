@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"testing"
 
 	"vfast/internal/settings"
@@ -42,6 +43,15 @@ func TestWriteTokenPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tempRoot := filepath.Join(t.TempDir(), "temp")
+	tempLibrary, err := json.Marshal(map[string]any{"name": "Temp", "roots": []string{tempRoot}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body = doRequest(t, http.MethodPut, base+"/library-settings/temp", "admin-token", string(tempLibrary))
+	if body.Code != CodeOK {
+		t.Fatalf("create temp library = %d", body.Code)
+	}
 	for _, check := range []struct {
 		method, path, token, payload string
 		code                         int
@@ -50,6 +60,7 @@ func TestWriteTokenPermissions(t *testing.T) {
 		{http.MethodPut, "/settings", issued.Secret, string(update), CodeOK},
 		{http.MethodGet, "/library-settings", issued.Secret, "", CodeOK},
 		{http.MethodPut, "/library-settings/lib", issued.Secret, string(libraryUpdate), CodeOK},
+		{http.MethodDelete, "/library-settings/temp", issued.Secret, "", CodeOK},
 		{http.MethodPost, "/analysis/backfill", issued.Secret, `{}`, CodeOK},
 		{http.MethodPost, "/scan?api_key=" + issued.Secret, "", `{"library":"missing"}`, CodeUnauthorized},
 		{http.MethodPost, "/scan?api_key=admin-token", "", `{"library":"missing"}`, CodeLibraryNotFound},

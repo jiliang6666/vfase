@@ -217,7 +217,31 @@ func (s *Store) DeleteItems(ctx context.Context, ids []string) error {
 		return fmt.Errorf("begin delete: %w", err)
 	}
 	defer tx.Rollback()
+	if err := deleteItemsTx(ctx, tx, ids); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+// UpsertPerson updates a normalized person without touching item relations.
+func (s *Store) UpsertPerson(ctx context.Context, person model.Person) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO people(id, name, original_name, overview, birth_date, gender, folder, image_path, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+  name=excluded.name, original_name=excluded.original_name, overview=excluded.overview,
+  birth_date=excluded.birth_date, gender=excluded.gender, folder=excluded.folder,
+  image_path=excluded.image_path, updated_at=excluded.updated_at`,
+		person.ID, person.Name, person.OriginalName, person.Overview, person.BirthDate,
+		person.Gender, person.Folder, person.ImagePath, person.UpdatedAt)
+	if err != nil {
+		return fmt.Errorf("upsert person %s: %w", person.ID, err)
+	}
+	return nil
+}
+
+// deleteItemsTx 在调用方事务内删除条目及其关联数据。
+func deleteItemsTx(ctx context.Context, tx *sql.Tx, ids []string) error {
 	stmt, err := tx.PrepareContext(ctx, `DELETE FROM items WHERE id = ?`)
 	if err != nil {
 		return fmt.Errorf("prepare delete: %w", err)
@@ -229,11 +253,89 @@ func (s *Store) DeleteItems(ctx context.Context, ids []string) error {
 				return fmt.Errorf("clear %s for %s: %w", table, id, err)
 			}
 		}
+		for _, table := range []string{"item_aliases", "identity_merges"} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE item_id = ?`, id); err != nil {
+				return fmt.Errorf("clear %s for %s: %w", table, id, err)
+			}
+		}
 		if _, err := stmt.ExecContext(ctx, id); err != nil {
 			return fmt.Errorf("delete item %s: %w", id, err)
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+// DeleteLibrary 删除媒体库及其全部派生数据。
+//
+// catalog.db 只保存派生索引，删除后不会触碰磁盘上的媒体文件。调用方必须
+// 先阻止新的扫描，再持久化移除媒体库配置。
+func (s *Store) DeleteLibrary(ctx context.Context, libraryID string) ([]string, error) {
+	if libraryID == "" {
+		return nil, errors.New("library id is empty")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin library delete: %w", err)
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM items WHERE library_id = ? ORDER BY id`, libraryID)
+	if err != nil {
+		return nil, fmt.Errorf("query library items: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan library item: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("read library items: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close library items: %w", err)
+	}
+
+	statements := []struct {
+		query string
+		args  []any
+	}{
+		{`DELETE FROM operations WHERE plan_id IN (SELECT id FROM plans WHERE library_id = ?)`, []any{libraryID}},
+		{`DELETE FROM operations WHERE item_id IN (SELECT id FROM items WHERE library_id = ?)`, []any{libraryID}},
+		{`DELETE FROM plan_steps WHERE plan_id IN (SELECT id FROM plans WHERE library_id = ?)`, []any{libraryID}},
+		{`DELETE FROM plans WHERE library_id = ?`, []any{libraryID}},
+		{`DELETE FROM scan_runs WHERE library_id = ?`, []any{libraryID}},
+		{`DELETE FROM library_roots WHERE library_id = ?`, []any{libraryID}},
+		{`DELETE FROM libraries WHERE id = ?`, []any{libraryID}},
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {
+			return nil, fmt.Errorf("delete library data: %w", err)
+		}
+	}
+	if err := deleteItemsTx(ctx, tx, ids); err != nil {
+		return nil, err
+	}
+	for _, query := range []string{
+		`DELETE FROM person_images WHERE NOT EXISTS (
+			SELECT 1 FROM item_people WHERE item_people.person_id = person_images.person_id
+		)`,
+		`DELETE FROM people WHERE NOT EXISTS (
+			SELECT 1 FROM item_people WHERE item_people.person_id = people.id
+		)`,
+	} {
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return nil, fmt.Errorf("delete orphan people: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit library delete: %w", err)
+	}
+	return ids, nil
 }
 
 // Snapshot 是一次全量读取的结果。

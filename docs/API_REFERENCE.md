@@ -45,6 +45,7 @@
 | `GET /api/v1/libraries/{id}/stats` | read | 单库条目统计 |
 | `GET /api/v1/library-settings` | write 或 admin Bearer | 媒体库配置快照 |
 | `PUT /api/v1/library-settings/{id}` | write 或 admin Bearer | 创建或更新单个媒体库 |
+| `DELETE /api/v1/library-settings/{id}` | write 或 admin Bearer | 删除媒体库及其派生索引 |
 | `POST /api/v1/scan` | write 或 admin | 启动异步扫描 |
 | `GET /api/v1/scan/{taskId}` | read | 扫描任务状态 |
 | `GET /api/v1/items` | read | 条目筛选、排序和游标分页 |
@@ -83,7 +84,7 @@
 
 ### 媒体库配置
 
-`GET /api/v1/library-settings` 和 `PUT /api/v1/library-settings/{id}` 接受读写或管理员 Bearer，用于读取和修改媒体库配置。成功响应的 `data.libraries` 是完整媒体库数组，每项包含：
+`GET /api/v1/library-settings`、`PUT /api/v1/library-settings/{id}` 和 `DELETE /api/v1/library-settings/{id}` 接受读写或管理员 Bearer，用于读取、修改和删除媒体库配置。成功响应的 `data.libraries` 是完整媒体库数组，每项包含：
 
 - `id`：媒体库 ID，只能包含字母、数字、下划线和连字符。
 - `name`：非空名称。
@@ -118,15 +119,24 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/library-settings/japan' \
 }
 ```
 
+删除媒体库使用 `DELETE`：
+
+```bash
+curl -X DELETE 'http://127.0.0.1:8090/api/v1/library-settings/japan' \
+  -H 'Authorization: Bearer <admin-token>'
+```
+
+删除成功返回剩余的 `data.libraries` 和 `data.deleted_items` 条目数。该操作会移除媒体库配置、`catalog.db` 中的条目与关联索引、扫描历史及对应视频特征；**不会删除磁盘上的媒体、NFO 或图片文件**。删除 `config.json` 中定义的库时，会在 `libraries.json` 写入删除标记，重启后仍保持删除状态。
+
 校验规则：
 
 - ID、名称、根目录或全局目录关系非法时返回 400 / `1001`；JSON 非法时返回 400 / `1003`。
 - 全体媒体库的根目录必须互不重复且不能相互嵌套；该校验与 `config.json` 启动校验一致。
 - 保存后立即更新运行期配置与 `GET /api/v1/libraries`。完成扫描后，条目查询会反映目录变更。
-- 配置原子写入 `data_dir/libraries.json`。`config.json` 只作为基础配置：`libraries.json` 中相同 ID 覆盖基础项，新 ID 追加；重启后继续合并并生效。
-- 正在扫描时写入返回 409 / `1202`，且不会写入 `libraries.json`。
+- 配置原子写入 `data_dir/libraries.json`。`config.json` 只作为基础配置：`libraries.json` 中相同 ID 覆盖基础项，新 ID 追加；删除项以 `deleted: true` 记录并在合并时移除。
+- 正在扫描时写入或删除返回 409 / `1202`，且不会修改 `libraries.json`。
 - 如果启动时无法读取有效的 `libraries.json`，管理接口返回 500 / `1900`，扫描也会暂停。修正配置文件后重启服务。
-- 不提供删除整个媒体库的操作，`DELETE` 返回 405 / `1008`；需要停止扫描时使用 `"enabled":false`。
+- 删除不存在的媒体库返回 404 / `1700`。仅停用媒体库时已有索引仍保留，且其根目录仍参与全局唯一性校验。
 - 从 `roots` 移除某个根目录后再扫描该库，只为剩余根目录建立可见索引；被移除根目录下的媒体文件本身不会被删除。
 
 `POST /api/v1/scan` 接受空请求体或 JSON。省略库标识时扫描全部启用库；`library_id` 是 `library` 的兼容别名，两者同时提供时优先 `library`。非空请求体要求 `Content-Type: application/json`，上限 1 MiB。
@@ -311,3 +321,81 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 - `frames`、`width`、`height`、`timeout_seconds` 等采样参数只影响保存后新开始的分析任务，不会追溯重算已有特征；ffmpeg/ffprobe 路径仍由启动配置管理，不属于运行期设置。
 - 变更某项定时配置后重新计算该任务的下次运行时间。`interval` 从启用或变更时刻起计，`daily` 使用服务时区解释 `daily_time`。
 - 服务停机期间错过的时间点不会补触发。最近触发状态存于内存，服务重启时清空。
+
+## Jellyfin 兼容接口
+
+兼容接口挂在根路径，不使用原生 `{code,data,message}` 信封，直接返回 Jellyfin DTO。
+认证接受 `X-Emby-Token`、`Authorization: Bearer` 与 `?api_key=`；用户登录后的 Token
+与原生访问令牌都可使用。`GET /System/Info` 固定返回 `10.11.0`，从而让 AV Scrape
+选择 10.9+ 路径；10.8 旧路径仍全部实现。
+
+### 系统、用户与媒体库
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/System/Info` | 服务器名称、版本、库与条目数量 |
+| GET | `/System/Configuration` | 10.8 续播阈值：5% / 90% / 300 秒 |
+| GET | `/Users` | 启用的兼容用户列表 |
+| GET | `/Users/Me` | 用户 Token 对应的用户 |
+| POST | `/Users/AuthenticateByName` | 本地兼容账号登录，返回用户 Token |
+| GET | `/UserViews` | 用户可见媒体库 |
+| GET | `/Users/{userId}/Views` | 10.8 媒体库视图 |
+| GET | `/Library/MediaFolders` | 无用户媒体库视图 |
+| GET | `/ScheduledTasks` | 稳定的 `RefreshLibrary` 任务 |
+| GET | `/ScheduledTasks/{id}` | 扫描状态与最近结果 |
+| POST | `/ScheduledTasks/Running/{id}` | 启动扫描，成功返回 204 |
+
+### 条目、人物、图片与用户数据
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/Items` | 搜索、筛选、排序、offset 分页、按 ID 取详情 |
+| GET | `/Items/Filters` | Genres、Tags、Years |
+| GET | `/Items/{id}` | 条目详情 |
+| GET | `/Users/{userId}/Items/{id}` | 10.8 用户条目详情 |
+| GET | `/Items/{id}/Similar` | 相似条目 |
+| GET | `/Items/{id}/Ancestors` | 虚拟媒体库祖先 |
+| GET | `/Items/{id}/Images/{type}` | 条目图片 |
+| GET | `/Items/{id}/Images/{type}/{index}` | 带序号图片，如 `Backdrop/0` |
+| POST | `/Items/{id}/Images/{type}/{index}` | Base64 图片上传，成功 204 |
+| POST | `/Items/{id}` | 完整 Item DTO 元数据写回，成功 204 |
+| DELETE | `/Items/{id}` | 删除媒体文件、派生条目与特征，成功 204 |
+| GET | `/Persons` | 人物目录 |
+| GET | `/Persons/{name}` | 人物详情 |
+| GET | `/Persons/{name}/Images/{type}` | 人物图片 |
+| GET | `/Studios` | 工作室目录，ID 为稳定 32 位十六进制 |
+| GET | `/UserItems/{id}/UserData` | 读取用户数据 |
+| POST | `/UserItems/{id}/UserData` | 保存进度、已看、收藏、次数 |
+| POST/DELETE | `/UserFavoriteItems/{id}` | 现代收藏路径 |
+| POST/DELETE | `/Users/{userId}/FavoriteItems/{id}` | 10.8 收藏路径 |
+| POST/DELETE | `/UserPlayedItems/{id}` | 现代已看路径 |
+| POST/DELETE | `/Users/{userId}/PlayedItems/{id}` | 10.8 已看路径 |
+
+`Items` 支持 AV Scrape 发送的参数：`Recursive`、`IncludeItemTypes`、`StartIndex`、
+`Limit`、`SortBy`、`SortOrder`、`SearchTerm`、`ParentId`、`Genres`、`Tags`、
+`StudioIds`、`Years`、`MinCommunityRating`、`IsPlayed`、`IsFavorite`、`HasOverview`、
+`HasSubtitles`、`Ids`、`PersonIds`、`PersonTypes` 与 `Person`。
+公共媒体库 ID 与工作室 ID 由 SHA-1 派生的 32 位十六进制表示，原生 ID 仍保留在
+`/api/v1/*`。
+
+### 播放
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/Items/{id}/PlaybackInfo` | 返回 MediaSources、MediaStreams 与非空 PlaySessionId |
+| GET/HEAD | `/Videos/{id}/stream` | 直放媒体文件，支持 Range 与 206 |
+| POST | `/Sessions/Playing` | 开始播放；同一 PlaylistItemId 只增加一次播放次数 |
+| POST | `/Sessions/Playing/Progress` | 保存播放位置 |
+| POST | `/Sessions/Playing/Stopped` | 结束会话并保存最终位置 |
+| POST | `/Sessions/Playing/Ping` | 会话保活 |
+| GET | `/Sessions` | 活动会话，按 deviceId 过滤 |
+| DELETE | `/Videos/ActiveEncodings` | 直放模式无转码进程，返回 204 |
+
+当前兼容层提供直放与完整用户数据/会话语义；HLS 与硬件转码尚未实现，
+`PlaybackInfo` 不会伪造 `TranscodingUrl`。
+
+### 自助文档
+
+`GET /api/v1/api-docs` 返回与 `/admin` 页面「接口文档」相同的路由清单；
+`GET /api/v1/openapi.json` 返回 OpenAPI 3.1 文档。两者由同一份 `apiDocumentation()`
+清单生成，避免页面、OpenAPI 与实际路由漂移。

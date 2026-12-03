@@ -14,6 +14,9 @@ let pageCache = '';
 
 const expectedIds = [
   'autoNew',
+  'apiDocGroups',
+  'apiDocSearch',
+  'apiDocStatus',
   'backfillNow',
   'backfillOnStart',
   'connect',
@@ -24,16 +27,30 @@ const expectedIds = [
   'frames',
   'height',
   'issuedToken',
+  'libraryEditorForm',
+  'libraryId',
+  'libraryList',
+  'libraryName',
+  'libraryRoots',
+  'librarySettingsStatus',
   'refreshTokens',
+  'refreshLibraries',
+  'reloadDocs',
   'reload',
   'resetWeights',
+  'saveLibrary',
   'save',
   'saveNote',
   'scanNow',
   'statAnalyzed',
+  'statFavorites',
   'statFailed',
   'statItems',
   'statPending',
+  'statPlayed',
+  'statPlays',
+  'statResume',
+  'statSessions',
   'timeout',
   'timezone',
   'toast',
@@ -60,6 +77,8 @@ const expectedIds = [
 
 const expectedApiPaths = [
   '/api/v1/analysis/backfill',
+  '/api/v1/api-docs',
+  '/api/v1/library-settings',
   '/api/v1/scan',
   '/api/v1/settings',
   '/api/v1/tokens',
@@ -547,9 +566,32 @@ function buildDocument(html) {
   add(rail, 'p', 'connectionInline', {textContent: '尚未连接'});
 
   const stats = add(page, 'section', '');
-  for (const id of ['statItems', 'statAnalyzed', 'statPending', 'statFailed']) {
+  for (const id of [
+    'statItems', 'statAnalyzed', 'statPending', 'statFailed',
+    'statFavorites', 'statPlayed', 'statResume', 'statPlays', 'statSessions'
+  ]) {
     add(stats, 'strong', id, {textContent: '—'});
   }
+
+  const libraries = add(main, 'section', 'libraries');
+  const libraryListPanel = add(libraries, 'section', '');
+  add(libraryListPanel, 'p', 'librarySettingsStatus');
+  add(libraryListPanel, 'button', 'refreshLibraries', {type: 'button'});
+  add(libraryListPanel, 'div', 'libraryList');
+  const libraryEditor = add(libraries, 'section', '');
+  add(libraryEditor, 'h3', 'libraryEditorTitle');
+  add(libraryEditor, 'p', 'libraryEditorMeta');
+  add(libraryEditor, 'button', 'newLibrary', {type: 'button'});
+  const libraryForm = add(libraryEditor, 'form', 'libraryEditorForm');
+  add(libraryForm, 'input', 'libraryId', {type: 'text'});
+  add(libraryForm, 'input', 'libraryName', {type: 'text'});
+  add(libraryForm, 'input', 'libraryEnabled', {type: 'checkbox', checked: true});
+  add(libraryForm, 'button', 'addLibraryPath', {type: 'button'});
+  add(libraryForm, 'div', 'libraryRoots');
+  add(libraryForm, 'p', 'libraryEditorStatus');
+  add(libraryForm, 'button', 'saveLibrary', {type: 'submit'});
+  add(libraryForm, 'button', 'scanLibrary', {type: 'button'});
+  add(libraryForm, 'button', 'resetLibrary', {type: 'button'});
 
   const analysis = add(main, 'section', 'analysis');
   for (const id of ['autoNew', 'backfillOnStart', 'workers', 'frames', 'width', 'height', 'timeout']) {
@@ -1118,4 +1160,234 @@ test('用读写令牌连接后仍可保存设置，但令牌管理只对管理�
   await harness.settle();
   assert.equal(document.getElementById('issuedToken').value, '');
   assert.equal(harness.calls.some(call => call.url === '/api/v1/tokens' && call.token === 'write-token'), false);
+});
+
+test('保存补跑视频分析配置后显示持久成功状态', async () => {
+  let savedPayload = null;
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings' && call.method === 'GET') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {analysis_available: true},
+        default_similarity: sampleSettings.similarity
+      });
+    }
+    if (call.url === '/api/v1/settings' && call.method === 'PUT') {
+      savedPayload = JSON.parse(call.body);
+      return jsonResponse({
+        settings: savedPayload,
+        runtime: {analysis_available: true},
+        default_similarity: sampleSettings.similarity,
+        schedules: {}
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  });
+
+  await harness.connect('admin-token');
+  harness.document.querySelector('[data-schedule="analysis"] [data-schedule-enabled]').checked = true;
+  harness.document.getElementById('save').click();
+  await harness.settle();
+
+  const request = harness.calls.find((call) => call.url === '/api/v1/settings' && call.method === 'PUT');
+  assert.ok(request, '保存配置应发出 PUT 请求');
+  assert.equal(request.token, 'admin-token');
+  assert.equal(savedPayload.schedules.analysis.enabled, true, '补跑开关必须进入请求体');
+  assert.match(harness.document.getElementById('saveNote').textContent, /配置已保存/);
+});
+
+test('保存配置失败时保留错误状态而不是显示已保存', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings' && call.method === 'GET') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {analysis_available: true},
+        default_similarity: sampleSettings.similarity
+      });
+    }
+    if (call.url === '/api/v1/settings' && call.method === 'PUT') {
+      return jsonResponse({error: '数据目录不可写'}, {
+        ok: false,
+        code: 1900,
+        status: 500,
+        message: '内部错误'
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  });
+
+  await harness.connect('admin-token');
+  harness.document.getElementById('save').click();
+  await harness.settle();
+  assert.match(harness.document.getElementById('saveNote').textContent, /保存失败.*数据目录不可写/);
+});
+
+test('刷新媒体库同时更新已收录条目统计', async () => {
+  let settingsCalls = 0;
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      settingsCalls++;
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {items: settingsCalls === 1 ? 1 : 2, analyzed: 0, pending: 0, feature_failed: 0, analysis_available: true},
+        default_similarity: sampleSettings.similarity
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') {
+      return jsonResponse({libraries: [{id: 'lib', name: 'Lib', enabled: true, roots: ['/media/lib']}]});
+    }
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  });
+
+  await harness.connect('admin-token');
+  assert.equal(harness.document.getElementById('statItems').textContent, '1');
+  harness.document.getElementById('refreshLibraries').click();
+  await harness.settle();
+  assert.equal(harness.document.getElementById('statItems').textContent, '2');
+  assert.equal(
+    harness.calls.filter((call) => call.url === '/api/v1/library-settings' && call.method === 'GET').length,
+    2
+  );
+});
+
+test('删除媒体库调用 DELETE 并移除列表项', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {items: 3, analyzed: 0, pending: 0, feature_failed: 0, analysis_available: true},
+        default_similarity: sampleSettings.similarity
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings' && call.method === 'GET') {
+      return jsonResponse({libraries: [{id: 'lib', name: 'Lib', enabled: true, roots: ['/media/lib']}]});
+    }
+    if (call.url === '/api/v1/library-settings/lib' && call.method === 'DELETE') {
+      return jsonResponse({libraries: [], deleted_items: 3});
+    }
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  });
+
+  await harness.connect('admin-token');
+  const item = harness.document.querySelector('[data-library-id="lib"]');
+  assert.ok(item, '媒体库列表应包含待删除项');
+  const remove = item.querySelectorAll('button').find((button) => button.textContent === '删除');
+  assert.ok(remove, '媒体库列表应包含删除按钮');
+  remove.click();
+  await harness.settle();
+
+  const request = harness.calls.find((call) => call.url === '/api/v1/library-settings/lib' && call.method === 'DELETE');
+  assert.ok(request, '删除媒体库应发出 DELETE 请求');
+  assert.equal(request.token, 'admin-token');
+  assert.equal(harness.document.querySelectorAll('[data-library-id="lib"]').length, 0);
+  assert.match(harness.document.getElementById('librarySettingsStatus').textContent, /已删除/);
+});
+
+test('接口文档按原生与 Jellyfin 分组展示、可搜索并复制 curl', async () => {
+  const docs = {
+    jellyfin_version: '10.11.0',
+    routes: [
+      {
+        method: 'GET',
+        path: '/api/v1/items',
+        group: '原生',
+        summary: '条目查询',
+        auth: 'read',
+        params: 'library、limit',
+        response: '{code,data,message}',
+        status: '已实现'
+      },
+      {
+        method: 'DELETE',
+        path: '/Items/{id}',
+        group: 'Jellyfin',
+        summary: '删除条目与媒体文件',
+        auth: 'write',
+        request: '完整 Item DTO',
+        response: '204',
+        status: '已实现'
+      }
+    ]
+  };
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings' && call.method === 'GET') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {
+          items: 12, analyzed: 7, pending: 1, feature_failed: 0,
+          analysis_available: true,
+          behavior: {
+            favorites: 3, played: 4, resume: 2, play_count: 18, active_sessions: 1
+          }
+        },
+        schedules: {},
+        default_similarity: sampleSettings.similarity,
+        timezone: 'Asia/Shanghai'
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    if (call.url === '/api/v1/api-docs') return jsonResponse(docs);
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  });
+  let copied = '';
+  harness.context.navigator.clipboard = {
+    async writeText(value) { copied = value; }
+  };
+
+  await harness.connect('write-token');
+
+  assert.equal(harness.document.getElementById('statFavorites').textContent, '3');
+  assert.equal(harness.document.getElementById('statPlayed').textContent, '4');
+  assert.equal(harness.document.getElementById('statResume').textContent, '2');
+  assert.equal(harness.document.getElementById('statPlays').textContent, '18');
+  assert.equal(harness.document.getElementById('statSessions').textContent, '1');
+  const groups = harness.document.getElementById('apiDocGroups');
+  assert.match(groups.textContent, /vfast 原生 API/);
+  assert.match(groups.textContent, /Jellyfin 兼容 API/);
+  assert.match(harness.document.getElementById('apiDocStatus').textContent, /2 \/ 2/);
+
+  const search = harness.document.getElementById('apiDocSearch');
+  search.value = 'jellyfin';
+  search.dispatchEvent(new FakeEvent('input', {target: search}));
+  assert.match(groups.textContent, /DELETE/);
+  assert.doesNotMatch(groups.textContent, /条目查询/);
+  assert.match(harness.document.getElementById('apiDocStatus').textContent, /1 \/ 2/);
+
+  const copy = groups.querySelectorAll('button')[0];
+  assert.ok(copy, '文档行必须提供复制按钮');
+  groups.dispatchEvent(new FakeEvent('click', {target: copy, currentTarget: groups}));
+  await harness.settle();
+  assert.match(copied, /curl -X DELETE/);
+  assert.match(copied, /\/Items\/\{id\}/);
+  assert.match(copied, /Bearer write-token/);
+});
+
+test('接口文档加载失败显示错误且不破坏其他设置', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings' && call.method === 'GET') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {items: 1, analyzed: 1, pending: 0, feature_failed: 0, analysis_available: true},
+        schedules: {},
+        default_similarity: sampleSettings.similarity,
+        timezone: 'Asia/Shanghai'
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    if (call.url === '/api/v1/api-docs') return failureResponse('文档不可用');
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  });
+
+  await harness.connect('write-token');
+
+  assert.match(harness.document.getElementById('apiDocStatus').textContent, /文档不可用/);
+  assert.equal(harness.document.getElementById('workers').value, '3', '文档失败不应清空设置');
 });

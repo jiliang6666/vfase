@@ -24,6 +24,10 @@
 - 零模型视频相似：采样帧 pHash、低层视觉、镜头节奏、音频特征，`analysis.db` 持久化
 - 相似影片（内容优先 + 标签/题材 + 低权重演员）、相似演员、复合查询
 - 原生 `/api/v1/*`：条目、人物、聚合维度、变更、待补刮、图片、扫描任务
+- Jellyfin 兼容根路径：覆盖 AV Scrape 实际调用的系统、用户、媒体库、条目、人物、
+  图片、用户数据、收藏/已看、播放会话、直放流、计划任务、元数据写回与删除
+- `users.db` 持久化兼容用户、Token、播放进度、收藏、已看、播放次数、会话与行为事件
+- 管理页「接口文档」、OpenAPI 3.1 与行为统计（收藏/已看/续播/播放次数/活动会话）
 - SSE 事件推送（扫描进度/结束/失败，保留最近 1000 条供重连）
 - 只读、读写、管理员三种访问令牌权限
 - 管理员页面签发随机访问令牌、查看列表与立即吊销；数据库只保存 SHA-256 哈希
@@ -33,7 +37,7 @@
 - 剧集/季/分集与多版本合并（当前一个视频文件 = 一个条目）
 - sidecar 自动回写与写入记账（当前只读解析，不写 NFO）
 - 文件维护计划（`/api/v1/plans`）
-- 播放、remux/HLS、字幕（P2）
+- HLS/remux 与硬件转码、字幕（直放与播放会话已可用）
 - 图片缩放（当前按原图返回，支持 ETag/304）
 - Jellyfin 数据迁移程序（P3）
 
@@ -118,6 +122,7 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 | GET | `/api/v1/libraries/{id}/stats` | 只读 |
 | GET | `/api/v1/library-settings` | 读写或管理员 Bearer |
 | PUT | `/api/v1/library-settings/{id}` | 读写或管理员 Bearer |
+| DELETE | `/api/v1/library-settings/{id}` | 读写或管理员 Bearer，删除配置与派生索引 |
 | POST | `/api/v1/scan` | 读写或管理员 |
 | GET | `/api/v1/scan/{taskId}` | 只读 |
 | GET | `/api/v1/items` | 只读 |
@@ -134,6 +139,8 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 | GET | `/api/v1/genres`、`tags`、`studios`、`years` | 只读 |
 | GET | `/api/v1/changes?since=<unix>` | 只读 |
 | GET | `/api/v1/incomplete` | 只读 |
+| GET | `/api/v1/api-docs` | 只读，管理页接口文档清单 |
+| GET | `/api/v1/openapi.json` | 只读，OpenAPI 3.1 |
 | GET | `/api/v1/events` | 只读 |
 | GET | `/api/v1/tokens` | 管理员，列出已签发令牌 |
 | POST | `/api/v1/tokens` | 管理员，生成只读、读写或管理员令牌 |
@@ -143,9 +150,14 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 `sort`（name/added/year）、`order`（asc/desc）、`limit`、`cursor`、`with_total=true`。
 多值参数用逗号分隔。
 
+Jellyfin 兼容接口挂在根路径（如 `/System/Info`、`/Items`、`/Users`、`/Sessions`、
+`/ScheduledTasks`），接受 `X-Emby-Token`、Bearer 或 `?api_key=`，返回 Jellyfin DTO。
+完整清单和 10.8/10.9+ 双路径见 `docs/API_REFERENCE.md`，也可直接在管理页
+「接口文档」中搜索并复制 curl。
+
 ## 管理页面
 
-访问 `http://127.0.0.1:8090/admin` 并输入读写或管理员令牌。页面可以配置媒体库、自动分析、采样参数和相似度权重，也可以立即扫描或补跑。使用管理员令牌连接后，还可以在「访问令牌」中签发只读、读写或管理员令牌、查看列表和吊销凭据。明文只在生成时显示一次。
+访问 `http://127.0.0.1:8090/admin` 并输入读写或管理员令牌。页面可以配置媒体库、自动分析、采样参数和相似度权重，也可以立即扫描或补跑。使用管理员令牌连接后，还可以在「访问令牌」中签发只读、读写或管理员令牌、查看列表和吊销凭据。明文只在生成时显示一次。「接口文档」页按原生/Jellyfin 分组展示路由、权限、参数与响应，并支持搜索和复制 curl。
 
 扫描与补跑各自支持固定间隔或每天指定时间，默认关闭。按服务器本地时区计算，服务停机期间错过的任务不会补执行。页面显示调度器最近一次触发的结果与下次触发时间。
 

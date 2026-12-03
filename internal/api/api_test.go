@@ -62,6 +62,14 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatal(err)
 	}
 	file.Close()
+	fanart, err := os.Create(filepath.Join(folder, "fanart.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(fanart, img); err != nil {
+		t.Fatal(err)
+	}
+	fanart.Close()
 
 	store, err := catalog.Open(filepath.Join(dir, "catalog.db"))
 	if err != nil {

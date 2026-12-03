@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"vfast/internal/model"
 )
 
 func TestLibrarySettings(t *testing.T) {
@@ -136,8 +139,8 @@ func TestLibrarySettingsSaveFailureLeavesRuntimeUnchanged(t *testing.T) {
 	}
 	_, body := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/library-settings/test", "admin-token",
 		`{"name":"Test","roots":["/unused"]}`)
-	if body.Code != CodeInternal {
-		t.Fatalf("failed save = %d", body.Code)
+	if body.Code != CodeInternal || !strings.Contains(string(body.Data), "数据目录权限") {
+		t.Fatalf("failed save = %d: %s", body.Code, body.Data)
 	}
 	if _, ok := env.srv.libraryByID("test"); ok {
 		t.Fatal("failed save was applied")
@@ -145,5 +148,92 @@ func TestLibrarySettingsSaveFailureLeavesRuntimeUnchanged(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(env.srv.cfg.DataDir, ".libraries-*.tmp"))
 	if err != nil || len(files) != 0 {
 		t.Fatalf("leftover temp files = %v, %v", files, err)
+	}
+}
+
+func TestLibrarySettingsDelete(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	item := model.Item{
+		ID: "lib-item", LibraryID: "lib", RootPath: env.root, Type: model.TypeMovie,
+		Name: "Lib item", Path: filepath.Join(env.root, "lib-item.mkv"),
+		Folder: env.root, Fingerprint: "fp", UpdatedAt: 1,
+	}
+	if err := env.store.UpsertItems(ctx, []model.Item{item}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.ReloadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	extraRoot := filepath.Join(t.TempDir(), "extra")
+	extra, err := json.Marshal(map[string]any{"name": "Extra", "roots": []string{extraRoot}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := env.server.URL + "/api/v1/library-settings"
+	_, body := doRequest(t, http.MethodPut, path+"/extra", "admin-token", string(extra))
+	if body.Code != CodeOK {
+		t.Fatalf("create extra library = %d: %s", body.Code, body.Data)
+	}
+	_, body = doRequest(t, http.MethodDelete, path+"/lib", "read-token", "")
+	if body.Code != CodeForbidden {
+		t.Fatalf("delete with read token = %d", body.Code)
+	}
+	_, body = doRequest(t, http.MethodDelete, path+"/missing", "admin-token", "")
+	if body.Code != CodeLibraryNotFound {
+		t.Fatalf("delete missing library = %d", body.Code)
+	}
+	env.srv.tasks.mu.Lock()
+	env.srv.tasks.running[""] = "test"
+	env.srv.tasks.mu.Unlock()
+	_, body = doRequest(t, http.MethodDelete, path+"/lib", "admin-token", "")
+	if body.Code != CodeConflict {
+		t.Fatalf("delete during scan = %d", body.Code)
+	}
+	env.srv.tasks.mu.Lock()
+	delete(env.srv.tasks.running, "")
+	env.srv.tasks.mu.Unlock()
+
+	_, body = doRequest(t, http.MethodDelete, path+"/lib", "admin-token", "")
+	if body.Code != CodeOK || !strings.Contains(string(body.Data), `"deleted_items":1`) {
+		t.Fatalf("delete library = %d: %s", body.Code, body.Data)
+	}
+	if _, ok := env.srv.libraryByID("lib"); ok {
+		t.Fatal("deleted base library remains effective")
+	}
+	if _, ok := env.srv.libraryByID("extra"); !ok {
+		t.Fatal("unrelated library disappeared")
+	}
+	restored, err := json.Marshal(map[string]any{"name": "Restored", "roots": []string{env.root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body = doRequest(t, http.MethodPut, path+"/lib", "admin-token", string(restored))
+	if body.Code != CodeOK {
+		t.Fatalf("restore deleted library = %d: %s", body.Code, body.Data)
+	}
+	if _, ok := env.srv.libraryByID("lib"); !ok {
+		t.Fatal("restored library is not effective")
+	}
+	_, body = doRequest(t, http.MethodDelete, path+"/lib", "admin-token", "")
+	if body.Code != CodeOK {
+		t.Fatalf("delete restored library = %d: %s", body.Code, body.Data)
+	}
+	snapshot, err := env.store.LoadSnapshot(ctx)
+	if err != nil || len(snapshot.Items) != 0 {
+		t.Fatalf("items after library delete = %+v, %v", snapshot.Items, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(env.srv.cfg.DataDir, librarySettingsFilename))
+	if err != nil || !strings.Contains(string(raw), `"id": "lib"`) || !strings.Contains(string(raw), `"deleted": true`) {
+		t.Fatalf("library tombstones = %s, %v", raw, err)
+	}
+
+	reopened := New(env.srv.cfg, env.store, env.srv.log)
+	t.Cleanup(reopened.Close)
+	if _, ok := reopened.libraryByID("lib"); ok {
+		t.Fatal("deleted base library returned after restart")
+	}
+	if _, ok := reopened.libraryByID("extra"); !ok {
+		t.Fatal("unrelated library missing after restart")
 	}
 }
