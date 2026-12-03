@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS people (
   image_path TEXT,
   updated_at INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_people_name ON people(name);
+CREATE INDEX IF NOT EXISTS idx_people_name ON people(name);
 
 CREATE TABLE IF NOT EXISTS item_people (
   item_id TEXT NOT NULL,
@@ -100,9 +100,31 @@ CREATE TABLE IF NOT EXISTS media_sources (
   name TEXT,
   container TEXT,
   size INTEGER,
+  bitrate INTEGER NOT NULL DEFAULT 0,
   path TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_media_sources_item ON media_sources(item_id);
+
+CREATE TABLE IF NOT EXISTS media_streams (
+  item_id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  stream_index INTEGER NOT NULL,
+  stream_type TEXT NOT NULL,
+  codec TEXT,
+  language TEXT,
+  display_title TEXT,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  channels INTEGER NOT NULL DEFAULT 0,
+  bitrate INTEGER NOT NULL DEFAULT 0,
+  avg_frame_rate REAL NOT NULL DEFAULT 0,
+  real_frame_rate REAL NOT NULL DEFAULT 0,
+  external_path TEXT,
+  is_external INTEGER NOT NULL DEFAULT 0,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (item_id, source_id, stream_index)
+);
+CREATE INDEX IF NOT EXISTS idx_media_streams_item ON media_streams(item_id);
 
 CREATE TABLE IF NOT EXISTS images (
   item_id TEXT,
@@ -178,6 +200,8 @@ CREATE TABLE IF NOT EXISTS operations (
   at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_operations_at ON operations(at);
+CREATE INDEX IF NOT EXISTS idx_operations_item ON operations(item_id);
+CREATE INDEX IF NOT EXISTS idx_operations_plan ON operations(plan_id);
 
 CREATE TABLE IF NOT EXISTS item_aliases (
   alias_id TEXT PRIMARY KEY,
@@ -195,4 +219,5 @@ CREATE TABLE IF NOT EXISTS identity_merges (
   confidence REAL,
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_identity_merges_item ON identity_merges(item_id);
 `

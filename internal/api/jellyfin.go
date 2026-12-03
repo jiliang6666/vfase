@@ -2,10 +2,12 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"vfast/internal/index"
 	"vfast/internal/model"
 	"vfast/internal/tokenstore"
 	"vfast/internal/userstore"
@@ -123,6 +125,11 @@ func (s *Server) registerJellyfinRoutes(mux *http.ServeMux) {
 
 	s.jellyfinRoute(mux, "POST /Items/{id}/PlaybackInfo", accessWrite, s.handleJellyfinPlaybackInfo)
 	s.jellyfinRoute(mux, "GET /Videos/{id}/stream", accessRead, s.handleJellyfinStream)
+	s.jellyfinRoute(mux, "GET /Videos/{id}/master.m3u8", accessRead, s.handleJellyfinMasterPlaylist)
+	s.jellyfinRoute(mux, "GET /Videos/{id}/hls/{sessionId}/{file}", accessRead, s.handleJellyfinHLSFile)
+	s.jellyfinRoute(mux, "GET /Videos/{id}/{sourceId}/Subtitles/{index}/Stream.vtt", accessRead, s.handleJellyfinSubtitleVTT)
+	s.jellyfinRoute(mux, "GET /Videos/{id}/{sourceId}/Subtitles/{index}/Stream.sup", accessRead, s.handleJellyfinSubtitleSUP)
+	s.jellyfinRoute(mux, "GET /Videos/{id}/{sourceId}/Subtitles/{index}/subtitles.m3u8", accessRead, s.handleJellyfinSubtitlePlaylist)
 	s.jellyfinRoute(mux, "POST /Sessions/Playing", accessWrite, s.handleJellyfinSessionStart)
 	s.jellyfinRoute(mux, "POST /Sessions/Playing/Progress", accessWrite, s.handleJellyfinSessionProgress)
 	s.jellyfinRoute(mux, "POST /Sessions/Playing/Stopped", accessWrite, s.handleJellyfinSessionStopped)
@@ -174,6 +181,17 @@ func (s *Server) handleJellyfinUsers(w http.ResponseWriter, r *http.Request) {
 	out := make([]jellyfinUser, 0, len(users))
 	for _, user := range users {
 		out = append(out, jellyfinUser{ID: user.ID, Name: user.Name})
+	}
+	if credential, _ := s.jellyfinCredential(r); credential.level == accessAdmin {
+		imported, err := s.users.HistoryUsers(r.Context())
+		if err != nil {
+			jellyfinError(w, http.StatusInternalServerError, "failed to list imported users")
+			return
+		}
+		for _, user := range imported {
+			out = append(out, jellyfinUser{ID: user.ID, Name: user.Name,
+				LastLoginDate: user.LastLoginDate, LastActivityDate: user.LastActivityDate})
+		}
 	}
 	jellyfinWriteJSON(w, http.StatusOK, out)
 }
@@ -239,6 +257,12 @@ func (s *Server) jellyfinUserForRequest(r *http.Request, explicit string) (users
 		explicit = userstore.DefaultUserID
 	}
 	user, err := s.users.User(r.Context(), explicit)
+	if errors.Is(err, userstore.ErrNotFound) {
+		credential, _ := s.jellyfinCredential(r)
+		if credential.level == accessAdmin {
+			user, err = s.users.HistoryUser(r.Context(), explicit)
+		}
+	}
 	return user, err == nil
 }
 
@@ -320,12 +344,17 @@ func (s *Server) handleJellyfinFilters(w http.ResponseWriter, r *http.Request) {
 	seenGenres := make(map[string]struct{})
 	seenTags := make(map[string]struct{})
 	seenYears := make(map[int]struct{})
-	for _, item := range ix.AllItems() {
+	includeTypes := splitCSV(r.URL.Query().Get("IncludeItemTypes"))
+	itemQuery := index.Query{Types: includeTypes}
+	if parent != "" {
+		itemQuery.LibraryIDs = []string{parent}
+	}
+	ix.ForEachMatch(itemQuery, func(item *model.Item) bool {
 		if parent != "" && item.LibraryID != parent {
-			continue
+			return true
 		}
-		if value := r.URL.Query().Get("IncludeItemTypes"); value != "" && !containsFold(splitCSV(value), item.Type) {
-			continue
+		if len(includeTypes) > 0 && !containsFold(includeTypes, item.Type) {
+			return true
 		}
 		for _, genre := range item.Genres {
 			if _, ok := seenGenres[genre]; !ok {
@@ -345,7 +374,8 @@ func (s *Server) handleJellyfinFilters(w http.ResponseWriter, r *http.Request) {
 				years = append(years, item.ProductionYear)
 			}
 		}
-	}
+		return true
+	})
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinFilterOptions{Genres: genres, Tags: tags, Years: years})
 }
 
@@ -356,13 +386,12 @@ func (s *Server) handleJellyfinStudios(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parent, _ := s.publicLibrary(r.URL.Query().Get("ParentId"))
-	values := ix.Values("studios")
-	items := make([]jellyfinStudio, 0, len(values))
+	var items []jellyfinStudio
 	if parent != "" {
 		seen := make(map[string]struct{})
-		for _, item := range ix.AllItems() {
+		ix.ForEachMatch(index.Query{LibraryIDs: []string{parent}}, func(item *model.Item) bool {
 			if item.LibraryID != parent {
-				continue
+				return true
 			}
 			for _, studio := range item.Studios {
 				if _, ok := seen[studio]; ok {
@@ -371,8 +400,11 @@ func (s *Server) handleJellyfinStudios(w http.ResponseWriter, r *http.Request) {
 				seen[studio] = struct{}{}
 				items = append(items, jellyfinStudio{Name: studio, ID: userstore.PublicStudioID(studio)})
 			}
-		}
+			return true
+		})
 	} else {
+		values := ix.Values("studios")
+		items = make([]jellyfinStudio, 0, len(values))
 		for _, value := range values {
 			items = append(items, jellyfinStudio{Name: value.Value, ID: userstore.PublicStudioID(value.Value)})
 		}
@@ -399,16 +431,18 @@ func (s *Server) handleJellyfinPersons(w http.ResponseWriter, r *http.Request) {
 	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("SearchTerm")))
 	favorites := queryBool(r, "IsFavorite", false)
 	items := make([]jellyfinItem, 0)
-	for _, person := range ix.AllPeople() {
+	ix.ForEachPerson(func(ptr *model.Person) bool {
+		person := *ptr
 		if search != "" && !strings.Contains(strings.ToLower(person.Name+" "+person.OriginalName), search) {
-			continue
+			return true
 		}
 		dto := s.jellyfinPersonItem(person, user.ID, userData)
 		if favorites && (dto.UserData == nil || !dto.UserData.IsFavorite) {
-			continue
+			return true
 		}
 		items = append(items, dto)
-	}
+		return true
+	})
 	start := queryInt(r, "StartIndex", 0)
 	limit := queryInt(r, "Limit", len(items))
 	page, total := paginate(items, start, limit)
@@ -424,11 +458,19 @@ func (s *Server) handleJellyfinPerson(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PathValue("name"))
 	user, _ := s.jellyfinUserForRequest(r, "")
 	userData, _ := s.jellyfinUserDataMap(r, user.ID)
-	for _, person := range ix.AllPeople() {
+	var matched model.Person
+	found := false
+	ix.ForEachPerson(func(person *model.Person) bool {
 		if strings.EqualFold(person.Name, name) || person.ID == name {
-			jellyfinWriteJSON(w, http.StatusOK, s.jellyfinPersonItem(person, user.ID, userData))
-			return
+			matched = *person
+			found = true
+			return false
 		}
+		return true
+	})
+	if found {
+		jellyfinWriteJSON(w, http.StatusOK, s.jellyfinPersonItem(matched, user.ID, userData))
+		return
 	}
 	jellyfinError(w, http.StatusNotFound, "person not found")
 }

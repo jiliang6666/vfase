@@ -38,6 +38,9 @@ const (
 // versionCounter 是全局自增的索引版本号，用于识别游标与索引是否同步。
 var versionCounter atomic.Uint64
 
+// buildCounter 记录完整索引构建次数，用于回归验证增量补丁没有退化为全量重建。
+var buildCounter atomic.Uint64
+
 // Stats 描述索引规模。
 type Stats struct {
 	// Items 是条目总数。
@@ -57,13 +60,15 @@ type Stats struct {
 // 时间与年份使用定宽数字串，字典序即数值序；ID 作为次级键，保证全序，
 // 并且与条目一一对应，游标才能按 (键, ID) 二分定位。
 type sortEntry struct {
-	key string
-	id  string
+	key     string
+	id      string
+	ordinal int
 }
 
-// Index 是不可变的内存索引。
+// Index 是不可变的内存索引快照。
 //
-// Build 之后的索引不再修改，查询侧无需加锁；需要更新时整体重建再替换指针。
+// Build 之后的索引不再修改，查询侧无需加锁；增量变更通过写时复制生成
+// 新快照再原子替换指针。删除条目使用 tombstone，超过阈值后自动压缩。
 type Index struct {
 	version uint64
 
@@ -72,12 +77,25 @@ type Index struct {
 	people      []model.Person
 	personIndex map[string]int
 
-	byLibrary map[string][]string
-	byType    map[string][]string
-	byYear    map[int][]string
-	byGenre   map[string][]string
-	byTag     map[string][]string
-	byStudio  map[string][]string
+	bitWords      int
+	libraryBits   map[string]bitset
+	typeBits      map[string]bitset
+	yearBits      map[int]bitset
+	genreBits     map[string]bitset
+	tagBits       map[string]*postingBits
+	studioBits    map[string]*postingBits
+	personBits    map[string]*postingBits
+	actorBits     map[string]*postingBits
+	seriesBits    map[string]bitset
+	featureBits   bitset
+	removed       bitset
+	tagNorm2      []float64
+	genreNorm2    []float64
+	featureSlots  []int32
+	visualVectors featureBlock
+	rhythmVectors featureBlock
+	audioVectors  featureBlock
+	frameHashes   phashBlock
 
 	// personItems 是人物参与的全部条目；actorItems 只收录演员。
 	personItems map[string][]string
@@ -96,10 +114,16 @@ type Index struct {
 	haystack       map[string]string
 	peopleHaystack map[string]string
 
-	orders      map[string][]sortEntry
-	ranks       map[string]map[string]int
-	peopleOrder []sortEntry
-	peopleRanks map[string]int
+	orders          map[string][]sortEntry
+	ranks           map[string][]int
+	peopleOrder     []sortEntry
+	peopleRanks     map[string]int
+	lookupPaths     map[string][]int
+	lookupValues    map[string][]int
+	lookupBaseCode  map[string][]int
+	lookupProvider  map[string][]int
+	updatedOrder    []int
+	incompleteOrder []int
 
 	stats Stats
 }
@@ -114,16 +138,20 @@ func Build(items []model.Item, people []model.Person) *Index {
 
 // BuildWithFeatures 构建带视频特征的内存索引。
 func BuildWithFeatures(items []model.Item, people []model.Person, features []feature.Feature) *Index {
+	buildCounter.Add(1)
 	ix := &Index{
 		version:        versionCounter.Add(1),
 		itemIndex:      make(map[string]int, len(items)),
 		personIndex:    make(map[string]int, len(people)),
-		byLibrary:      make(map[string][]string),
-		byType:         make(map[string][]string),
-		byYear:         make(map[int][]string),
-		byGenre:        make(map[string][]string),
-		byTag:          make(map[string][]string),
-		byStudio:       make(map[string][]string),
+		libraryBits:    make(map[string]bitset),
+		typeBits:       make(map[string]bitset),
+		yearBits:       make(map[int]bitset),
+		genreBits:      make(map[string]bitset),
+		tagBits:        make(map[string]*postingBits),
+		studioBits:     make(map[string]*postingBits),
+		personBits:     make(map[string]*postingBits),
+		actorBits:      make(map[string]*postingBits),
+		seriesBits:     make(map[string]bitset),
 		personItems:    make(map[string][]string),
 		actorItems:     make(map[string][]string),
 		personLibs:     make(map[string]map[string]struct{}),
@@ -137,7 +165,7 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 		haystack:       make(map[string]string, len(items)),
 		peopleHaystack: make(map[string]string, len(people)),
 		orders:         make(map[string][]sortEntry, 3),
-		ranks:          make(map[string]map[string]int, 3),
+		ranks:          make(map[string][]int, 3),
 	}
 
 	for _, value := range features {
@@ -156,6 +184,8 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 		ix.items = append(ix.items, item)
 	}
 	sort.Slice(ix.items, func(i, j int) bool { return ix.items[i].ID < ix.items[j].ID })
+	ix.bitWords = bitsetWords(len(ix.items))
+	ix.removed = makeBitset(len(ix.items))
 
 	personMap := make(map[string]model.Person, len(people))
 	for _, person := range people {
@@ -176,16 +206,21 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 		ix.itemIndex[id] = position
 
 		if item.LibraryID != "" {
-			ix.byLibrary[item.LibraryID] = append(ix.byLibrary[item.LibraryID], id)
+			ensureStringBitset(ix.libraryBits, item.LibraryID, ix.bitWords).set(position)
 			libraries[item.LibraryID] = struct{}{}
 		}
 		if item.Type != "" {
 			key := normalizeValue(item.Type)
-			ix.byType[key] = append(ix.byType[key], id)
+			ensureStringBitset(ix.typeBits, key, ix.bitWords).set(position)
 			types[item.Type]++
 		}
 		if item.ProductionYear > 0 {
-			ix.byYear[item.ProductionYear] = append(ix.byYear[item.ProductionYear], id)
+			set := ix.yearBits[item.ProductionYear]
+			if set == nil {
+				set = makeBitset(len(ix.items))
+				ix.yearBits[item.ProductionYear] = set
+			}
+			set.set(position)
 		}
 		seenGenres := make(map[string]struct{}, len(item.Genres))
 		for _, genre := range item.Genres {
@@ -197,7 +232,7 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 				continue
 			}
 			seenGenres[key] = struct{}{}
-			ix.byGenre[key] = append(ix.byGenre[key], id)
+			ensureStringBitset(ix.genreBits, key, ix.bitWords).set(position)
 			if _, ok := ix.genreLabels[key]; !ok {
 				ix.genreLabels[key] = strings.TrimSpace(genre)
 			}
@@ -212,7 +247,7 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 				continue
 			}
 			seenTags[key] = struct{}{}
-			ix.byTag[key] = append(ix.byTag[key], id)
+			addPosting(ix.tagBits, key, position)
 			if _, ok := ix.tagLabels[key]; !ok {
 				ix.tagLabels[key] = strings.TrimSpace(tag)
 			}
@@ -227,10 +262,13 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 				continue
 			}
 			seenStudios[key] = struct{}{}
-			ix.byStudio[key] = append(ix.byStudio[key], id)
+			addPosting(ix.studioBits, key, position)
 			if _, ok := ix.studioLabels[key]; !ok {
 				ix.studioLabels[key] = strings.TrimSpace(studio)
 			}
+		}
+		if series := normalizeValue(item.Series); series != "" {
+			ensureStringBitset(ix.seriesBits, series, ix.bitWords).set(position)
 		}
 		seenPeople := make(map[string]struct{}, len(item.People))
 		seenActors := make(map[string]struct{}, len(item.People))
@@ -241,11 +279,13 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 			if _, ok := seenPeople[ref.PersonID]; !ok {
 				seenPeople[ref.PersonID] = struct{}{}
 				ix.personItems[ref.PersonID] = append(ix.personItems[ref.PersonID], id)
+				addPosting(ix.personBits, ref.PersonID, position)
 			}
 			if isActor(ref) {
 				if _, ok := seenActors[ref.PersonID]; !ok {
 					seenActors[ref.PersonID] = struct{}{}
 					ix.actorItems[ref.PersonID] = append(ix.actorItems[ref.PersonID], id)
+					addPosting(ix.actorBits, ref.PersonID, position)
 				}
 			}
 			if item.LibraryID != "" {
@@ -268,7 +308,14 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 
 	ix.buildOrders()
 	ix.buildPeopleOrder()
+	ix.buildLookupTables()
+	ix.buildAggregateOrders()
+	compactPostings(ix.tagBits, ix.bitWords)
+	compactPostings(ix.studioBits, ix.bitWords)
+	compactPostings(ix.personBits, ix.bitWords)
+	compactPostings(ix.actorBits, ix.bitWords)
 	ix.buildFeatureIDF()
+	ix.buildSimilarityVectors()
 
 	ix.stats = Stats{
 		Items:     len(ix.items),
@@ -287,12 +334,26 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 
 // buildFeatureIDF 为标签与题材计算平滑 IDF，稀有标签获得更高权重。
 func (ix *Index) buildFeatureIDF() {
-	itemCount := float64(len(ix.items))
-	for key, ids := range ix.byTag {
-		ix.tagIDF[key] = math.Log((itemCount+1)/(float64(len(ids))+1)) + 1
+	itemCount := float64(ix.stats.Items)
+	if itemCount == 0 {
+		itemCount = float64(len(ix.items) - ix.removed.count())
 	}
-	for key, ids := range ix.byGenre {
-		ix.genreIDF[key] = math.Log((itemCount+1)/(float64(len(ids))+1)) + 1
+	clear(ix.tagIDF)
+	clear(ix.genreIDF)
+	for key, set := range ix.tagBits {
+		ix.tagIDF[key] = math.Log((itemCount+1)/(float64(set.count)+1)) + 1
+	}
+	for key, set := range ix.genreBits {
+		ix.genreIDF[key] = math.Log((itemCount+1)/(float64(set.count())+1)) + 1
+	}
+	ix.tagNorm2 = make([]float64, len(ix.items))
+	ix.genreNorm2 = make([]float64, len(ix.items))
+	for position := range ix.items {
+		if ix.removed.contains(position) {
+			continue
+		}
+		ix.tagNorm2[position] = weightedNorm2(ix.items[position].Tags, ix.tagIDF)
+		ix.genreNorm2[position] = weightedNorm2(ix.items[position].Genres, ix.genreIDF)
 	}
 }
 
@@ -302,8 +363,9 @@ func (ix *Index) buildOrders() {
 		entries := make([]sortEntry, len(ix.items))
 		for position := range ix.items {
 			entries[position] = sortEntry{
-				key: ix.sortKey(kind, &ix.items[position]),
-				id:  ix.items[position].ID,
+				key:     ix.sortKey(kind, &ix.items[position]),
+				id:      ix.items[position].ID,
+				ordinal: position,
 			}
 		}
 		sort.Slice(entries, func(i, j int) bool {
@@ -312,9 +374,9 @@ func (ix *Index) buildOrders() {
 			}
 			return entries[i].id < entries[j].id
 		})
-		ranks := make(map[string]int, len(entries))
+		ranks := make([]int, len(entries))
 		for position := range entries {
-			ranks[entries[position].id] = position
+			ranks[entries[position].ordinal] = position
 		}
 		ix.orders[kind] = entries
 		ix.ranks[kind] = ranks
@@ -343,8 +405,8 @@ func (ix *Index) buildPeopleOrder() {
 	}
 }
 
-// Len 返回条目总数。
-func (ix *Index) Len() int { return len(ix.items) }
+// Len 返回存活条目总数。
+func (ix *Index) Len() int { return ix.stats.Items }
 
 // Version 返回索引版本号，每次 Build 自增。
 func (ix *Index) Version() uint64 { return ix.version }
@@ -475,6 +537,16 @@ func parseTime(value string) (int64, bool) {
 // normalizeValue 归一化维度取值（类型、标签、工作室）。
 func normalizeValue(value string) string {
 	return strings.ToLower(strings.TrimSpace(value))
+}
+
+// ensureStringBitset 返回键对应的位图，不存在时按条目总数创建。
+func ensureStringBitset(values map[string]bitset, key string, words int) bitset {
+	set := values[key]
+	if set == nil {
+		set = make(bitset, words)
+		values[key] = set
+	}
+	return set
 }
 
 // isActor 判断条目上的人物关联是否为演员。

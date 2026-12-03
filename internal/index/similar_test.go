@@ -1,6 +1,7 @@
 package index
 
 import (
+	"fmt"
 	"testing"
 
 	"vfast/internal/feature"
@@ -9,10 +10,10 @@ import (
 
 func TestSimilarPrefersContentOverSharedActor(t *testing.T) {
 	items := []model.Item{
-		{ID: "q", Name: "Query", Type: model.TypeMovie, Fingerprint: "fq",
+		{ID: "q", Name: "Query", LibraryID: "source", Type: model.TypeMovie, Fingerprint: "fq",
 			Tags: []string{"outdoor", "night"}, Genres: []string{"Drama"},
 			People: []model.ItemPerson{{PersonID: "a1", Type: model.RoleActor}}},
-		{ID: "visual", Name: "Visual", Type: model.TypeMovie, Fingerprint: "fv",
+		{ID: "visual", Name: "Visual", LibraryID: "target", Type: model.TypeMovie, Fingerprint: "fv",
 			Tags: []string{"indoor"}, Genres: []string{"Comedy"},
 			People: []model.ItemPerson{{PersonID: "a2", Type: model.RoleActor}}},
 		{ID: "actor", Name: "Actor", Type: model.TypeMovie, Fingerprint: "fa",
@@ -21,7 +22,7 @@ func TestSimilarPrefersContentOverSharedActor(t *testing.T) {
 		{ID: "tag", Name: "Tag", Type: model.TypeMovie, Fingerprint: "ft",
 			Tags: []string{"outdoor", "night"}, Genres: []string{"Drama"},
 			People: []model.ItemPerson{{PersonID: "a3", Type: model.RoleActor}}},
-		{ID: "duplicate", Name: "Duplicate", Type: model.TypeMovie, Fingerprint: "fd",
+		{ID: "duplicate", Name: "Duplicate", LibraryID: "source", Type: model.TypeMovie, Fingerprint: "fd",
 			Tags: []string{"indoor"}, Genres: []string{"Comedy"},
 			People: []model.ItemPerson{{PersonID: "a4", Type: model.RoleActor}}},
 	}
@@ -51,6 +52,11 @@ func TestSimilarPrefersContentOverSharedActor(t *testing.T) {
 		if result.Item.ID == "actor" {
 			t.Fatalf("shared actor should not outrank content: %+v", results)
 		}
+	}
+
+	scoped := ix.SimilarInLibrary("q", 1, "target")
+	if len(scoped) != 1 || scoped[0].Item.ID != "visual" || scoped[0].VisualScore < 0.99 {
+		t.Fatalf("target library result = %+v", scoped)
 	}
 }
 
@@ -141,6 +147,187 @@ func TestSimilarSingleCandidateUsesRawSimilarity(t *testing.T) {
 	}
 }
 
+func TestSimilarDefaultWeightsMatchLegacy(t *testing.T) {
+	items := []model.Item{
+		{ID: "query", Tags: []string{"shared"}, Genres: []string{"Drama"}, CommunityRating: 8},
+		{ID: "same", Tags: []string{"shared"}, Genres: []string{"Drama"}, CommunityRating: 7},
+		{ID: "other", Tags: []string{"other"}, Genres: []string{"Comedy"}, CommunityRating: 9},
+	}
+	ix := Build(items, nil)
+	assertSimilarResults(t, ix.Similar("query", 10), legacySimilar(ix, "query", 10))
+}
+
+func TestSimilarDefaultWeightsIgnoreFeedbackChannels(t *testing.T) {
+	items := []model.Item{
+		{ID: "query", Tags: []string{"shared"}},
+		{ID: "a", Tags: []string{"shared"}},
+		{ID: "b", Tags: []string{"other"}},
+	}
+	ix := Build(items, nil)
+	base := ix.Similar("query", 10)
+	got := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{
+		Ratings:    map[string]float64{"a": 1, "b": 5},
+		Acceptance: map[string]float64{"a": 0, "b": 1},
+	}, nil)
+	assertSameRankingAndScores(t, got, base)
+}
+
+func TestSimilarFeedbackZeroWeightsDoNotAffectScores(t *testing.T) {
+	items := []model.Item{
+		{ID: "query", Tags: []string{"shared"}},
+		{ID: "a", Tags: []string{"shared"}},
+		{ID: "b", Tags: []string{"other"}},
+	}
+	ix := Build(items, nil).WithSimilarityWeights(SimilarityWeights{Tag: 1, Rating: 0, Feedback: 0})
+	base := ix.Similar("query", 10)
+	got := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{
+		Ratings:    map[string]float64{"a": 5, "b": 1},
+		Acceptance: map[string]float64{"a": 1, "b": 0},
+	}, nil)
+	assertSameRankingAndScores(t, got, base)
+}
+
+func TestSimilarRatingMovesCandidates(t *testing.T) {
+	items := []model.Item{
+		{ID: "query"},
+		{ID: "a-low"},
+		{ID: "m-neutral"},
+		{ID: "z-high"},
+	}
+	ix := Build(items, nil).WithSimilarityWeights(SimilarityWeights{Rating: 1})
+	results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{
+		Ratings: map[string]float64{"a-low": 1, "z-high": 5},
+	}, nil)
+	assertResultIDs(t, results, "z-high", "m-neutral", "a-low")
+	if results[0].RatingScore != 1 || results[1].RatingScore != 0.5 || results[2].RatingScore != 0 {
+		t.Fatalf("rating scores = %+v", results)
+	}
+	if results[0].Score != 1 || results[1].Score != 0.5 || results[2].Score != 0 {
+		t.Fatalf("scores = %+v", results)
+	}
+}
+
+func TestSimilarFeedbackMovesCandidates(t *testing.T) {
+	items := []model.Item{
+		{ID: "query"},
+		{ID: "a-low"},
+		{ID: "m-neutral"},
+		{ID: "z-high"},
+	}
+	ix := Build(items, nil).WithSimilarityWeights(SimilarityWeights{Feedback: 1})
+	results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{
+		Acceptance: map[string]float64{"a-low": 0.1, "z-high": 0.9},
+	}, nil)
+	assertResultIDs(t, results, "z-high", "m-neutral", "a-low")
+	if results[0].FeedbackScore != 0.9 || results[1].FeedbackScore != 0.5 || results[2].FeedbackScore != 0.1 {
+		t.Fatalf("feedback scores = %+v", results)
+	}
+}
+
+func TestSimilarAllowedFiltering(t *testing.T) {
+	items := []model.Item{
+		{ID: "query"},
+		{ID: "a"},
+		{ID: "b"},
+		{ID: "c"},
+	}
+	ix := Build(items, nil)
+	allowed := map[string]struct{}{"a": {}, "c": {}}
+	results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{}, allowed)
+	assertResultIDs(t, results, "a", "c")
+
+	if results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{}, map[string]struct{}{}); len(results) != 0 {
+		t.Fatalf("empty allowed = %+v", results)
+	}
+	if results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{}, map[string]struct{}{"query": {}}); len(results) != 0 {
+		t.Fatalf("query-only allowed = %+v", results)
+	}
+	if results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{}, nil); len(results) != 3 {
+		t.Fatalf("nil allowed = %+v", results)
+	}
+}
+
+func TestSimilarLibraryAndAllowedFiltering(t *testing.T) {
+	items := []model.Item{
+		{ID: "query", LibraryID: "source"},
+		{ID: "a", LibraryID: "target"},
+		{ID: "b", LibraryID: "target"},
+		{ID: "c", LibraryID: "other"},
+	}
+	ix := Build(items, nil)
+	allowed := map[string]struct{}{"b": {}, "c": {}}
+	results := ix.SimilarInLibraryFiltered("query", 10, "target", SimilarFeedback{}, allowed)
+	assertResultIDs(t, results, "b")
+}
+
+func TestSimilarAllowedFiltersPrefilterCandidates(t *testing.T) {
+	items := make([]model.Item, similarPrefilterThreshold+1)
+	items[0] = model.Item{ID: "query", Tags: []string{"shared"}}
+	for index := 1; index < len(items); index++ {
+		items[index] = model.Item{ID: fmt.Sprintf("item-%04d", index), Tags: []string{"shared"}}
+	}
+	ix := Build(items, nil)
+	allowedID := "item-4321"
+	results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{}, map[string]struct{}{allowedID: {}})
+	assertResultIDs(t, results, allowedID)
+}
+
+func TestSimilarSingleCandidateKeepsAbsoluteFeedbackScores(t *testing.T) {
+	items := []model.Item{
+		{ID: "query"},
+		{ID: "other"},
+	}
+	ix := Build(items, nil).WithSimilarityWeights(SimilarityWeights{Rating: 1, Feedback: 1})
+	results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{
+		Ratings:    map[string]float64{"other": 4},
+		Acceptance: map[string]float64{"other": 0.8},
+	}, nil)
+	if len(results) != 1 {
+		t.Fatalf("results = %+v", results)
+	}
+	if results[0].RatingScore != 0.75 || results[0].FeedbackScore != 0.8 || results[0].Score != 0.775 {
+		t.Fatalf("single candidate = %+v", results[0])
+	}
+}
+
+func TestSimilarityReasonsIncludeFeedback(t *testing.T) {
+	items := []model.Item{
+		{ID: "query", Tags: []string{"Shared"}},
+		{ID: "other", Tags: []string{"Shared"}},
+	}
+	ix := Build(items, nil).WithSimilarityWeights(SimilarityWeights{Tag: 0.5, Rating: 0.25, Feedback: 0.25})
+	results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{
+		Ratings:    map[string]float64{"other": 4},
+		Acceptance: map[string]float64{"other": 0.6},
+	}, nil)
+	if len(results) != 1 {
+		t.Fatalf("results = %+v", results)
+	}
+	want := []string{"标签: Shared", "个人评分: 4.0", "推荐反馈: 高"}
+	if fmt.Sprint(results[0].Reasons) != fmt.Sprint(want) {
+		t.Fatalf("reasons = %v, want %v", results[0].Reasons, want)
+	}
+}
+
+func TestSimilarityReasonsDoNotDisplaceExistingReasons(t *testing.T) {
+	items := []model.Item{
+		{ID: "query", Tags: []string{"one", "two"}, Genres: []string{"Drama", "Comedy"}},
+		{ID: "other", Tags: []string{"one", "two"}, Genres: []string{"Drama", "Comedy"}},
+	}
+	ix := Build(items, nil)
+	results := ix.SimilarInLibraryFiltered("query", 10, "", SimilarFeedback{
+		Ratings:    map[string]float64{"other": 5},
+		Acceptance: map[string]float64{"other": 1},
+	}, nil)
+	if len(results) != 1 {
+		t.Fatalf("results = %+v", results)
+	}
+	want := []string{"标签: one", "标签: two", "题材: Drama", "题材: Comedy"}
+	if fmt.Sprint(results[0].Reasons) != fmt.Sprint(want) {
+		t.Fatalf("reasons = %v, want %v", results[0].Reasons, want)
+	}
+}
+
 func TestFeatureLookup(t *testing.T) {
 	items := []model.Item{{ID: "a", Fingerprint: "fa"}}
 	features := []feature.Feature{
@@ -154,6 +341,35 @@ func TestFeatureLookup(t *testing.T) {
 	}
 	if _, ok := ix.Feature("missing"); ok {
 		t.Fatal("missing feature should not exist")
+	}
+}
+
+func assertResultIDs(t *testing.T, results []SimilarResult, want ...string) {
+	t.Helper()
+	if len(results) != len(want) {
+		t.Fatalf("result count = %d, want %d: %+v", len(results), len(want), results)
+	}
+	for index := range want {
+		if results[index].Item.ID != want[index] {
+			t.Fatalf("result %d = %s, want %s: %+v", index, results[index].Item.ID, want[index], results)
+		}
+	}
+}
+
+func assertSameRankingAndScores(t *testing.T, got, want []SimilarResult) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("result count = %d, want %d", len(got), len(want))
+	}
+	for index := range want {
+		left, right := got[index], want[index]
+		if left.Item.ID != right.Item.ID || left.Score != right.Score ||
+			left.VisualScore != right.VisualScore || left.RhythmScore != right.RhythmScore ||
+			left.AudioScore != right.AudioScore || left.TagScore != right.TagScore ||
+			left.GenreScore != right.GenreScore || left.CastScore != right.CastScore ||
+			left.Duplicate != right.Duplicate || left.PhashDistance != right.PhashDistance {
+			t.Fatalf("result %d = %+v, want %+v", index, left, right)
+		}
 	}
 }
 

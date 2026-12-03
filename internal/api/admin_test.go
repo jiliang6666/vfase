@@ -141,8 +141,10 @@ func TestDueSchedulesDispatchOnceAndReschedule(t *testing.T) {
 	server.runDueSchedules(context.Background(), due)
 	server.runDueSchedules(context.Background(), due)
 	server.scanWG.Wait()
-	if status := server.scheduleStatuses()["scan"]; status.LastRunAt != due.Unix() ||
-		status.NextRunAt != due.Add(5*time.Minute).Unix() || status.LastResult != "扫描已启动" || status.Running {
+	server.scheduleJobs.Wait()
+	if status := server.scheduleStatuses()["scan"]; status.LastRunAt == 0 ||
+		status.NextRunAt != due.Add(5*time.Minute).Unix() || status.Running ||
+		!strings.Contains(status.LastResult, "新增") || status.LastState != "succeeded" {
 		t.Fatalf("scan schedule = %+v", status)
 	}
 	if len(server.tasks.tasks) != 1 {
@@ -153,12 +155,13 @@ func TestDueSchedulesDispatchOnceAndReschedule(t *testing.T) {
 	ffmpeg, ffprobe := analysisToolScripts(t)
 	server.featureExtract = feature.NewExtractor(feature.Options{FFmpeg: ffmpeg, FFprobe: ffprobe, Width: 32, Height: 32, Frames: 2})
 	server.runDueSchedules(context.Background(), due)
-	if status := server.scheduleStatuses()["analysis"]; status.LastRunAt != due.Unix() || status.LastResult != "已入队 1 条" {
+	if status := server.scheduleStatuses()["analysis"]; status.LastRunAt == 0 ||
+		!strings.Contains(status.LastResult, "已入队 1 条") || status.LastState != "queued" || status.Running {
 		t.Fatalf("analysis schedule = %+v", status)
 	}
 	value.Analysis.Enabled = false
 	server.configureSchedules(value, due)
-	if got := server.scheduleStatuses()["analysis"]; got.NextRunAt != 0 || got.LastRunAt != due.Unix() {
+	if got := server.scheduleStatuses()["analysis"]; got.NextRunAt != 0 || got.LastRunAt == 0 {
 		t.Fatalf("disabled schedule = %+v", got)
 	}
 }
@@ -170,8 +173,8 @@ func TestScheduleReportsBusyScanAndUnavailableAnalysis(t *testing.T) {
 	if _, code := server.StartScan("lib"); code != CodeScanRunning {
 		t.Fatalf("library scan while global scan is running = %d", code)
 	}
-	if got := server.executeSchedule(context.Background(), "scan"); got != codeMessages[CodeScanRunning] {
-		t.Fatalf("busy scan status = %q", got)
+	if got := server.executeSchedule(context.Background(), "scan", "test"); got.Message != codeMessages[CodeScanRunning] {
+		t.Fatalf("busy scan status = %q", got.Message)
 	}
 	server.scanCancel()
 	if _, code := server.StartScan(""); code != CodeConflict {
@@ -179,8 +182,8 @@ func TestScheduleReportsBusyScanAndUnavailableAnalysis(t *testing.T) {
 	}
 
 	unavailable := newBareServer(env.store, nil, server.currentIndex(), 1)
-	if got := unavailable.executeSchedule(context.Background(), "analysis"); got != "分析补跑入队失败" {
-		t.Fatalf("unavailable analysis status = %q", got)
+	if got := unavailable.executeSchedule(context.Background(), "analysis", "test"); got.Message != "分析补跑入队失败" {
+		t.Fatalf("unavailable analysis status = %q", got.Message)
 	}
 	unavailable.cfg = server.cfg
 	response := httptest.NewRecorder()

@@ -105,8 +105,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	errCh := make(chan error, 1)
+	logger.Info("vfast listening", "addr", cfg.Listen, "version", api.Version)
 	go func() {
-		logger.Info("vfast listening", "addr", cfg.Listen, "version", api.Version)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}

@@ -70,7 +70,28 @@ func TestCreateListAuthenticateRevokeAndPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(raw), read.Secret) || strings.Contains(string(raw), hashToken(read.Secret)) {
-		t.Fatalf("list leaked secret or hash: %s", raw)
+		t.Fatalf("list must not expose plaintext or hash: %s", raw)
+	}
+	if !items[0].CanCopy && !items[1].CanCopy {
+		t.Fatalf("issued tokens should be copyable: %+v", items)
+	}
+	secret, err := store.Secret(ctx, read.Token.ID)
+	if err != nil || secret != read.Secret {
+		t.Fatalf("stored secret = %q, %v", secret, err)
+	}
+	if _, err := store.Secret(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing secret error = %v", err)
+	}
+	var stored string
+	if err := store.db.QueryRowContext(ctx, `SELECT secret FROM auth_tokens WHERE id = ?`, read.Token.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == read.Secret || !strings.HasPrefix(stored, "enc:v1:") {
+		t.Fatalf("token secret must be encrypted at rest, got %q", stored)
+	}
+	keyInfo, err := os.Stat(filepath.Join(filepath.Dir(path), ".token-key"))
+	if err != nil || keyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("token key permissions = %v, %v", keyInfo, err)
 	}
 
 	if err := store.Close(); err != nil {
@@ -90,6 +111,9 @@ func TestCreateListAuthenticateRevokeAndPersist(t *testing.T) {
 	if role, ok := reopened.Authenticate(read.Secret); !ok || role != RoleRead {
 		t.Fatalf("persisted read token = %q %v", role, ok)
 	}
+	if secret, err := reopened.Secret(ctx, read.Token.ID); err != nil || secret != read.Secret {
+		t.Fatalf("persisted secret = %q, %v", secret, err)
+	}
 
 	revoked, err := reopened.Revoke(ctx, read.Token.ID)
 	if err != nil || revoked.RevokedAt == 0 {
@@ -97,6 +121,9 @@ func TestCreateListAuthenticateRevokeAndPersist(t *testing.T) {
 	}
 	if _, ok := reopened.Authenticate(read.Secret); ok {
 		t.Fatal("revoked token still authenticates")
+	}
+	if _, err := reopened.Secret(ctx, read.Token.ID); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("revoked secret error = %v", err)
 	}
 	again, err := reopened.Revoke(ctx, read.Token.ID)
 	if err != nil || again.RevokedAt != revoked.RevokedAt {
@@ -128,6 +155,61 @@ func TestCreateValidation(t *testing.T) {
 	}
 	if preview("short") != "short" {
 		t.Fatal("short preview changed")
+	}
+}
+
+func TestSecretEncryptionAndUnavailablePaths(t *testing.T) {
+	ctx := context.Background()
+	if _, err := loadSecretKey(t.TempDir()); err == nil {
+		t.Fatal("directory key path should fail")
+	}
+	keyPath := filepath.Join(t.TempDir(), "short-key")
+	if err := os.WriteFile(keyPath, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSecretKey(keyPath); err == nil {
+		t.Fatal("short key should fail")
+	}
+	store, _ := openTestStore(t)
+	if _, err := (&Store{secretKey: []byte("short")}).encryptSecret("secret"); err == nil {
+		t.Fatal("invalid key should fail encryption")
+	}
+	if got, err := store.decryptSecret("vfast_legacy"); err != nil || got != "vfast_legacy" {
+		t.Fatalf("plaintext fallback = %q, %v", got, err)
+	}
+	for _, value := range []string{"not-a-token", "enc:v1:!", "enc:v1:AA", "enc:v1:YWJj"} {
+		if _, err := store.decryptSecret(value); !errors.Is(err, ErrSecretUnavailable) {
+			t.Fatalf("decrypt %q error = %v", value, err)
+		}
+	}
+	encrypted, err := store.encryptSecret("copy-me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.decryptSecret(encrypted); err != nil || got != "copy-me" {
+		t.Fatalf("round trip = %q, %v", got, err)
+	}
+	encrypted = encrypted[:len(encrypted)-2] + "AA"
+	if _, err := store.decryptSecret(encrypted); !errors.Is(err, ErrSecretUnavailable) {
+		t.Fatalf("corrupt ciphertext error = %v", err)
+	}
+
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO auth_tokens(id, name, role, token_hash, secret, token_prefix, created_at)
+VALUES('legacy','legacy','read',?,'','vfast_',1)`, hashToken("legacy")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Secret(ctx, "legacy"); !errors.Is(err, ErrSecretUnavailable) {
+		t.Fatalf("legacy secret error = %v", err)
+	}
+	items, err := store.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.ID == "legacy" && item.CanCopy {
+			t.Fatal("legacy hash-only token must not be copyable")
+		}
 	}
 }
 

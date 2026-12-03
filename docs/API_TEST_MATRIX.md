@@ -1,6 +1,6 @@
 # vfast 接口测试矩阵
 
-状态：P1 · 更新于 2026-12-02
+状态：P1 · 更新于 2026-12-03
 
 两层测试同时存在：
 
@@ -51,8 +51,24 @@
 | GET | `/api/v1/items`（游标） | limit=1 连续翻页、重建索引后旧游标复用 | 重复/遗漏断言 |
 | GET | `/api/v1/items/{id}` | 完整字段、`metadata_status` | 不存在 `1200` |
 | GET | `/api/v1/items/{id}/related` | 条目 + 演职人员 + 相似项 | 不存在 `1200`、非法 limit `1001` |
-| GET | `/api/v1/items/{id}/similar` | 特征优先、元数据回退、分数与原因 | 不存在 `1200`、非法 limit `1001`、错误方法 `1008` |
-| GET | `/api/v1/items/{id}/images/{type}` | 200、ETag/304、Range 206、Content-Type | 类型不存在 404、index 非法/负数 400、文件丢失 404 |
+| GET | `/api/v1/items/{id}/similar` | 特征优先、元数据回退、分数与原因、按 `library_id` 限定候选、空库返回空数组、推荐归因对象 | 条目不存在 `1200`、媒体库不存在 `1700`、非法 limit `1001`、错误方法 `1008` |
+| GET | `/api/v1/items/{id}/images/{type}` | 200、ETag/304、Range 206、Content-Type、`maxWidth` 降采样与磁盘缓存 | 类型不存在 404、index 非法/负数 400、尺寸非法 `1001`/越界 `1002`、文件丢失 404 |
+| PUT | `/api/v1/items/{id}/metadata` | 部分更新、sidecar 落盘、索引热更新 | 只读 `1103`、未知字段 `1003`、年份越界 `1002`、条目不存在 `1200` |
+| POST | `/api/v1/items/{id}/images/{type}` | 原始 JPEG/PNG/GIF 上传、索引更新、读取回原图 | 只读 `1103`、错误类型 `1004`、无法解码/序号非法 `1001`、超限 `1005` |
+| DELETE | `/api/v1/items/{id}/images/{type}` | 删除文件与索引、成功后读取 404、重复上传恢复 | 只读 `1103`、条目/图片不存在 `1200`、路径越界 `1103` |
+| GET | `/api/v1/items/resume` | 续播条目、用户数据、`progress_pct`、库/类型/limit 过滤 | 用户不存在 `1001`、limit 越界 `1002` |
+| PUT | `/api/v1/items/{id}/user-data` 与 `/api/v1/movies/{id}` | 部分更新、写入半星评分、独立更新收藏、清除评分 | 只读 `1103`、空更新/非法值 `1001`、条目不存在 `1200` |
+| POST | `/api/v1/items/lookup` | 路径、provider IDs、编码批量命中，保持顺序并返回 missing | 空请求/字段非法 `1001`、超过 200 项 `1002` |
+| POST | `/api/v1/playback/report` | start/progress/ping/stop、推荐播放归因与去重、用户位置同步、转码触达 | 只读 `1103`、归因参数不匹配 `1001`、会话缺失 `1200`、位置越界 `1002` |
+| GET | `/api/v1/recommendations/attributions` | 读取推荐播放归因、附带个人评分 | 用户不存在 `1001`、limit 越界 `1002` |
+| GET / POST | `/api/v1/recommendations/feedback` 与 `/rebuild` | 曝光累加、候选接受率与种子点击率重建、排序与回读 | 重建失败 `1900`、limit 越界 `1002` |
+| GET | `/api/v1/movies`（星级筛选） | `rating`/`min_rating`/`max_rating`、未评分排除、`sort=rating` | 非半星或越界 `1001` |
+| GET | `/api/v1/items/{id}/similar`（星级通道） | `user_id`、`rating_weight`/`feedback_weight`、候选星级筛选、曝光记录 | 权重越界 `1002`、用户不存在 `1001` |
+| GET | `/api/v1/items/{id}/trickplay` 与 `/api/v1/items/{id}/trickplay/{file}` | 真实视频生成 WebVTT 坐标和 JPEG 图集 | 缺少令牌 `1100`、条目或图集不存在 `1200` |
+| GET | `/api/v1/items/{id}/subtitles/{index}` 与 Jellyfin 字幕路由 | 真实内嵌文本转 WebVTT、PGS 原样提取为 SUP、外挂转换 | 非字幕轨道 `1610`、输出格式不匹配 |
+| GET | 原生和 Jellyfin HLS | 绝对音轨号映射、同会话双声道切换单声道 | 非音频轨道 `1001`、旧音轨的分片 404 |
+| GET / DELETE | `/api/v1/playback/cache` | 查看磁盘占用、清除过期缓存、清理后继续读取活动分片 | 只读令牌不能清理 `1103` |
+| GET | `/api/v1/overview` | 记录原生与 Jellyfin 协商次数和平均耗时 | 无协商时返回零值 |
 | GET | `/api/v1/people` | 列表、关键词、分页 | 非法 limit `1001`、非法游标 `1006` |
 | GET | `/api/v1/people/{id}` | 详情 | 不存在 `1200` |
 | GET | `/api/v1/people/{id}/items` | 跨库作品集 | 人物不存在 `1200`、非法 limit `1001` |
@@ -102,7 +118,7 @@
 - 独立媒体库资源的 `POST/PATCH /api/v1/libraries` 与根目录增删。
 - 文件维护：`/api/v1/plans`、`/operations`。
 - HLS 转码与硬件转码；当前兼容层只提供直放、明确不返回伪造的 `TranscodingUrl`。
-- 图片 `maxWidth` 缩放；上传/读取、ETag 与 Range 已实现。
+- 图片拉取已支持 `maxWidth`/`maxHeight` 缩放；人物图片仍只返回原图。
 - SSE 事件里的 `plan.*` 与 `item.changed`（当前只发布扫描事件）。
 
 ## Jellyfin 兼容层

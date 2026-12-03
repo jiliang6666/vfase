@@ -25,22 +25,22 @@ func (ix *Index) Values(kind string) []ValueCount {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "genres", "genre":
 		labels = ix.genreLabels
-		for key, ids := range ix.byGenre {
-			counts[key] = len(ids)
+		for key, set := range ix.genreBits {
+			counts[key] = set.count()
 		}
 	case "tags", "tag":
 		labels = ix.tagLabels
-		for key, ids := range ix.byTag {
-			counts[key] = len(ids)
+		for key, set := range ix.tagBits {
+			counts[key] = set.count
 		}
 	case "studios", "studio":
 		labels = ix.studioLabels
-		for key, ids := range ix.byStudio {
-			counts[key] = len(ids)
+		for key, set := range ix.studioBits {
+			counts[key] = set.count
 		}
 	case "years", "year":
-		for year, ids := range ix.byYear {
-			counts[strconv.Itoa(year)] = len(ids)
+		for year, set := range ix.yearBits {
+			counts[strconv.Itoa(year)] = set.count()
 		}
 	default:
 		return nil
@@ -67,18 +67,16 @@ func (ix *Index) Values(kind string) []ValueCount {
 
 // Changes 返回 updated_at 大于 since 的条目，按更新时间升序。
 func (ix *Index) Changes(since int64) []model.Item {
-	changed := make([]model.Item, 0)
-	for position := range ix.items {
-		if ix.items[position].UpdatedAt > since {
-			changed = append(changed, ix.items[position])
-		}
+	if ix == nil || len(ix.updatedOrder) == 0 {
+		return []model.Item{}
 	}
-	sort.Slice(changed, func(i, j int) bool {
-		if changed[i].UpdatedAt != changed[j].UpdatedAt {
-			return changed[i].UpdatedAt < changed[j].UpdatedAt
-		}
-		return changed[i].ID < changed[j].ID
+	start := sort.Search(len(ix.updatedOrder), func(i int) bool {
+		return ix.items[ix.updatedOrder[i]].UpdatedAt > since
 	})
+	changed := make([]model.Item, 0, len(ix.updatedOrder)-start)
+	for _, ordinal := range ix.updatedOrder[start:] {
+		changed = append(changed, ix.items[ordinal])
+	}
 	return changed
 }
 
@@ -86,33 +84,16 @@ func (ix *Index) Changes(since int64) []model.Item {
 //
 // 缺失字段越多越靠前；缺失数量相同时按名称、ID 升序。
 func (ix *Index) Incomplete(limit int) []model.Item {
-	type incompleteItem struct {
-		item    model.Item
-		missing int
+	if ix == nil || len(ix.incompleteOrder) == 0 {
+		return []model.Item{}
 	}
-	entries := make([]incompleteItem, 0)
-	for position := range ix.items {
-		missing := len(model.MissingFields(ix.items[position]))
-		if missing == 0 {
-			continue
-		}
-		entries = append(entries, incompleteItem{item: ix.items[position], missing: missing})
+	n := len(ix.incompleteOrder)
+	if limit > 0 && limit < n {
+		n = limit
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].missing != entries[j].missing {
-			return entries[i].missing > entries[j].missing
-		}
-		if entries[i].item.Name != entries[j].item.Name {
-			return entries[i].item.Name < entries[j].item.Name
-		}
-		return entries[i].item.ID < entries[j].item.ID
-	})
-	if limit > 0 && len(entries) > limit {
-		entries = entries[:limit]
-	}
-	items := make([]model.Item, 0, len(entries))
-	for _, entry := range entries {
-		items = append(items, entry.item)
+	items := make([]model.Item, 0, n)
+	for _, ordinal := range ix.incompleteOrder[:n] {
+		items = append(items, ix.items[ordinal])
 	}
 	return items
 }

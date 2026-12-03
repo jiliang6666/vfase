@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -206,5 +207,90 @@ func TestScanWithoutNFO(t *testing.T) {
 	}
 	if len(model.MissingFields(snapshot.Items[0])) == 0 {
 		t.Errorf("placeholder item should be incomplete")
+	}
+}
+
+func TestScanConcurrentWalkAndBatchedUpsert(t *testing.T) {
+	dir, store := setup(t)
+	root := filepath.Join(dir, "media")
+	if err := os.MkdirAll(filepath.Join(root, ".hidden-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".hidden-dir", "ignored.mkv"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".hidden.mkv"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "root-movie.mkv"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const wantTotal = 106
+	for i := 0; i < 105; i++ {
+		sub := filepath.Join(root, fmt.Sprintf("bucket-%d", i%6), fmt.Sprintf("ITEM-%03d", i))
+		if err := os.MkdirAll(filepath.Join(sub, ".vfast-tmp-x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("ITEM-%03d.mp4", i)), []byte("v"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := os.WriteFile(filepath.Join(sub, "ITEM-000.srt"), []byte("1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writePNG(t, filepath.Join(sub, "poster.png"))
+			if err := os.WriteFile(filepath.Join(sub, "movie.nfo"), []byte(sampleNFO), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	sc := New(store, "nfo", 4, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	result, err := sc.ScanLibrary(context.Background(), Library{ID: "batch", Roots: []string{root}}, nil)
+	if err != nil {
+		t.Fatalf("concurrent batched scan: %v", err)
+	}
+	if result.Stats.Added != wantTotal || result.Items != wantTotal {
+		t.Fatalf("scan stats = %+v, items=%d, want %d", result.Stats, result.Items, wantTotal)
+	}
+	snapshot, err := store.LoadSnapshot(context.Background())
+	if err != nil || len(snapshot.Items) != wantTotal {
+		t.Fatalf("snapshot count = %d, err=%v", len(snapshot.Items), err)
+	}
+
+	seqRes, err := walkRoot(context.Background(), root, 1)
+	if err != nil || len(seqRes.media) != 106 {
+		t.Fatalf("sequential walkRoot = %d, err=%v", len(seqRes.media), err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := walkRoot(canceled, root, 4); err == nil {
+		t.Fatal("canceled walkRoot should fail")
+	}
+	if _, err := walkRoot(canceled, root, 1); err == nil {
+		t.Fatal("canceled sequential walkRoot should fail")
+	}
+	// Trigger workers=1 sequential subtree failure branch with pre-canceled context inside walkSubTree.
+	singleDirRoot := filepath.Join(dir, "single")
+	_ = os.MkdirAll(filepath.Join(singleDirRoot, "sub"), 0o755)
+	if err := walkSubTree(canceled, singleDirRoot, newWalkResult()); err == nil {
+		t.Fatal("canceled walkSubTree should fail")
+	}
+	fileAsRoot := filepath.Join(dir, "not-dir")
+	_ = os.WriteFile(fileAsRoot, []byte("x"), 0o644)
+	if _, err := walkRoot(context.Background(), fileAsRoot, 4); err == nil {
+		t.Fatal("non-dir root should fail")
+	}
+	if os.Geteuid() != 0 {
+		permRoot := filepath.Join(dir, "perm")
+		unreadable := filepath.Join(permRoot, "locked")
+		_ = os.MkdirAll(unreadable, 0o755)
+		_ = os.WriteFile(filepath.Join(unreadable, "x.mkv"), []byte("x"), 0o644)
+		if err := os.Chmod(unreadable, 0); err == nil {
+			defer os.Chmod(unreadable, 0o755)
+			if res, err := walkRoot(context.Background(), permRoot, 4); err != nil || len(res.media) != 0 {
+				t.Fatalf("unreadable subdir should be skipped: %+v, err=%v", res, err)
+			}
+		}
 	}
 }

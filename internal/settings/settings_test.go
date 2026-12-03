@@ -59,12 +59,28 @@ func TestSettingsValidation(t *testing.T) {
 		func(value *Settings) { value.Schedules.Scan.Mode = "cron" },
 		func(value *Settings) { value.Schedules.Scan.DailyTime = "25:00" },
 		func(value *Settings) { value.Schedules.Analysis = Schedule{Mode: "interval", IntervalMinutes: 4} },
+		func(value *Settings) { value.Playback.HWAccel = "nvenc" },
+		func(value *Settings) { value.Playback.SegmentSeconds = 0 },
+		func(value *Settings) { value.Playback.IdleTimeoutSeconds = 5 },
+		func(value *Settings) { value.Playback.Max4K = 0 },
+		func(value *Settings) { value.Playback.MaxRemux = 99 },
 	} {
 		value := Default(config.Default().Analysis)
 		mutate(&value)
 		if err := value.Validate(); err == nil {
 			t.Fatalf("accepted invalid settings: %+v", value)
 		}
+	}
+	partial := Default(config.Default().Analysis)
+	partial.Playback = Playback{}
+	partial.ApplyPlaybackDefaults()
+	if err := partial.Validate(); err != nil || partial.Playback != DefaultPlayback() {
+		t.Fatalf("ApplyPlaybackDefaults failed: %+v %v", partial.Playback, err)
+	}
+	partial.Playback = Playback{SegmentSeconds: 3, IdleTimeoutSeconds: 30, Max4K: 1, Max1080p: 2, Max720p: 3, MaxRemux: 4}
+	partial.ApplyPlaybackDefaults()
+	if partial.Playback.HWAccel != "auto" || partial.Playback.HardwareDevice != "/dev/dri/renderD128" {
+		t.Fatalf("partial playback defaults = %+v", partial.Playback)
 	}
 }
 

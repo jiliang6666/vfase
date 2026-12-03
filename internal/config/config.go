@@ -18,6 +18,8 @@ type Config struct {
 	Listen string `json:"listen"`
 	// DataDir 存放 catalog.db、users.db、缩略图与备份，必须是本地卷。
 	DataDir string `json:"data_dir"`
+	// TranscodeDir 可选覆盖 HLS 分片与字幕转码缓存工作目录（如 tmpfs）；为空时使用 <DataDir>/transcode。
+	TranscodeDir string `json:"transcode_dir,omitempty"`
 	// ScanOnStart 为 true 时启动后异步扫描所有启用的库。
 	ScanOnStart bool `json:"scan_on_start"`
 	// Tokens 是只读与管理员凭据。
@@ -121,6 +123,14 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+// ResolvedTranscodeDir 返回转码工作目录，未配置时回退到 DataDir/transcode。
+func (c Config) ResolvedTranscodeDir() string {
+	if trimmed := strings.TrimSpace(c.TranscodeDir); trimmed != "" {
+		return filepath.Clean(trimmed)
+	}
+	return filepath.Join(c.DataDir, "transcode")
+}
+
 // applyDefaults 补齐空字段与非法并发/尺寸值；不访问磁盘。
 func (c *Config) applyDefaults() {
 	if c.Listen == "" {
@@ -176,6 +186,9 @@ func (c Config) Validate() error {
 		if format != "nfo" && format != "json" {
 			return fmt.Errorf("sidecar.emit 只能包含 nfo/json，收到 %q", format)
 		}
+	}
+	if strings.ContainsRune(c.TranscodeDir, 0) {
+		return errors.New("transcode_dir 不能包含空字节")
 	}
 	if err := ValidateLibraries(c.Libraries); err != nil {
 		return err

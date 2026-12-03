@@ -111,24 +111,56 @@ type Image struct {
 
 // MediaSource 是条目的一个媒体文件（多版本场景下同一条目可有多个源）。
 type MediaSource struct {
-	ID        string `json:"id"`
-	ItemID    string `json:"item_id"`
-	Name      string `json:"name,omitempty"`
-	Container string `json:"container,omitempty"`
-	Size      int64  `json:"size,omitempty"`
-	Path      string `json:"path"`
+	ID        string        `json:"id"`
+	ItemID    string        `json:"item_id"`
+	Name      string        `json:"name,omitempty"`
+	Container string        `json:"container,omitempty"`
+	Size      int64         `json:"size,omitempty"`
+	Bitrate   int64         `json:"bitrate,omitempty"`
+	Path      string        `json:"path"`
+	Streams   []MediaStream `json:"media_streams,omitempty"`
+}
+
+// MediaStream 描述媒体源中的视频、音频或字幕轨道。
+type MediaStream struct {
+	ItemID           string  `json:"item_id,omitempty"`
+	SourceID         string  `json:"source_id,omitempty"`
+	Index            int     `json:"index"`
+	Type             string  `json:"type"`
+	Codec            string  `json:"codec,omitempty"`
+	Language         string  `json:"language,omitempty"`
+	DisplayTitle     string  `json:"display_title,omitempty"`
+	Width            int     `json:"width,omitempty"`
+	Height           int     `json:"height,omitempty"`
+	Channels         int     `json:"channels,omitempty"`
+	Bitrate          int64   `json:"bitrate,omitempty"`
+	AverageFrameRate float64 `json:"average_frame_rate,omitempty"`
+	RealFrameRate    float64 `json:"real_frame_rate,omitempty"`
+	ExternalPath     string  `json:"external_path,omitempty"`
+	IsExternal       bool    `json:"is_external,omitempty"`
+	IsDefault        bool    `json:"is_default,omitempty"`
 }
 
 // UserData 是用户的可持久化数据，存放在 users.db，与派生数据分离。
 type UserData struct {
-	UserID                string `json:"user_id"`
-	ItemID                string `json:"item_id"`
-	PlaybackPositionTicks int64  `json:"playback_position_ticks,omitempty"`
-	PlayCount             int    `json:"play_count,omitempty"`
-	Played                bool   `json:"played,omitempty"`
-	IsFavorite            bool   `json:"is_favorite,omitempty"`
-	LastPlayedDate        string `json:"last_played_date,omitempty"`
-	UpdatedAt             int64  `json:"updated_at"`
+	UserID                string   `json:"user_id"`
+	ItemID                string   `json:"item_id"`
+	PlaybackPositionTicks int64    `json:"playback_position_ticks,omitempty"`
+	WatchedMilliseconds   int64    `json:"watched_milliseconds"`
+	PlayCount             int      `json:"play_count,omitempty"`
+	Played                bool     `json:"played,omitempty"`
+	IsFavorite            bool     `json:"is_favorite,omitempty"`
+	Rating                *float64 `json:"rating,omitempty"`
+	LastPlayedDate        string   `json:"last_played_date,omitempty"`
+	UpdatedAt             int64    `json:"updated_at"`
+}
+
+// Recommendation 标识一次推荐结果中的候选条目。
+type Recommendation struct {
+	ID           string `json:"id"`
+	SourceItemID string `json:"source_item_id"`
+	ItemID       string `json:"item_id"`
+	Rank         int    `json:"rank"`
 }
 
 // MissingFields 列出条目缺失的元数据字段，供 scrape 领取待补刮任务。

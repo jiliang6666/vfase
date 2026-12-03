@@ -11,6 +11,7 @@ import (
 
 	"vfast/internal/index"
 	"vfast/internal/model"
+	"vfast/internal/transcode"
 	"vfast/internal/userstore"
 )
 
@@ -38,16 +39,22 @@ type jellyfinStudio struct {
 }
 
 type jellyfinMediaStream struct {
-	Index            int     `json:"Index"`
-	Type             string  `json:"Type"`
-	Codec            string  `json:"Codec,omitempty"`
-	Language         string  `json:"Language,omitempty"`
-	DisplayTitle     string  `json:"DisplayTitle,omitempty"`
-	Width            int     `json:"Width,omitempty"`
-	Height           int     `json:"Height,omitempty"`
-	Channels         int     `json:"Channels,omitempty"`
-	AverageFrameRate float64 `json:"AverageFrameRate,omitempty"`
-	RealFrameRate    float64 `json:"RealFrameRate,omitempty"`
+	Index                  int     `json:"Index"`
+	Type                   string  `json:"Type"`
+	Codec                  string  `json:"Codec,omitempty"`
+	Language               string  `json:"Language,omitempty"`
+	DisplayTitle           string  `json:"DisplayTitle,omitempty"`
+	Width                  int     `json:"Width,omitempty"`
+	Height                 int     `json:"Height,omitempty"`
+	Channels               int     `json:"Channels,omitempty"`
+	Bitrate                int64   `json:"BitRate,omitempty"`
+	AverageFrameRate       float64 `json:"AverageFrameRate,omitempty"`
+	RealFrameRate          float64 `json:"RealFrameRate,omitempty"`
+	IsExternal             bool    `json:"IsExternal,omitempty"`
+	IsDefault              bool    `json:"IsDefault,omitempty"`
+	SupportsExternalStream bool    `json:"SupportsExternalStream,omitempty"`
+	DeliveryMethod         string  `json:"DeliveryMethod,omitempty"`
+	DeliveryURL            string  `json:"DeliveryUrl,omitempty"`
 }
 
 type jellyfinMediaSource struct {
@@ -103,10 +110,12 @@ type jellyfinItemPage struct {
 }
 
 type jellyfinUser struct {
-	ID          string `json:"Id"`
-	Name        string `json:"Name"`
-	IsDisabled  bool   `json:"IsDisabled,omitempty"`
-	HasPassword bool   `json:"HasPassword"`
+	ID               string `json:"Id"`
+	Name             string `json:"Name"`
+	IsDisabled       bool   `json:"IsDisabled,omitempty"`
+	HasPassword      bool   `json:"HasPassword"`
+	LastLoginDate    string `json:"LastLoginDate,omitempty"`
+	LastActivityDate string `json:"LastActivityDate,omitempty"`
 }
 
 type jellyfinSession struct {
@@ -218,6 +227,9 @@ func (s *Server) jellyfinItem(item model.Item, userID string, userData map[strin
 		out.UserData = &data
 	}
 	out.MediaSources = s.jellyfinSources(item)
+	if len(out.MediaSources) > 0 {
+		out.MediaStreams = out.MediaSources[0].MediaStreams
+	}
 	return out
 }
 
@@ -246,21 +258,64 @@ func (s *Server) jellyfinSources(item model.Item) []jellyfinMediaSource {
 			Container: item.Container, Size: item.SizeBytes, Path: item.Path,
 		}}
 	}
+	canTranscode := s.transcoder != nil && s.transcoder.Status().Capabilities.Available
 	out := make([]jellyfinMediaSource, 0, len(sources))
 	for _, source := range sources {
 		container := source.Container
 		if container == "" {
 			container = strings.TrimPrefix(filepath.Ext(source.Path), ".")
 		}
+		streams, defaultAudio, defaultSub := jellyfinMediaStreams(item.ID, source)
 		out = append(out, jellyfinMediaSource{
 			ID: source.ID, Name: source.Name, Container: container,
-			RunTimeTicks: item.RuntimeTicks, Size: source.Size,
+			RunTimeTicks: item.RuntimeTicks, Size: source.Size, Bitrate: source.Bitrate,
 			SupportsDirectPlay: source.Path != "", SupportsDirectStream: source.Path != "",
-			SupportsTranscoding: false, DefaultAudioStreamIndex: -1,
-			DefaultSubtitleStreamIndex: -1, Path: source.Path,
+			SupportsTranscoding:        canTranscode && source.Path != "",
+			DefaultAudioStreamIndex:    defaultAudio,
+			DefaultSubtitleStreamIndex: defaultSub,
+			MediaStreams:               streams,
+			Path:                       source.Path,
 		})
 	}
 	return out
+}
+
+func jellyfinMediaStreams(itemID string, source model.MediaSource) ([]jellyfinMediaStream, int, int) {
+	defaultAudio, _ := transcode.ResolveAudioStreamIndex(source.Streams, -1)
+	defaultSub := -1
+	if len(source.Streams) == 0 {
+		return nil, defaultAudio, defaultSub
+	}
+	out := make([]jellyfinMediaStream, 0, len(source.Streams))
+	for _, stream := range source.Streams {
+		entry := jellyfinMediaStream{
+			Index:            stream.Index,
+			Type:             stream.Type,
+			Codec:            stream.Codec,
+			Language:         stream.Language,
+			DisplayTitle:     stream.DisplayTitle,
+			Width:            stream.Width,
+			Height:           stream.Height,
+			Channels:         stream.Channels,
+			Bitrate:          stream.Bitrate,
+			AverageFrameRate: stream.AverageFrameRate,
+			RealFrameRate:    stream.RealFrameRate,
+			IsExternal:       stream.IsExternal,
+			IsDefault:        stream.IsDefault,
+		}
+		if strings.EqualFold(stream.Type, "Subtitle") {
+			if format := transcode.SubtitleFormat(stream); format != "" {
+				entry.SupportsExternalStream = true
+				entry.DeliveryMethod = "External"
+				entry.DeliveryURL = jellyfinSubtitleURL(itemID, source.ID, stream.Index, "Stream."+format)
+			}
+			if defaultSub == -1 && stream.IsDefault {
+				defaultSub = stream.Index
+			}
+		}
+		out = append(out, entry)
+	}
+	return out, defaultAudio, defaultSub
 }
 
 func cloneStringMap(values map[string]string) map[string]string {

@@ -10,6 +10,8 @@ type SimilarityWeights struct {
 	Cast         float64 `json:"cast"`
 	SeriesStudio float64 `json:"series_studio"`
 	Quality      float64 `json:"quality"`
+	Rating       float64 `json:"rating"`
+	Feedback     float64 `json:"feedback"`
 }
 
 // DefaultSimilarityWeights 返回内容优先的默认权重。
@@ -37,6 +39,8 @@ func (w SimilarityWeights) Normalized() SimilarityWeights {
 		&w.Cast,
 		&w.SeriesStudio,
 		&w.Quality,
+		&w.Rating,
+		&w.Feedback,
 	}
 	sum := 0.0
 	for _, value := range values {

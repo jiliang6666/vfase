@@ -3,6 +3,8 @@ package tokenstore
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -10,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +44,10 @@ var (
 	ErrInvalidName = errors.New("token name must be 1-64 characters")
 	// ErrInvalidRole 表示令牌权限不属于 read/write/admin。
 	ErrInvalidRole = errors.New("token role must be read, write or admin")
+	// ErrRevoked 表示令牌已经吊销，不能再复制明文。
+	ErrRevoked = errors.New("token revoked")
+	// ErrSecretUnavailable 表示旧令牌只保存了哈希，无法恢复明文。
+	ErrSecretUnavailable = errors.New("token secret unavailable")
 )
 
 const schemaMigrationsSQL = `
@@ -55,6 +62,7 @@ const authTokensTableDefinition = `(
   name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('read', 'write', 'admin')),
   token_hash TEXT NOT NULL UNIQUE,
+	secret TEXT NOT NULL DEFAULT '',
   token_prefix TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   revoked_at INTEGER
@@ -85,6 +93,8 @@ type Token struct {
 	Name      string `json:"name"`
 	Role      string `json:"role"`
 	Prefix    string `json:"token_prefix"`
+	Secret    string `json:"-"`
+	CanCopy   bool   `json:"can_copy"`
 	CreatedAt int64  `json:"created_at"`
 	RevokedAt int64  `json:"revoked_at,omitempty"`
 }
@@ -99,10 +109,11 @@ type Issued struct {
 //
 // active 保存未吊销令牌的哈希到权限映射，让每次 API 认证只需内存查找。
 type Store struct {
-	db      *sql.DB
-	writeMu sync.Mutex
-	mu      sync.RWMutex
-	active  map[string]string
+	db        *sql.DB
+	writeMu   sync.Mutex
+	mu        sync.RWMutex
+	active    map[string]string
+	secretKey []byte
 }
 
 // Open 打开（必要时创建）users.db。
@@ -110,7 +121,11 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create users dir: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", path)
+	secretKey, err := loadSecretKey(filepath.Join(filepath.Dir(path), ".token-key"))
+	if err != nil {
+		return nil, fmt.Errorf("load token key: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=cache_size(-4096)&_pragma=temp_store(MEMORY)&_pragma=synchronous(NORMAL)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open users: %w", err)
@@ -121,7 +136,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping users: %w", err)
 	}
-	return &Store{db: db, active: make(map[string]string)}, nil
+	return &Store{db: db, active: make(map[string]string), secretKey: secretKey}, nil
 }
 
 // Close 关闭底层连接。
@@ -154,6 +169,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate tokens v2: %w", err)
 		}
 	}
+	columns, err := authTokenColumns(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("inspect token columns: %w", err)
+	}
+	if tableSQL != "" && !columns["secret"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE auth_tokens ADD COLUMN secret TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("migrate token secrets: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, authTokensIndexSQL); err != nil {
 		return fmt.Errorf("migrate token indexes: %w", err)
 	}
@@ -177,6 +201,30 @@ SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'auth_tokens'
 ), '')`).
 		Scan(&tableSQL)
 	return tableSQL, err
+}
+
+func authTokenColumns(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(auth_tokens)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			dataType   string
+			notNull    int
+			defaultV   any
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultV, &primaryKey); err != nil {
+			return nil, err
+		}
+		columns[strings.ToLower(name)] = true
+	}
+	return columns, rows.Err()
 }
 
 func isLegacyAuthTokensSchema(tableSQL string) bool {
@@ -227,7 +275,8 @@ func (s *Store) Authenticate(token string) (string, bool) {
 // List 返回全部令牌元数据，包括已吊销记录。
 func (s *Store) List(ctx context.Context) ([]Token, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, role, token_prefix, created_at, COALESCE(revoked_at, 0)
+SELECT id, name, role, token_prefix, CASE WHEN secret <> '' THEN 1 ELSE 0 END,
+       created_at, COALESCE(revoked_at, 0)
 FROM auth_tokens
 ORDER BY created_at DESC, id`)
 	if err != nil {
@@ -237,9 +286,11 @@ ORDER BY created_at DESC, id`)
 	items := make([]Token, 0)
 	for rows.Next() {
 		var item Token
-		if err := rows.Scan(&item.ID, &item.Name, &item.Role, &item.Prefix, &item.CreatedAt, &item.RevokedAt); err != nil {
+		var canCopy int
+		if err := rows.Scan(&item.ID, &item.Name, &item.Role, &item.Prefix, &canCopy, &item.CreatedAt, &item.RevokedAt); err != nil {
 			return nil, fmt.Errorf("scan token list: %w", err)
 		}
+		item.CanCopy = canCopy != 0
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -264,20 +315,27 @@ func (s *Store) Create(ctx context.Context, name, role string) (Issued, error) {
 		ID:        id,
 		Name:      name,
 		Role:      role,
+		Secret:    secret,
 		Prefix:    preview(secret),
+		CanCopy:   true,
 		CreatedAt: now,
+	}
+	encrypted, err := s.encryptSecret(secret)
+	if err != nil {
+		return Issued{}, err
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if _, err := s.db.ExecContext(ctx, `
-INSERT INTO auth_tokens(id, name, role, token_hash, token_prefix, created_at)
-VALUES(?,?,?,?,?,?)`,
-		item.ID, item.Name, item.Role, hashToken(secret), item.Prefix, item.CreatedAt); err != nil {
+INSERT INTO auth_tokens(id, name, role, token_hash, secret, token_prefix, created_at)
+VALUES(?,?,?,?,?,?,?)`,
+		item.ID, item.Name, item.Role, hashToken(secret), encrypted, item.Prefix, item.CreatedAt); err != nil {
 		return Issued{}, fmt.Errorf("insert token: %w", err)
 	}
 	if err := s.Load(ctx); err != nil {
 		return Issued{}, err
 	}
+	item.Secret = ""
 	return Issued{Token: item, Secret: secret}, nil
 }
 
@@ -286,10 +344,12 @@ func (s *Store) Revoke(ctx context.Context, id string) (Token, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var item Token
+	var canCopy int
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, name, role, token_prefix, created_at, COALESCE(revoked_at, 0)
+SELECT id, name, role, token_prefix, CASE WHEN secret <> '' THEN 1 ELSE 0 END,
+       created_at, COALESCE(revoked_at, 0)
 FROM auth_tokens WHERE id = ?`, id).
-		Scan(&item.ID, &item.Name, &item.Role, &item.Prefix, &item.CreatedAt, &item.RevokedAt)
+		Scan(&item.ID, &item.Name, &item.Role, &item.Prefix, &canCopy, &item.CreatedAt, &item.RevokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Token{}, ErrNotFound
 	}
@@ -300,6 +360,7 @@ FROM auth_tokens WHERE id = ?`, id).
 	if item.RevokedAt == 0 {
 		item.RevokedAt = now
 	}
+	item.CanCopy = canCopy != 0
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE auth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`,
 		now, id); err != nil {
@@ -309,6 +370,115 @@ FROM auth_tokens WHERE id = ?`, id).
 		return Token{}, err
 	}
 	return item, nil
+}
+
+// Secret returns the copyable plaintext for an active token. New rows are
+// encrypted with a local 0600 key; legacy hash-only rows cannot be recovered.
+func (s *Store) Secret(ctx context.Context, id string) (string, error) {
+	var (
+		stored    string
+		revokedAt sql.NullInt64
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT secret, revoked_at FROM auth_tokens WHERE id = ?`, id).
+		Scan(&stored, &revokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("read token secret: %w", err)
+	}
+	if revokedAt.Valid {
+		return "", ErrRevoked
+	}
+	if strings.TrimSpace(stored) == "" {
+		return "", ErrSecretUnavailable
+	}
+	secret, err := s.decryptSecret(stored)
+	if err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+func loadSecretKey(path string) ([]byte, error) {
+	key, err := os.ReadFile(path)
+	if err == nil {
+		if len(key) != 32 {
+			return nil, errors.New("token key must contain exactly 32 bytes")
+		}
+		return key, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	key = make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return loadSecretKey(path)
+		}
+		return nil, err
+	}
+	if _, err := file.Write(key); err != nil {
+		file.Close()
+		return nil, err
+	}
+	if err := file.Close(); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func (s *Store) encryptSecret(secret string) (string, error) {
+	block, err := aes.NewCipher(s.secretKey)
+	if err != nil {
+		return "", fmt.Errorf("create token cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("create token GCM: %w", err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", fmt.Errorf("generate token nonce: %w", err)
+	}
+	payload := gcm.Seal(nil, nonce, []byte(secret), nil)
+	return "enc:v1:" + base64.RawURLEncoding.EncodeToString(append(nonce, payload...)), nil
+}
+
+func (s *Store) decryptSecret(stored string) (string, error) {
+	if !strings.HasPrefix(stored, "enc:v1:") {
+		// Version 2 initially stored plaintext. Keep it readable so upgrades do
+		// not strand tokens created before encryption was added.
+		if strings.HasPrefix(stored, tokenPrefix) {
+			return stored, nil
+		}
+		return "", ErrSecretUnavailable
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(stored, "enc:v1:"))
+	if err != nil {
+		return "", ErrSecretUnavailable
+	}
+	block, err := aes.NewCipher(s.secretKey)
+	if err != nil {
+		return "", fmt.Errorf("create token cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("create token GCM: %w", err)
+	}
+	if len(raw) < gcm.NonceSize() {
+		return "", ErrSecretUnavailable
+	}
+	secret, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
+	if err != nil {
+		return "", ErrSecretUnavailable
+	}
+	return string(secret), nil
 }
 
 func hashToken(token string) string {

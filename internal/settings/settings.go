@@ -17,6 +17,33 @@ type Settings struct {
 	Analysis   Analysis                `json:"analysis"`
 	Similarity index.SimilarityWeights `json:"similarity"`
 	Schedules  Schedules               `json:"schedules"`
+	Playback   Playback                `json:"playback"`
+}
+
+type Playback struct {
+	HWAccel            string `json:"hw_accel"`
+	HardwareDevice     string `json:"hardware_device"`
+	SegmentSeconds     int    `json:"segment_seconds"`
+	IdleTimeoutSeconds int    `json:"idle_timeout_seconds"`
+	Max4K              int    `json:"max_4k"`
+	Max1080p           int    `json:"max_1080p"`
+	Max720p            int    `json:"max_720p"`
+	MaxRemux           int    `json:"max_remux"`
+	AllowAV1Transcode  bool   `json:"allow_av1_transcode"`
+}
+
+func DefaultPlayback() Playback {
+	return Playback{
+		HWAccel:            "auto",
+		HardwareDevice:     "/dev/dri/renderD128",
+		SegmentSeconds:     2,
+		IdleTimeoutSeconds: 60,
+		Max4K:              1,
+		Max1080p:           2,
+		Max720p:            3,
+		MaxRemux:           4,
+		AllowAV1Transcode:  false,
+	}
 }
 
 type Analysis struct {
@@ -58,6 +85,22 @@ func Default(cfg config.Analysis) Settings {
 			Scan:     Schedule{Mode: "daily", IntervalMinutes: 1440, DailyTime: "03:00"},
 			Analysis: Schedule{Mode: "daily", IntervalMinutes: 1440, DailyTime: "04:00"},
 		},
+		Playback: DefaultPlayback(),
+	}
+}
+
+// ApplyPlaybackDefaults fills missing playback fields when an older client omits playback.
+func (s *Settings) ApplyPlaybackDefaults() {
+	def := DefaultPlayback()
+	if s.Playback == (Playback{}) {
+		s.Playback = def
+		return
+	}
+	if s.Playback.HWAccel == "" {
+		s.Playback.HWAccel = def.HWAccel
+	}
+	if s.Playback.HardwareDevice == "" {
+		s.Playback.HardwareDevice = def.HardwareDevice
 	}
 }
 
@@ -85,7 +128,8 @@ func (s Settings) Validate() error {
 		}
 	}
 	weights := s.Similarity
-	for _, weight := range []float64{weights.Visual, weights.Rhythm, weights.Audio, weights.Tag, weights.Genre, weights.Cast, weights.SeriesStudio, weights.Quality} {
+	for _, weight := range []float64{weights.Visual, weights.Rhythm, weights.Audio, weights.Tag, weights.Genre,
+		weights.Cast, weights.SeriesStudio, weights.Quality, weights.Rating, weights.Feedback} {
 		if math.IsNaN(weight) || weight < 0 || weight > 1 {
 			return errors.New("相似度权重必须在 0 到 1 之间")
 		}
@@ -98,6 +142,30 @@ func (s Settings) Validate() error {
 	}
 	if err := s.Schedules.Analysis.validate(); err != nil {
 		return fmt.Errorf("补跑视频分析：%w", err)
+	}
+	return s.Playback.validate()
+}
+
+func (p Playback) validate() error {
+	switch p.HWAccel {
+	case "auto", "qsv", "vaapi", "software":
+	default:
+		return errors.New("playback.hw_accel 必须是 auto、qsv、vaapi 或 software")
+	}
+	for _, field := range []struct {
+		name                    string
+		value, minimum, maximum int
+	}{
+		{"playback.segment_seconds", p.SegmentSeconds, 1, 10},
+		{"playback.idle_timeout_seconds", p.IdleTimeoutSeconds, 15, 600},
+		{"playback.max_4k", p.Max4K, 1, 4},
+		{"playback.max_1080p", p.Max1080p, 1, 8},
+		{"playback.max_720p", p.Max720p, 1, 16},
+		{"playback.max_remux", p.MaxRemux, 1, 16},
+	} {
+		if field.value < field.minimum || field.value > field.maximum {
+			return fmt.Errorf("%s 必须在 %d 到 %d 之间", field.name, field.minimum, field.maximum)
+		}
 	}
 	return nil
 }

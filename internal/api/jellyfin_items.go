@@ -3,10 +3,9 @@ package api
 import (
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 
+	"vfast/internal/index"
 	"vfast/internal/model"
 	"vfast/internal/userstore"
 )
@@ -23,7 +22,6 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 	if hasUser {
 		userID = user.ID
 	}
-	userData, _ := s.jellyfinUserDataMap(r, userID)
 	includeTypes := splitCSV(query.Get("IncludeItemTypes"))
 	ids := splitCSV(query.Get("Ids"))
 	idsSet := make(map[string]struct{}, len(ids))
@@ -64,83 +62,151 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 	search := strings.ToLower(strings.TrimSpace(query.Get("SearchTerm")))
 	includePeople := len(includeTypes) == 0 || containsFold(includeTypes, "Person")
 	includeItems := len(includeTypes) == 0 || !onlyPeople(includeTypes)
-	items := make([]jellyfinItem, 0)
+	itemCandidates := make([]model.Item, 0)
 	if includeItems {
-		for _, item := range ix.AllItems() {
-			if len(includeTypes) > 0 && !containsFold(includeTypes, item.Type) && !containsFold(includeTypes, "Video") {
-				continue
+		itemQuery := index.Query{Genres: genres, Tags: tags, Studios: studioNames}
+		yearsUseIndex := len(years) > 0
+		for _, year := range years {
+			if year <= 0 {
+				yearsUseIndex = false
+				break
 			}
-			if len(idsSet) > 0 {
-				if _, ok := idsSet[item.ID]; !ok {
-					continue
-				}
-			}
+		}
+		if yearsUseIndex {
+			itemQuery.Years = years
+		}
+		if parent != "" {
+			itemQuery.LibraryIDs = []string{parent}
+		}
+		if types := jellyfinItemQueryTypes(includeTypes); len(types) > 0 {
+			itemQuery.Types = types
+		}
+		matchesIndexFilters := func(item model.Item) bool {
 			if parent != "" && item.LibraryID != parent {
-				continue
+				return false
 			}
-			if search != "" && !matchesSearch(item, search) {
-				continue
+			if len(includeTypes) > 0 && !containsFold(includeTypes, item.Type) && !containsFold(includeTypes, "Video") {
+				return false
 			}
 			if len(genres) > 0 && !containsAny(item.Genres, genres) {
-				continue
+				return false
 			}
 			if len(tags) > 0 && !containsAny(item.Tags, tags) {
-				continue
+				return false
 			}
 			if len(studioNames) > 0 && !containsAny(item.Studios, studioNames) {
-				continue
+				return false
 			}
 			if len(years) > 0 && !containsInt(years, item.ProductionYear) {
-				continue
+				return false
+			}
+			return true
+		}
+		collectItem := func(item model.Item) {
+			if !matchesIndexFilters(item) {
+				return
 			}
 			if minimumRating > 0 && item.CommunityRating < minimumRating {
-				continue
+				return
 			}
 			if hasOverviewSet && (strings.TrimSpace(item.Overview) != "") != hasOverview {
-				continue
+				return
 			}
 			if hasSubtitlesSet && hasLocalSubtitle(item) != hasSubtitles {
-				continue
+				return
 			}
 			if !matchesPeople(item, personIDs, personName, personTypes) {
-				continue
+				return
 			}
-			if hasPlayedSet || hasFavoriteSet {
-				data := userData[item.ID]
-				if hasPlayedSet && data.Played != isPlayed {
-					continue
-				}
-				if hasFavoriteSet && data.IsFavorite != isFavorite {
-					continue
+			if search != "" && !matchesSearch(item, search) {
+				return
+			}
+			itemCandidates = append(itemCandidates, item)
+		}
+		if len(idsSet) > 0 {
+			for id := range idsSet {
+				if item, ok := ix.Item(id); ok {
+					collectItem(item)
 				}
 			}
-			items = append(items, s.jellyfinItem(item, userID, userData))
+		} else {
+			ix.ForEachMatch(itemQuery, func(item *model.Item) bool {
+				collectItem(*item)
+				return true
+			})
 		}
 	}
+	personCandidates := make([]model.Person, 0)
 	if includePeople && (len(includeTypes) == 0 || containsFold(includeTypes, "Person")) {
-		for _, person := range ix.AllPeople() {
-			if len(idsSet) > 0 {
-				if _, ok := idsSet[person.ID]; !ok {
-					continue
-				}
-			}
+		collectPerson := func(person model.Person) {
 			if search != "" && !strings.Contains(strings.ToLower(person.Name+" "+person.OriginalName), search) {
-				continue
+				return
 			}
 			if parent != "" && !s.personInLibrary(ix, person.ID, parent) {
-				continue
+				return
 			}
 			if personName != "" && !strings.EqualFold(person.Name, personName) {
-				continue
+				return
 			}
-			if hasFavoriteSet {
-				data := userData[person.ID]
-				if data.IsFavorite != isFavorite {
-					continue
+			personCandidates = append(personCandidates, person)
+		}
+		if len(idsSet) > 0 {
+			for id := range idsSet {
+				if person, ok := ix.Person(id); ok {
+					collectPerson(person)
 				}
 			}
-			items = append(items, s.jellyfinPersonItem(person, userID, userData))
+		} else {
+			ix.ForEachPerson(func(person *model.Person) bool {
+				collectPerson(*person)
+				return true
+			})
 		}
+	}
+
+	needsUserData := hasPlayedSet || hasFavoriteSet || jellyfinSortUsesUserData(query.Get("SortBy"))
+	var userData map[string]model.UserData
+	if needsUserData && userID != "" && s.users != nil {
+		candidateIDs := make([]string, 0, len(itemCandidates)+len(personCandidates))
+		for _, item := range itemCandidates {
+			candidateIDs = append(candidateIDs, item.ID)
+		}
+		for _, person := range personCandidates {
+			candidateIDs = append(candidateIDs, person.ID)
+		}
+		userData, _ = s.users.UserDataByItemIDs(r.Context(), userID, candidateIDs)
+	}
+	if hasPlayedSet || hasFavoriteSet {
+		filtered := itemCandidates[:0]
+		for _, item := range itemCandidates {
+			data := userData[item.ID]
+			if hasPlayedSet && data.Played != isPlayed {
+				continue
+			}
+			if hasFavoriteSet && data.IsFavorite != isFavorite {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		itemCandidates = filtered
+	}
+	if hasFavoriteSet {
+		filtered := personCandidates[:0]
+		for _, person := range personCandidates {
+			if userData[person.ID].IsFavorite != isFavorite {
+				continue
+			}
+			filtered = append(filtered, person)
+		}
+		personCandidates = filtered
+	}
+
+	items := make([]jellyfinItem, 0, len(itemCandidates)+len(personCandidates))
+	for _, item := range itemCandidates {
+		items = append(items, s.jellyfinItem(item, "", nil))
+	}
+	for _, person := range personCandidates {
+		items = append(items, s.jellyfinPersonItem(person, "", nil))
 	}
 	sortJellyfinItems(items, query.Get("SortBy"), query.Get("SortOrder"), userData)
 	start := queryInt(r, "StartIndex", 0)
@@ -150,11 +216,52 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		start = 0
 	}
 	page, total := paginate(items, start, limit)
+	if userID != "" {
+		if userData == nil {
+			pageIDs := make([]string, 0, len(page))
+			for _, item := range page {
+				pageIDs = append(pageIDs, item.ID)
+			}
+			if s.users != nil {
+				userData, _ = s.users.UserDataByItemIDs(r.Context(), userID, pageIDs)
+			}
+		}
+		attachJellyfinUserData(page, userID, userData)
+	}
 	if strings.EqualFold(strings.TrimSpace(query.Get("EnableTotalRecordCount")), "false") &&
 		strings.EqualFold(strings.TrimSpace(query.Get("SortBy")), "Random") {
 		total = 0
 	}
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: page, TotalRecordCount: total})
+}
+
+func jellyfinItemQueryTypes(includeTypes []string) []string {
+	if len(includeTypes) == 0 || containsFold(includeTypes, "Video") {
+		return nil
+	}
+	types := make([]string, 0, len(includeTypes))
+	for _, itemType := range includeTypes {
+		if strings.EqualFold(itemType, "Person") {
+			continue
+		}
+		types = append(types, itemType)
+	}
+	return types
+}
+
+func jellyfinSortUsesUserData(sortBy string) bool {
+	fields := splitCSV(sortBy)
+	return len(fields) > 0 && strings.EqualFold(fields[0], "DatePlayed")
+}
+
+func attachJellyfinUserData(items []jellyfinItem, userID string, userData map[string]model.UserData) {
+	if userID == "" {
+		return
+	}
+	for position := range items {
+		data := jellyfinUserDataFromModel(userData[items[position].ID])
+		items[position].UserData = &data
+	}
 }
 
 func onlyPeople(values []string) bool {
@@ -234,25 +341,11 @@ func matchesPeople(item model.Item, ids []string, name string, types []string) b
 }
 
 func hasLocalSubtitle(item model.Item) bool {
-	if item.Folder == "" {
-		return false
-	}
-	entries, err := os.ReadDir(item.Folder)
-	if err != nil {
-		return false
-	}
-	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext != ".srt" && ext != ".ass" && ext != ".ssa" && ext != ".vtt" {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(name), strings.ToLower(stem)) {
-			return true
+	for _, source := range item.Sources {
+		for _, stream := range source.Streams {
+			if strings.EqualFold(stream.Type, "Subtitle") {
+				return true
+			}
 		}
 	}
 	return false
@@ -281,7 +374,12 @@ func (s *Server) handleJellyfinItem(w http.ResponseWriter, r *http.Request) {
 	if hasUser {
 		userID = user.ID
 	}
-	userData, _ := s.jellyfinUserDataMap(r, userID)
+	userData := make(map[string]model.UserData)
+	if userID != "" && s.users != nil {
+		if data, err := s.users.UserData(r.Context(), userID, id); err == nil {
+			userData[id] = data
+		}
+	}
 	if item, ok := ix.Item(id); ok {
 		jellyfinWriteJSON(w, http.StatusOK, s.jellyfinItem(item, userID, userData))
 		return
@@ -366,13 +464,21 @@ func (s *Server) handleJellyfinPersonImage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	name := r.PathValue("name")
-	for _, person := range ix.AllPeople() {
+	var matched model.Person
+	found := false
+	ix.ForEachPerson(func(person *model.Person) bool {
 		if strings.EqualFold(person.Name, name) || person.ID == name {
-			clone := r.Clone(r.Context())
-			clone.SetPathValue("id", person.ID)
-			s.handlePersonImage(w, clone)
-			return
+			matched = *person
+			found = true
+			return false
 		}
+		return true
+	})
+	if found {
+		clone := r.Clone(r.Context())
+		clone.SetPathValue("id", matched.ID)
+		s.handlePersonImage(w, clone)
+		return
 	}
 	jellyfinError(w, http.StatusNotFound, "person not found")
 }

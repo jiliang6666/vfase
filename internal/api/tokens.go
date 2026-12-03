@@ -82,6 +82,30 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleTokenSecret 处理 GET /api/v1/tokens/{id}/secret。
+//
+// 权限：admin Bearer。列表只返回掩码，复制时再按需读取完整值。
+func (s *Server) handleTokenSecret(w http.ResponseWriter, r *http.Request) {
+	if s.tokens == nil {
+		respondError(w, CodeInternal)
+		return
+	}
+	secret, err := s.tokens.Secret(r.Context(), r.PathValue("id"))
+	switch {
+	case errors.Is(err, tokenstore.ErrNotFound):
+		respondError(w, CodeNotFound)
+	case errors.Is(err, tokenstore.ErrRevoked):
+		respondCode(w, CodeConflict, map[string]string{"error": "已撤销的令牌不能复制。"})
+	case errors.Is(err, tokenstore.ErrSecretUnavailable):
+		respondCode(w, CodeConflict, map[string]string{"error": "该令牌是旧版本签发的，只保存了哈希，请重新签发。"})
+	case err != nil:
+		s.log.Warn("read token secret failed", "error", err)
+		respondError(w, CodeInternal)
+	default:
+		respondOK(w, map[string]string{"token": secret})
+	}
+}
+
 // handleTokenRevoke 处理 DELETE /api/v1/tokens/{id}。
 //
 // 权限：admin Bearer。吊销后内存认证表立即更新，重复吊销幂等。

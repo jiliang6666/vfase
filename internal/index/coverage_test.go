@@ -23,6 +23,36 @@ func TestStudioHelpers(t *testing.T) {
 	}
 }
 
+func TestAllItemsAndPeopleReturnCopies(t *testing.T) {
+	var empty *Index
+	if empty.AllItems() != nil || empty.AllPeople() != nil {
+		t.Fatal("nil index should return nil copies")
+	}
+	ix := Build([]model.Item{{ID: "item", Name: "Item"}}, []model.Person{{ID: "person", Name: "Person"}})
+	items, people := ix.AllItems(), ix.AllPeople()
+	if len(items) != 1 || len(people) != 1 || items[0].ID != "item" || people[0].ID != "person" {
+		t.Fatalf("copies = %+v %+v", items, people)
+	}
+	items[0].Name = "changed"
+	people[0].Name = "changed"
+	if ix.AllItems()[0].Name != "Item" || ix.AllPeople()[0].Name != "Person" {
+		t.Fatal("copies mutated the index")
+	}
+}
+
+func TestBitsetBounds(t *testing.T) {
+	if bitsetWords(-1) != 0 || bitsetWords(0) != 0 || bitsetWords(65) != 2 {
+		t.Fatal("bitset word sizing is incorrect")
+	}
+	set := makeBitset(65)
+	set.set(-1)
+	set.set(64)
+	set.set(200)
+	if !set.contains(64) || set.contains(63) || set.contains(-1) || set.contains(200) {
+		t.Fatalf("bitset bounds = %v", set)
+	}
+}
+
 func TestIsActor(t *testing.T) {
 	if !isActor(model.ItemPerson{Type: model.RoleActor}) {
 		t.Fatal("Actor type should match")

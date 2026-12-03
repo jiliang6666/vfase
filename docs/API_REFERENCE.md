@@ -4,9 +4,9 @@
 
 ## 认证与响应
 
-`/health` 和管理页面 `/admin`、`/admin/` 无需认证。其余接口使用 `Authorization: Bearer <token>`。只读接口也接受查询参数 `api_key`。
+`/health` 和管理页面 `/admin`、`/admin/` 及各管理子页面无需认证。其余接口使用 `Authorization: Bearer <token>`。只读接口也接受查询参数 `api_key`。
 
-凭据来源有两种：`config.json` 中的引导令牌，以及管理页面通过 `/api/v1/tokens` 签发的随机令牌。随机令牌以 `vfast_` 开头，服务端只保存 SHA-256 哈希；明文只在创建响应中返回一次。吊销后立即失效，重启后仍保持吊销状态。
+凭据来源有两种：`config.json` 中的引导令牌，以及管理页面通过 `/api/v1/tokens` 签发的随机令牌。随机令牌以 `vfast_` 开头，服务端保存认证用 SHA-256 哈希，并用 `data_dir/.token-key` 加密保存可复制的完整明文。列表只返回掩码；有效令牌可通过管理员专用接口再次复制。吊销后立即失效，重启后仍保持吊销状态。
 
 权限按 `read`、`write`、`admin` 递增。`read` 可查询，`write` 还可读写运行期与媒体库设置、启动扫描及分析补跑，`admin` 另外可管理访问令牌。运行期设置、媒体库设置、分析补跑和令牌管理只接受 Bearer 凭据。扫描对 `write` 同样要求 Bearer，已有的 `admin` 查询参数方式继续兼容。权限不足返回 403 / `1103`。
 
@@ -52,7 +52,18 @@
 | `GET /api/v1/items/{id}` | read | 条目详情 |
 | `GET /api/v1/items/{id}/related` | read | 条目关联人物和相似内容 |
 | `GET /api/v1/items/{id}/similar` | read | 带分数与原因的相似条目 |
-| `GET /api/v1/items/{id}/images/{type}` | read | 条目图片 |
+| `GET /api/v1/items/{id}/images/{type}` | read | 条目图片；支持 `maxWidth`/`maxHeight` 降采样 |
+| `PUT /api/v1/items/{id}/metadata` | write Bearer | 原生条目元数据写回 sidecar 与 catalog |
+| `POST /api/v1/items/{id}/images/{type}` | write Bearer | 原生图片上传 |
+| `DELETE /api/v1/items/{id}/images/{type}` | write Bearer | 原生图片删除 |
+| `GET /api/v1/items/resume` | read | 用户续播列表 |
+| `PUT /api/v1/items/{id}/user-data` | write Bearer | 原生观看数据写入 |
+| `POST /api/v1/items/lookup` | read | 按路径、provider IDs 或编码批量定位 |
+| `POST /api/v1/playback/report` | write Bearer | 统一 start/progress/ping/stop 播放上报 |
+| `GET /api/v1/playback/cache` | read | 查看转码和缩略图占用 |
+| `DELETE /api/v1/playback/cache` | write Bearer | 清理闲置转码文件和缩略图 |
+| `GET /api/v1/playback/statistics` | read | 播放区间按影片与演员汇总的观看时长 |
+| `GET /api/v1/playback/intervals` | read | 播放区间明细，可按用户和条目过滤 |
 | `GET /api/v1/analysis/status` | read | 特征分析与队列统计 |
 | `POST /api/v1/analysis/backfill` | write 或 admin Bearer | 为缺失或过期特征持久化入队 |
 | `GET /api/v1/settings` | write 或 admin Bearer | 运行期设置、调度和状态 |
@@ -68,13 +79,52 @@
 | `GET /api/v1/genres`、`/tags`、`/studios`、`/years` | read | 聚合值及计数；后面三个路径也以 `/api/v1` 开头 |
 | `GET /api/v1/changes` | read | 条目增量 |
 | `GET /api/v1/incomplete` | read | 元数据不完整的条目 |
-| `GET /api/v1/openapi.json` | read | 尚未实现，返回 501 / 1904 |
+| `GET /api/v1/api-docs` | read | 原生与 Jellyfin 接口的请求和响应详情 |
+| `GET /api/v1/openapi.json` | read | OpenAPI 3.1 路由文档 |
 
 ## 内嵌管理页
 
-`GET /admin` 与 `GET /admin/` 返回编译期嵌入的静态 HTML 壳，无需认证。输入读写或管理员令牌后，页面通过 `Authorization: Bearer` 请求设置、扫描和补跑接口。只有管理员可在页面中管理令牌。
+`GET /admin`、`GET /admin/` 及 `/admin/{overview|libraries|movies|analysis|strategy|schedules|tokens|history|api-docs}` 返回同一个编译期嵌入的静态 HTML 壳，由前端按 URL 渲染对应页面。连接表单位于概览页。管理员令牌保存在浏览器本地存储，读写令牌仅保留在当前标签页的会话中。其他管理页从对应存储自动连接。只有管理员可在页面中管理令牌，所有页面动作仍通过 `Authorization: Bearer` 访问 API。
 
 响应类型为 `text/html; charset=utf-8`，并带有 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和仅允许同源资源的 CSP。
+
+在 `/admin/api-docs` 展开任一接口可查看 HTTP 方法、请求媒体类型与权限、请求头、路径参数、查询参数、请求体字段、状态码和返回结果。支持搜索参数名称、查看示例与复制 curl。`GET /api/v1/api-docs` 提供同一份结构化文档，路由详情字段包括 `request_content_type`、`request_headers`、`parameters`、`request_example` 和 `responses`。
+
+展开接口后选择「测试接口」，可修改预填参数并沿用当前连接令牌发起同源请求。分页条数默认填 10，JSON 请求体取自文档示例，条目 ID 等依赖实际数据的路径参数需填写。HTTP 错误会显示服务的实际状态码，超时和连接失败有独立状态。耗时包含浏览器发起请求到收到响应头和读取预览的用时。文本预览最多读取 16 KiB，流式和二进制响应只测响应头。最近 50 次测量保存在当前浏览器，记录内容包含接口模板、状态和耗时。
+
+## 管理台统计与影片记录
+
+`GET /api/v1/overview?user_id=<id>` 返回全库规模、媒体库明细、影片年份/年代、类型、标签、厂商、演员 Top 10、评分和时长分布，以及所选用户的收藏、已看、续播、累计播放和影片累计观看时长 `watched_milliseconds`。`items` 是全部条目数，`movies` 只统计 `Movie`；`years`、`decades`、`ratings`、`runtimes` 也只统计影片；`watched_milliseconds` 只汇总所选用户 `Movie` 条目的观看时长。省略 `user_id` 时使用默认用户。
+
+`GET /api/v1/users` 返回可写入观看记录的用户，包括本地用户和 Jellyfin 历史同步用户：
+
+```json
+{"items":[{"id":"7f1b6d8d8b8f4a49a6f7666508f0ad14","name":"vfast","source":"local"}]}
+```
+
+`GET /api/v1/movies` 支持 `user_id`、`library`、`q`、`year`、`genre`、`studio`、`tag`、`watched`、`favorite`、`resume`、`rating`、`min_rating`、`max_rating`、`sort`、`order`、`limit`、`offset`。响应包含分页信息、汇总和每部影片的 `user_data`、`progress_pct`、`remaining_seconds`；`user_data.watched_milliseconds` 是所选用户在该影片上的累计观看时长。
+
+`user_data.watched_milliseconds` 与概览的 `watched_milliseconds` 都是毫秒整数，没有记录时返回 `0`，不会省略或返回 `null`。统计合并 native `POST /api/v1/playback/report` 与 Jellyfin `/Sessions/Playing`、`/Sessions/Playing/Progress`、`/Sessions/Playing/Stopped` 的播放上报，并按用户、条目逐段累加。只有“前一采样未暂停、位置字段存在、位移为合理前向移动”的区间才按服务器收包时间折算；允许 1 秒短抖动，超过 60 秒的缺报、明显拖动或没有位置证据的区间不计。该值只由播放上报采样产生，单独写入 `playback_position_ticks` 不会回填观看时长。逐段明细与按影片、演员的汇总见[播放区间统计与明细](#播放区间统计与明细)。
+
+`PUT /api/v1/movies/{id}` 接受读写或管理员 Bearer，只更新显式提供的字段：
+
+```json
+{
+  "user_id": "7f1b6d8d8b8f4a49a6f7666508f0ad14",
+  "playback_position_ticks": 1200000000,
+  "played": false,
+  "is_favorite": true,
+  "rating": 4.5,
+  "play_count": 4,
+  "last_played_date": "2026-02-03T04:05:06Z"
+}
+```
+
+`playback_position_ticks` 使用 Jellyfin 的 100ns 单位；`played=true` 会清零续播位置。`last_played_date` 使用 RFC3339，空字符串可清除。未知用户、负数或超范围数值、非法时间返回 400 / `1001`，非影片或不存在条目返回 404 / `1200`。
+
+`rating` 是当前用户的个人评分，接受 `1`、`1.5` 至 `5` 的半星档位。传 `null` 清除，省略时保留。`GET /api/v1/movies` 在 `user_data.rating` 返回已评分值，未评分时省略该字段。评分和 `is_favorite` 可分别更新，影片元数据评分仍通过 `community_rating` 读取。
+
+星级筛选：`rating=4,4.5` 精确匹配，`min_rating`/`max_rating` 为闭区间；任一星级筛选启用后，未评分影片不再返回。`sort=rating` 按个人星级排序，未评分排在最低。
 
 ## 服务、库与扫描
 
@@ -84,12 +134,28 @@
 
 ### 媒体库配置
 
-`GET /api/v1/library-settings`、`PUT /api/v1/library-settings/{id}` 和 `DELETE /api/v1/library-settings/{id}` 接受读写或管理员 Bearer，用于读取、修改和删除媒体库配置。成功响应的 `data.libraries` 是完整媒体库数组，每项包含：
+`GET /api/v1/library-settings`、`PUT /api/v1/library-settings/{id}` 和 `DELETE /api/v1/library-settings/{id}` 接受读写或管理员 Bearer，用于读取、修改和删除媒体库配置。`GET` 成功响应的 `data.libraries` 是完整媒体库数组，并附带进程内的 `data.scan_progress` 快照。每项包含：
 
 - `id`：媒体库 ID，只能包含字母、数字、下划线和连字符。
 - `name`：非空名称。
 - `enabled`：布尔值；为 `false` 时不参与全库扫描，但配置和已有索引仍保留。
 - `roots`：服务端绝对路径数组。通过 `PUT` 保存时至少填写一个目录。
+
+`scan_progress` 以媒体库 ID 为键，记录最近一次扫描该库的阶段和结果：
+
+```json
+{
+  "lib": {
+    "task_id": "task-id",
+    "status": "running",
+    "phase": "ingest",
+    "processed": 12,
+    "total": 40
+  }
+}
+```
+
+`status` 为 `pending`、`running`、`succeeded`、`failed` 或 `skipped`；`phase` 为 `discover`、`ingest`、`index` 或 `done`。扫描失败时可能包含 `error`。未扫描过的库不出现在快照中；重启会清空快照。管理台在媒体库页每 3 秒刷新此快照，并在扫描结束后自动刷新统计。
 
 `PUT` 请求体包含 `name`、`enabled`、`roots` 三个字段，路径中的 ID 是目标库 ID：
 
@@ -169,17 +235,92 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 `GET /api/v1/items/{id}/related?limit=20` 返回 `item`、`cast`、`similar_items`、`similar_people`。`GET /api/v1/items/{id}/similar?limit=20` 返回 `item` 和 `items`；每个候选包含 `item`、`score`、`visual_score`、`rhythm_score`、`audio_score`、`tag_score`、`genre_score`、`cast_score`，以及可选的 `duplicate`、`phash_distance`、`reasons`。相似查询默认 20，最大 200；无可用特征时使用元数据回退。
 
+`/similar` 接受可选参数 `library_id`，值取自 `GET /api/v1/libraries` 返回的 `id`。指定后仅对该媒体库的候选评分、排序并应用 `limit`，原条目可以来自其他库。参数留空或省略时搜索整个索引。未知 ID 返回 HTTP 404 和 `1700`，指定库没有候选时 `data.items` 返回 `[]`。
+
+`/similar` 还接受个人星级与推荐反馈参数：`user_id`（个人星级与筛选使用的用户，省略为默认用户）、`rating`/`min_rating`/`max_rating`（按该用户星级筛选候选，启用后未评分候选被排除）、`rating_weight`/`feedback_weight`（单次覆盖两个可选通道权重，0–1）、`track=false`（本次不记录候选曝光）。响应新增 `rating_score`（未评分 0.5 中性）与 `feedback_score`（无统计数据 0.5 中性）。两个通道默认权重为 0，排序与旧版本一致。
+
+每个候选的 `recommendation` 对象包含 `id`、`source_item_id`、`item_id` 和从 `1` 起算的 `rank`，同一次响应的候选共用一个 `id`。从推荐入口播放时保留所选候选的对象，并在播放 `start` 上报中原样回传。
+
 `GET /api/v1/people` 接受 `q`、`library`、`limit`、`cursor`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}/items` 返回 `person` 和 `items`，默认最多 200 条；`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`co_actors`、`similar_people`，`limit` 默认 20。
 
 `GET /api/v1/changes?since=<unix>` 返回 `updated_at` 严格大于 `since` 的条目，按更新时间升序；省略 `since` 时为 0。`GET /api/v1/incomplete?limit=50` 返回缺失字段最多的条目。四个聚合接口返回 `data.items`，每项为 `{"value":"...","count":1}`，按计数降序排列。
 
+## 播放、HLS 与字幕
+
+- `POST /api/v1/items/{id}/playback`：根据客户端容器/编码与分辨率限制协商 `direct`、`remux`（视频 copy + HLS 封装）或 `transcode`（`qsv` → `vaapi` → `software`），返回 `mode`、`url`、`direct_url`、`hls_url`、`play_session_id`、`media_source`、`streams` 与 `subtitles`。
+- `GET/HEAD /api/v1/items/{id}/stream`：直放视频源文件，支持 `Range`（206）与 `If-Modified-Since`（304）。
+- `GET /api/v1/items/{id}/master.m3u8` 与 `GET /api/v1/items/{id}/hls/{sessionId}/{file}`：返回 HLS Master / VOD `main.m3u8` 与 `seg_XXXXX.ts` 切片，支持按切片序号跳转重启 FFmpeg 与 `-hls_flags temp_file` 原子写出。
+- `GET /api/v1/items/{id}/subtitles/{index}`：将外挂或内嵌文本字幕转换为 WebVTT，内嵌提取结果按媒体版本和轨道缓存。`{index}.m3u8` 返回文本字幕的 HLS 列表。内嵌 PGS 以 `{index}.sup` 提取供支持位图字幕的客户端使用。Jellyfin 路径相应使用 `Stream.vtt`、`subtitles.m3u8` 和 `Stream.sup`。
+- HLS 可通过 `audio_stream_index`（Jellyfin 为 `AudioStreamIndex`）指定媒体源的绝对音频流编号。切换音轨后，从返回的主列表重新加载变体流。旧变体 URL 不会读到新音轨的分片。
+- `GET /api/v1/playback/status` 与 `DELETE /api/v1/playback/transcodes/{sessionId}`：查看本机硬件转码能力、当前活动会话与空闲回收配额，并支持立即停止指定转码会话。
+- `GET /api/v1/playback/cache` 返回 `transcode_bytes`、`thumbnail_bytes` 和 `trickplay_bytes`。同路径的 `DELETE` 清理闲置转码/字幕/预览缓存目录与条目图片缩略图，保留活动转码会话，返回清理后的占用。
+- `GET /api/v1/overview` 中的 `playback_metrics` 按 `direct`、`remux`、`transcode` 返回 `count` 与 `average_ms`。统计范围是服务本次启动后的成功播放协商，耗时为服务端协商时长。
+- `GET /api/v1/items/{id}/trickplay` 返回进度条预览的 WebVTT。每个 cue 含相对于响应 URL 的 `trickplay/{file}#xywh=x,y,w,h`，播放器可请求对应 JPEG 图集并按坐标裁切。视频分析时复用已抽取的画面，既有条目可按需生成。VTT 与 JPEG 都需要只读权限，媒体变化后应重新获取时间轴。
+
+### 播放区间统计与明细
+
+播放上报写入一张独立的 `playback_watch_intervals` 表：每个已确认有效的播放区间一行，字段为 `user_id`、`item_id`、`play_session_id`、`started_at_ms`、`ended_at_ms`、`start_position_ticks`、`end_position_ticks`、`watched_milliseconds`、`client`、`device_id` 和 `play_method`。观看记录不写入用户数据表，所有统计都由这张区间表求和得到，因此影片与演员的累计时长始终来自同一份明细。
+
+`GET /api/v1/playback/statistics?user_id=<id>&limit=20` 按观看时长汇总播放区间。`user_id` 省略时统计所有用户，`limit` 为 1–200、默认 20。响应 `data.movies` 与 `data.actors` 都是数组，每项为 `{"id":"...","name":"...","watched_milliseconds":12000}`；`movies` 是影片归属，`actors` 是条目上演员的归属。
+
+```json
+{"code":0,"data":{"movies":[{"id":"9ac1...","name":"ABC-123 API 测试","watched_milliseconds":4000}],"actors":[{"id":"2c9f...","name":"API Actor","watched_milliseconds":4000}]},"message":"ok"}
+```
+
+`GET /api/v1/playback/intervals?user_id=<id>&item_id=<id>&limit=50&offset=0` 返回区间明细。`data.items` 每项是一段播放区间，`data.total` 是本次过滤命中的区间总数；`user_id` 与 `item_id` 分别按用户和条目过滤，省略即不过滤。
+
+```json
+{"code":0,"data":{"items":[{"user_id":"7f1b...","item_id":"9ac1...","play_session_id":"native-session","started_at_ms":1767225600000,"ended_at_ms":1767225601000,"start_position_ticks":0,"end_position_ticks":10000000,"watched_milliseconds":1000,"client":"native","device_id":"api-test","play_method":"direct"}],"total":1},"message":"ok"}
+```
+
+区间数据有四点使用限制：
+
+- 区间明细只从新版开始积累。只有区间表里的记录可以逐段查询；区间表建立之前的历史播放没有保留采样序列，无法反推成区间。
+- 观看时长是保守估算。只有同时具备位置证据、前向位移合理且没有超过缺报阈值的采样才落成区间；缺少位置字段、明显拖动或长时间缺报的区间不计，单段毫秒数因此可能小于真实播放时间。
+- 演员归属按合作影片重复计入。某位演员的 `watched_milliseconds` 是其参演影片区间时长之和；两位演员合演的同一部影片会在两人的统计里各记一次，把演员统计相加会把同一部影片重复计算。
+- 时间戳是 UTC 毫秒。`started_at_ms` 与 `ended_at_ms` 是 Unix 纪元毫秒（UTC），既不是本地时间，也不是 Jellyfin 的 100ns tick；位置字段才使用 tick。
+
+两个接口都是只读接口，需要 `read` 及以上权限。`limit` 格式非法返回 400 / `1001`，超出 1–200 返回 400 / `1002`。
+
 ## 图片与事件
 
-条目图片接口的 `type` 对应图片类型，不区分大小写；可选非负整数 `index` 指定同类型图片序号。人物图片当前只保存一张主图，路由中的 `type` 不用于筛选。找不到资源或文件时返回 404 / 1200。
+条目图片接口的 `type` 对应图片类型，不区分大小写；可选非负整数 `index` 指定同类型图片序号。可选 `maxWidth`/`maxHeight` 指定目标边界（1–8192）；服务保持宽高比、只缩不放，并在 `data_dir/cache/images` 生成带内存 LRU 的磁盘缩略图缓存。源图本身不超过目标尺寸时直接返回原图，不触发解码；损坏或无法解码的图片、超过源图/目标像素预算的请求同样回退原图。缩放响应的 `ETag` 会包含目标尺寸，`If-None-Match` 命中仍返回 304。
+
+人物图片当前只保存一张主图，路由中的 `type` 不用于筛选；本次只对条目图片启用降采样。找不到资源或文件时返回 404 / 1200；尺寸格式非法返回 400 / 1001，负数或超过 8192 返回 400 / 1002。
 
 图片成功响应为二进制内容，提供 `ETag`、缓存头和 Range 支持；`If-None-Match` 命中返回 304。错误响应仍是 JSON。
 
 `GET /api/v1/events` 使用 `text/event-stream`。事件包含 `id`、`event`、JSON `data`；服务保留最近 1000 条，可用 `Last-Event-ID` 请求重放，并约每 15 秒发送心跳。当前事件包括 `scan.progress`、`scan.finished`、`scan.failed`、`analysis.finished`、`analysis.failed`。
+
+## 原生写入、续播与批量定位
+
+以下接口用于让 av_scrape 逐步脱离 Jellyfin 适配层。写接口只接受 Bearer 凭据；只读接口同时支持 `?api_key=`。
+
+`PUT /api/v1/items/{id}/metadata` 部分更新条目元数据，支持 `name`、`original_title`、`sort_name`、`overview`、`production_year`、`premiere_date`、`community_rating`、`official_rating`、`runtime_ticks`、`genres`、`tags`、`studios`、`provider_ids` 和 `people`。未知字段返回 1003；年份、评分、片长越界返回 1002。成功时先原子写 sidecar、更新 `catalog.db`，再热替换内存索引，返回更新后的条目视图。
+
+`POST /api/v1/items/{id}/images/{type}?index=0` 接受原始 JPEG、PNG 或 GIF 字节，请求体上限 20 MiB；按上传格式写入条目目录的约定文件名（如 `poster.jpg`、`poster.png`），校验路径必须位于媒体库根目录内，然后更新图片索引；替换为不同扩展名时会清理旧图片文件。`DELETE` 使用相同路径与参数，删除对应文件并移除索引记录；文件已不存在时仍保持幂等成功。上传成功返回图片元数据，删除成功返回 `{"deleted":true,"item_id":"...","type":"...","index":0,"path":"..."}`。
+
+`GET /api/v1/items/resume?user_id=<id>&limit=50` 返回 `{"items":[{"item":{...},"user_data":{...},"progress_pct":42}],"total":1}`。`library` 与 `type` 可进一步过滤；`limit` 为 1–200。`PUT /api/v1/items/{id}/user-data` 接受 `user_id`、`playback_position_ticks`、`played`、`is_favorite`、`play_count`、`last_played_date`、`rating`，未提交字段保持原值，成功返回更新后的 `user_data`。个人评分规则与影片接口相同。
+
+`POST /api/v1/items/lookup` 用于刮削前批量去重与定位：
+
+```json
+{
+  "paths": ["/media/ABC-123/ABC-123.mkv"],
+  "provider_ids": [{"tmdb": "12345"}],
+  "codes": ["ABC-123"]
+}
+```
+
+`paths` 精确匹配条目或媒体源路径；`provider_ids` 中每个对象内的全部键值必须命中同一条目；`codes` 先不区分大小写匹配任意 provider ID 值，再回退匹配文件名主干。查询项总数上限 200、单项字符串上限 1024。响应按请求顺序返回 `items`（含 `query_type`、`query`、`item`）和 `missing`（未命中项）。
+
+`POST /api/v1/playback/report` 统一处理 `start`、`progress`、`ping`、`stop`。`start` 需要 `item_id` 与 `play_session_id`，并沿用用户播放次数统计；`progress` 更新会话、用户播放位置并触达转码保活；`ping` 只刷新会话；`stop` 停止关联转码并写入最终位置。会话缺失返回 404 / 1200，`stop` 对不存在的会话保持幂等。
+
+`start` 可选传入 `/similar` 候选的 `recommendation`。对象内的 `item_id` 必须与本次播放条目一致，格式或条目不匹配返回 400 / `1001`。首次播放开始事件持久化该归因，同一开始事件重试沿用首次记录。普通播放省略该字段。
+
+`GET /api/v1/recommendations/attributions?user_id=<id>&limit=50` 返回该用户最近的推荐播放归因，每项包含 `recommendation_id`、`source_item_id`、`item_id`、`rank`、`play_session_id`、`at`，以及该条目当前的 `user_data` 和个人 `rating`。用户不存在返回 400 / `1001`，`limit` 为 1–200。
+
+`GET /api/v1/recommendations/feedback?limit=50` 返回离线统计：`items`（候选曝光、点击、Laplace 平滑接受率 `score`）与 `seeds`（种子曝光、点击、`ctr`），按曝光量倒序。`POST /api/v1/recommendations/feedback/rebuild`（读写 Bearer）从曝光表与播放归因重建聚合结果并返回。`/similar` 每次返回候选会累加曝光（`track=false` 除外）；需先重建，`feedback` 通道才会生效。
 
 ## 分析与运行期设置
 
@@ -189,7 +330,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 ## 访问令牌
 
-三个令牌端点都只接受管理员 Bearer，不接受 `?api_key=`。签发和列表数据保存在 `data_dir/users.db`，不会随 `catalog.db` 重建丢失。`config.json` 中的预设令牌是引导凭据，不进入该列表，也不能通过该接口吊销。
+令牌端点都只接受管理员 Bearer，不接受 `?api_key=`。签发和列表数据保存在 `data_dir/users.db`，不会随 `catalog.db` 重建丢失。新令牌的完整明文用独立密钥加密后保存；密钥固定为 `data_dir/.token-key`，权限 `0600`。`config.json` 中的预设令牌是引导凭据，不进入该列表，也不能通过该接口吊销。
 
 `POST /api/v1/tokens` 接收：
 
@@ -206,13 +347,22 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
     "name": "NAS 播放器",
     "role": "read",
     "token_prefix": "vfast_xxxxxxx",
+    "can_copy": true,
     "created_at": 1760000000
   },
   "token": "vfast_...完整明文..."
 }
 ```
 
-`token` 只在此响应中出现一次，后续列表不会返回明文或哈希。`GET /api/v1/tokens` 返回 `data.items`，每项包含 `id`、`name`、`role`、`token_prefix`、`created_at`，吊销后还包含 `revoked_at`（Unix 秒）。记录按创建时间倒序排列。
+后续列表不会返回明文或哈希。`GET /api/v1/tokens` 返回 `data.items`，每项包含 `id`、`name`、`role`、`token_prefix`、`can_copy`、`created_at`，吊销后还包含 `revoked_at`（Unix 秒）。记录按创建时间倒序排列。管理页列表始终显示掩码，不会把明文写入 DOM。
+
+`GET /api/v1/tokens/{id}/secret` 只为有效且可复制的令牌返回完整明文：
+
+```json
+{"code":0,"data":{"token":"vfast_...完整明文..."},"message":"ok"}
+```
+
+已吊销令牌返回 409 / `1202`；旧版本只保存哈希的令牌无法恢复，也返回 409 / `1202`；未知 ID 返回 404 / `1200`。
 
 `DELETE /api/v1/tokens/{id}` 成功返回 `data.item` 和更新后的 `revoked_at`。重复吊销同一 ID 仍返回成功；未知 ID 返回 404 / `1200`。撤销当前请求所用令牌后，该令牌的后续请求立即返回 401 / `1101`。
 
@@ -222,7 +372,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 - `settings`：可写设置的完整快照。
 - `runtime`：当前索引与分析库状态，包括 `analysis_available`、`items`、`analyzed`、`feature_total`、`feature_ok`、`feature_failed`、`pending`。
-- `schedules`：`scan` 和 `analysis` 的调度运行状态；状态项包含下次运行 `next_run_at`/`next_run_local`、上次运行 `last_run_at`/`last_run_local`、`last_result` 和 `running`。时间戳为 Unix 秒；任务未启用时 `running=false`，下次运行字段省略。
+- `schedules`：`scan` 和 `analysis` 的调度运行状态；状态项包含下次运行 `next_run_at`/`next_run_local`、上次运行 `last_run_at`/`last_run_local`、`last_result`、`last_state` 和 `running`。扫描在真实任务结束后才退出 `running`；分析入队后记为 `queued`，不会伪装成分析已完成。时间戳为 Unix 秒；任务未启用时 `running=false`，下次运行字段省略。
 - `default_similarity`：服务内置的默认相似度权重，不受当前保存权重影响。
 - `timezone`：服务计算每日计划所使用的本地时区可读值，包含时区名称和 UTC 偏移，例如 `UTC (UTC+00:00)`。
 
@@ -313,6 +463,7 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 - `analysis.workers` 为 1–16，`frames` 为 2–64，`width`/`height` 为 32–512，`timeout_seconds` 为 1–3600。
 - `similarity` 包含 `visual`、`rhythm`、`audio`、`tag`、`genre`、`cast`、`series_studio`、`quality` 八个 0–1 权重，且至少一项大于 0；相似查询使用时会归一化到总和 1。
 - `schedules.scan` 和 `schedules.analysis` 均包含 `enabled`、`mode`、`interval_minutes`、`daily_time`。`mode` 只能是 `interval` 或 `daily`；`interval_minutes` 为 5–10080；`daily_time` 为 `HH:MM`。
+- 可选 `playback` 配置：`hw_accel`（`auto`/`qsv`/`vaapi`/`software`）、`hardware_device`（渲染节点路径）、`segment_seconds`（1–10）、`idle_timeout_seconds`（15–600）、`max_4k`（1–4）、`max_1080p`（1–8）、`max_720p`（1–16）、`max_remux`（1–16）、`allow_av1_transcode`。保存后立即更新转码器策略。
 - JSON 非法、含未知字段或有多余内容返回 400 / `1003`；模式、时间格式或数值范围非法返回 400 / `1001`。校验失败不会写入设置文件。
 
 保存成功后，服务原子写入 `data_dir/settings.json`（权限 0600），返回与 GET 相同的 `data` 结构。运行语义：
@@ -321,6 +472,31 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 - `frames`、`width`、`height`、`timeout_seconds` 等采样参数只影响保存后新开始的分析任务，不会追溯重算已有特征；ffmpeg/ffprobe 路径仍由启动配置管理，不属于运行期设置。
 - 变更某项定时配置后重新计算该任务的下次运行时间。`interval` 从启用或变更时刻起计，`daily` 使用服务时区解释 `daily_time`。
 - 服务停机期间错过的时间点不会补触发。最近触发状态存于内存，服务重启时清空。
+
+### 定时任务状态与手动触发
+
+`GET /api/v1/schedules` 接受 read 或更高权限，返回 `scan`、`analysis` 的配置、`status` 和最近 20 条持久化执行记录。`status` 包含 `running`、`last_state`、`last_result`、`last_run_at`、`next_run_at` 及本地时间。扫描任务在扫描真正结束后才写入 `succeeded` 或 `failed`；分析任务成功入队后先写 `queued`，表示等待后台 worker，不表示 ffmpeg 已完成。
+
+`POST /api/v1/schedules/{name}/run` 只接受管理员 Bearer，`name` 为 `scan` 或 `analysis`。同一任务正在运行时返回 409 / `1202`；未知任务返回 404 / `1200`。手动执行与定时执行写入相同历史表，`trigger` 为 `manual` 或 `schedule`。
+
+## Jellyfin 历史同步
+
+`POST /api/v1/jellyfin/history-sync` 接受 vfast `admin` Bearer 凭据和 JSON 请求体 `{"url":"http://nas:8096","api_key":"<JELLYFIN_API_KEY>","fields":["playback_progress","favorites"]}`。`url` 可包含反向代理前缀。源 API Key 仅用于访问源服务器，随请求头传递。
+
+省略 `fields` 时同步全部内容。显式传入时须提供至少一项，空数组、`null` 或未知选项返回 400 / `1001`。
+
+| `fields` 值 | 同步内容 |
+|---|---|
+| `user_profiles` | 用户名称、最近登录、最近活动 |
+| `played` | 已看状态 |
+| `playback_progress` | 播放进度 |
+| `play_count` | 播放次数 |
+| `last_played` | 最近观看时间 |
+| `favorites` | 收藏 |
+
+仅选择 `user_profiles` 时可在扫描前同步，无需请求源媒体列表。同步影片和单集数据时须先扫描 vfast 媒体库。如果未选用户资料，vfast 仅在写入媒体记录时添加新用户的 ID 和名称，已有用户档案保持原值。vfast 通过完整路径、同类型的外部 ID，或唯一对应的文件名与标题匹配条目。再次同步时，仅更新所选字段，并保留与上次导入值不同的本地字段。
+
+成功返回 `users`、`matched`、`written`、`unchanged`、`preserved`、`unmatched`、`ambiguous`。同一条目若同时写入和保留不同字段，会同时计入 `written` 和 `preserved`。源数据读取完整后才写入。正在同步或同步期间索引已更新返回 409 / `1202`，源认证、网络或数据错误返回 502 / `1810`。导入的用户可用 vfast 管理员凭据通过 `/Users` 查询，并用返回的用户 ID 查询其播放数据。同步范围是用户及每条媒体的状态快照。
 
 ## Jellyfin 兼容接口
 
@@ -335,7 +511,7 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 |---|---|---|
 | GET | `/System/Info` | 服务器名称、版本、库与条目数量 |
 | GET | `/System/Configuration` | 10.8 续播阈值：5% / 90% / 300 秒 |
-| GET | `/Users` | 启用的兼容用户列表 |
+| GET | `/Users` | 启用的兼容用户列表，管理员还可读取导入的 Jellyfin 用户档案 |
 | GET | `/Users/Me` | 用户 Token 对应的用户 |
 | POST | `/Users/AuthenticateByName` | 本地兼容账号登录，返回用户 Token |
 | GET | `/UserViews` | 用户可见媒体库 |
@@ -382,17 +558,20 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/Items/{id}/PlaybackInfo` | 返回 MediaSources、MediaStreams 与非空 PlaySessionId |
-| GET/HEAD | `/Videos/{id}/stream` | 直放媒体文件，支持 Range 与 206 |
-| POST | `/Sessions/Playing` | 开始播放；同一 PlaylistItemId 只增加一次播放次数 |
+| POST | `/Items/{id}/PlaybackInfo` | 结合 `DeviceProfile` 与 `EnableDirectPlay`/`EnableDirectStream`/`EnableTranscoding` 返回 `MediaSources`（含 `MediaStreams`、`TranscodingUrl`）与非空 `PlaySessionId` |
+| GET/HEAD | `/Videos/{id}/stream` | 直放媒体文件，支持 `Range` 与 206 |
+| GET | `/Videos/{id}/master.m3u8` | HLS Master 播放列表，按参数分配或复用 `PlaySessionId` 转码会话 |
+| GET | `/Videos/{id}/hls/{sessionId}/{file}` | 返回 `main.m3u8` 或 `seg_XXXXX.ts` TS 切片 |
+| GET | `/Videos/{id}/{sourceId}/Subtitles/{index}/Stream.vtt` | 外挂 `.srt`/`.ass`/`.ssa`/`.vtt` 实时转 WebVTT |
+| GET | `/Videos/{id}/{sourceId}/Subtitles/{index}/subtitles.m3u8` | HLS 字幕播放列表 |
+| POST | `/Sessions/Playing` | 开始播放；同一 `PlaylistItemId` 只增加一次播放次数 |
 | POST | `/Sessions/Playing/Progress` | 保存播放位置 |
-| POST | `/Sessions/Playing/Stopped` | 结束会话并保存最终位置 |
-| POST | `/Sessions/Playing/Ping` | 会话保活 |
-| GET | `/Sessions` | 活动会话，按 deviceId 过滤 |
-| DELETE | `/Videos/ActiveEncodings` | 直放模式无转码进程，返回 204 |
+| POST | `/Sessions/Playing/Stopped` | 结束会话并保存最终位置，同时结束对应转码 |
+| POST | `/Sessions/Playing/Ping` | 会话保活（同时刷新活动转码心跳） |
+| GET | `/Sessions` | 活动会话，按 `deviceId` 过滤 |
+| DELETE | `/Videos/ActiveEncodings` | 按 `PlaySessionId` 或 `DeviceId` 停止活动转码，返回 204 |
 
-当前兼容层提供直放与完整用户数据/会话语义；HLS 与硬件转码尚未实现，
-`PlaybackInfo` 不会伪造 `TranscodingUrl`。
+支持直放、HLS Remux（`-c:v copy`）及按 `qsv` → `vaapi` → `software` 自动降级的硬件/软件 HLS 转码与外挂字幕转换，由管理员配置的分辨率并发配额与空闲回收保护。
 
 ### 自助文档
 

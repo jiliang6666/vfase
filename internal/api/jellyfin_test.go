@@ -418,6 +418,65 @@ func TestAPIDocumentationCoversAVScrapeJellyfinSurface(t *testing.T) {
 		if route.Group == "" || route.Summary == "" || route.Auth == "" || route.Response == "" {
 			t.Fatalf("incomplete documentation: %+v", route)
 		}
+		if len(route.Responses) == 0 {
+			t.Fatalf("%s: missing responses", key)
+		}
+		success := false
+		for _, response := range route.Responses {
+			success = success || response.Status >= 200 && response.Status < 300
+			if response.Description == "" || response.Status < 200 || response.Status >= 600 {
+				t.Errorf("%s: invalid response %+v", key, response)
+			}
+			if response.Example != "" && strings.HasPrefix(response.ContentType, "application/json") &&
+				!json.Valid([]byte(response.Example)) {
+				t.Errorf("%s: invalid JSON response example for %d", key, response.Status)
+			}
+			if response.Status == http.StatusNoContent && (response.ContentType != "" || response.Example != "") {
+				t.Errorf("%s: 204 response includes a body", key)
+			}
+		}
+		if !success {
+			t.Errorf("%s: missing a success response", key)
+		}
+		if route.RequestExample != "" && strings.HasPrefix(route.RequestContentType, "application/json") &&
+			!json.Valid([]byte(route.RequestExample)) {
+			t.Errorf("%s: invalid JSON request example", key)
+		}
+		headers := make(map[string]bool)
+		for _, header := range route.RequestHeaders {
+			headers[strings.ToLower(header.Name)] = true
+			if header.Name == "" || header.Description == "" {
+				t.Errorf("%s: incomplete request header %+v", key, header)
+			}
+		}
+		if route.Auth != "无" && route.Auth != "页面内令牌" && !headers["authorization"] && !headers["x-emby-token"] {
+			t.Errorf("%s: missing authentication header", key)
+		}
+		if route.RequestContentType != "" && !headers["content-type"] {
+			t.Errorf("%s: missing Content-Type header", key)
+		}
+		for _, parameter := range route.Parameters {
+			if parameter.Name == "" || parameter.Type == "" || parameter.Description == "" ||
+				(parameter.In != "path" && parameter.In != "query" && parameter.In != "body") {
+				t.Errorf("%s: incomplete parameter %+v", key, parameter)
+			}
+			if parameter.In == "path" && (!parameter.Required || !strings.Contains(route.Path, "{"+parameter.Name+"}")) {
+				t.Errorf("%s: invalid path parameter %+v", key, parameter)
+			}
+		}
+		for _, pathPart := range strings.Split(route.Path, "/") {
+			if !strings.HasPrefix(pathPart, "{") || !strings.HasSuffix(pathPart, "}") {
+				continue
+			}
+			pathName := strings.Trim(pathPart, "{}")
+			found := false
+			for _, parameter := range route.Parameters {
+				found = found || parameter.In == "path" && parameter.Name == pathName
+			}
+			if !found {
+				t.Errorf("%s: missing path parameter %s", key, pathName)
+			}
+		}
 	}
 	required := []string{
 		"GET /System/Info",

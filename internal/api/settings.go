@@ -64,6 +64,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	value.ApplyPlaybackDefaults()
 	if err := value.Validate(); err != nil {
 		respondCode(w, CodeInvalidParam, map[string]string{"error": err.Error()})
 		return
@@ -80,6 +81,9 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	s.settingsMu.Lock()
 	s.runtimeSettings = value
 	s.settingsMu.Unlock()
+	if s.transcoder != nil {
+		s.transcoder.UpdatePolicy(value.Playback)
+	}
 	s.configureSchedules(value.Schedules, time.Now())
 	if value.Analysis.AutoNew || value.Schedules.Analysis.Enabled {
 		s.startAnalysisWorkers()
@@ -119,6 +123,9 @@ func (s *Server) settingsPayload(r *http.Request) map[string]any {
 		if stats, err := s.users.Stats(r.Context()); err == nil {
 			runtime["behavior"] = stats
 		}
+	}
+	if s.transcoder != nil {
+		runtime["playback"] = s.transcoder.Status()
 	}
 	if s.analysis != nil {
 		ctx := r.Context()

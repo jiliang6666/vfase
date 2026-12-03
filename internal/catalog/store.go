@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -16,38 +19,113 @@ import (
 	"vfast/internal/model"
 )
 
+const (
+	writeCacheSize  = -65536
+	readCacheSize   = -8192
+	maxReadConnsCap = 8
+)
+
+var writePragmas = fmt.Sprintf("_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"+
+	"&_pragma=cache_size(%d)&_pragma=temp_store(MEMORY)&_pragma=synchronous(NORMAL)", writeCacheSize)
+
+var readPragmas = fmt.Sprintf("_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=foreign_keys(1)"+
+	"&_pragma=cache_size(%d)&_pragma=temp_store(MEMORY)", readCacheSize)
+
+var memoryStoreCounter atomic.Uint64
+
 // Store 是 catalog.db 的句柄。
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	readDB *sql.DB
 }
 
 // Open 打开（必要时创建）catalog.db。
 func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)", path)
+	memory := isMemoryPath(path)
+	dsn := ""
+	if memory {
+		name := fmt.Sprintf("vfast-memory-%d", memoryStoreCounter.Add(1))
+		dsn = fmt.Sprintf("file:%s?mode=memory&cache=shared&%s", name, writePragmas)
+	} else {
+		dsn = fmt.Sprintf("file:%s?%s", path, writePragmas)
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open catalog: %w", err)
 	}
-	// SQLite 单写者模型：限制连接数，避免写锁竞争放大。
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(4)
+	// SQLite 单写者模型：主连接只保留一个写者。
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	if err := db.Ping(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("ping catalog: %w", err)
 	}
-	return &Store{db: db}, nil
+	store := &Store{db: db, readDB: db}
+	if memory {
+		return store, nil
+	}
+
+	readConns := runtime.NumCPU()
+	if readConns < 2 {
+		readConns = 2
+	}
+	if readConns > maxReadConnsCap {
+		readConns = maxReadConnsCap
+	}
+	readDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro&%s", path, readPragmas))
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open catalog read pool: %w", err)
+	}
+	readDB.SetMaxOpenConns(readConns)
+	readDB.SetMaxIdleConns(readConns)
+	if err := readDB.Ping(); err != nil {
+		readDB.Close()
+		db.Close()
+		return nil, fmt.Errorf("ping catalog read pool: %w", err)
+	}
+	store.readDB = readDB
+	return store, nil
 }
 
-// Close 关闭底层连接。
-func (s *Store) Close() error { return s.db.Close() }
+// isMemoryPath 判断是否为 SQLite 内存数据库。
+func isMemoryPath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	return trimmed == ":memory:" ||
+		strings.HasPrefix(trimmed, "file::memory:") ||
+		strings.Contains(trimmed, "mode=memory")
+}
+
+// reader 返回纯读取路径使用的只读连接池。
+func (s *Store) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+// Close 关闭读写两个连接池。
+func (s *Store) Close() error {
+	var readErr error
+	if s.readDB != nil && s.readDB != s.db {
+		readErr = s.readDB.Close()
+	}
+	return errors.Join(readErr, s.db.Close())
+}
 
 // DB 暴露底层句柄，供迁移与运维使用。
 func (s *Store) DB() *sql.DB { return s.db }
 
 // Migrate 建立或升级表结构。结构是幂等的，可以重复执行。
 func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.dropUniquePeopleNameIndex(ctx); err != nil {
+		return fmt.Errorf("migrate people index: %w", err)
+	}
 	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("migrate: %w", err)
+	}
+	if err := s.ensureColumn(ctx, "media_sources", "bitrate", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate media_sources: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?)`,
@@ -55,6 +133,46 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("record migration: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) dropUniquePeopleNameIndex(ctx context.Context) error {
+	var idxSQL string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE((SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_people_name'), '')`).
+		Scan(&idxSQL)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(strings.ToUpper(idxSQL), "UNIQUE") {
+		_, err = s.db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_people_name`)
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureColumn(ctx context.Context, table, column, spec string) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, kind string
+		var notNull, pk int
+		var defValue sql.NullString
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defValue, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column+` `+spec)
+	return err
 }
 
 // ItemState 是库内已存在条目的扫描侧状态，用于增量判断。
@@ -65,7 +183,7 @@ type ItemState struct {
 
 // LibraryState 返回某个库内所有条目的指纹与更新时间。
 func (s *Store) LibraryState(ctx context.Context, libraryID string) (map[string]ItemState, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, fingerprint, updated_at FROM items WHERE library_id = ?`, libraryID)
 	if err != nil {
 		return nil, fmt.Errorf("query library state: %w", err)
@@ -83,41 +201,37 @@ func (s *Store) LibraryState(ctx context.Context, libraryID string) (map[string]
 	return state, rows.Err()
 }
 
-// UpsertItems 在一个事务内写入条目及其关联数据。
-//
-// 条目的子表（类型、标签、工作室、人物关联、图片、媒体源）采用
-// "先删后插"策略，保证与内存中的模型严格一致。
-func (s *Store) UpsertItems(ctx context.Context, items []model.Item) error {
-	if len(items) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin upsert: %w", err)
-	}
-	defer tx.Rollback()
-
-	for _, item := range items {
-		if err := upsertItem(ctx, tx, item); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+var itemChildTables = []string{
+	"item_genres", "item_tags", "item_studios", "item_people",
+	"images", "media_streams", "media_sources",
 }
 
-// upsertItem 在事务内写入条目、人物关联、图片与媒体源。
-//
-// 子表采用先删后插，保证数据库与传入模型严格一致。
-func upsertItem(ctx context.Context, tx *sql.Tx, item model.Item) error {
-	providerIDs, err := json.Marshal(item.ProviderIDs)
-	if err != nil {
-		return fmt.Errorf("marshal provider ids: %w", err)
-	}
-	tags, err := json.Marshal(item.Tags)
-	if err != nil {
-		return fmt.Errorf("marshal tags: %w", err)
-	}
-	_, err = tx.ExecContext(ctx, `
+var itemDeleteTables = []string{
+	"item_genres", "item_tags", "item_studios", "item_people",
+	"images", "media_streams", "media_sources", "item_aliases", "identity_merges",
+}
+
+type upsertStmts struct {
+	item        *sql.Stmt
+	clearChild  []*sql.Stmt
+	genre       *sql.Stmt
+	tag         *sql.Stmt
+	studio      *sql.Stmt
+	person      *sql.Stmt
+	itemPerson  *sql.Stmt
+	image       *sql.Stmt
+	mediaSource *sql.Stmt
+	mediaStream *sql.Stmt
+}
+
+func prepareUpsertStmts(ctx context.Context, tx *sql.Tx) (*upsertStmts, error) {
+	s := &upsertStmts{clearChild: make([]*sql.Stmt, len(itemChildTables))}
+	specs := []struct {
+		target **sql.Stmt
+		label  string
+		query  string
+	}{
+		{&s.item, "upsert item", `
 INSERT INTO items (
   id, library_id, root_path, type, name, original_title, sort_name, overview,
   production_year, premiere_date, community_rating, official_rating,
@@ -134,75 +248,152 @@ ON CONFLICT(id) DO UPDATE SET
   folder=excluded.folder, date_created=excluded.date_created, date_modified=excluded.date_modified,
   nfo_path=excluded.nfo_path, series=excluded.series, collection_type=excluded.collection_type,
   provider_ids=excluded.provider_ids, tags=excluded.tags, fingerprint=excluded.fingerprint,
-  updated_at=excluded.updated_at`,
+  updated_at=excluded.updated_at`},
+		{&s.genre, "insert genre", `INSERT OR IGNORE INTO item_genres(item_id, genre) VALUES(?,?)`},
+		{&s.tag, "insert tag", `INSERT OR IGNORE INTO item_tags(item_id, tag) VALUES(?,?)`},
+		{&s.studio, "insert studio", `INSERT OR IGNORE INTO item_studios(item_id, studio) VALUES(?,?)`},
+		{&s.person, "upsert person", `
+INSERT INTO people(id, name, updated_at) VALUES(?,?,?)
+ON CONFLICT(id) DO UPDATE SET name=excluded.name`},
+		{&s.itemPerson, "insert item person", `
+INSERT OR REPLACE INTO item_people(item_id, person_id, type, role, sort_order)
+VALUES(?,?,?,?,?)`},
+		{&s.image, "insert image", `
+INSERT OR REPLACE INTO images(item_id, image_type, idx, path, size_bytes, mtime_ns, width, height, etag, source)
+VALUES(?,?,?,?,?,?,?,?,?,?)`},
+		{&s.mediaSource, "insert media source", `
+INSERT OR REPLACE INTO media_sources(id, item_id, name, container, size, bitrate, path)
+VALUES(?,?,?,?,?,?,?)`},
+		{&s.mediaStream, "insert media stream", `
+INSERT OR REPLACE INTO media_streams(
+  item_id, source_id, stream_index, stream_type, codec, language, display_title,
+  width, height, channels, bitrate, avg_frame_rate, real_frame_rate,
+  external_path, is_external, is_default
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`},
+	}
+	for _, spec := range specs {
+		stmt, err := tx.PrepareContext(ctx, spec.query)
+		if err != nil {
+			s.close()
+			return nil, fmt.Errorf("prepare %s: %w", spec.label, err)
+		}
+		*spec.target = stmt
+	}
+	for idx, table := range itemChildTables {
+		stmt, err := tx.PrepareContext(ctx, `DELETE FROM `+table+` WHERE item_id = ?`)
+		if err != nil {
+			s.close()
+			return nil, fmt.Errorf("prepare clear %s: %w", table, err)
+		}
+		s.clearChild[idx] = stmt
+	}
+	return s, nil
+}
+
+func (s *upsertStmts) close() {
+	for _, stmt := range append([]*sql.Stmt{s.item, s.genre, s.tag, s.studio, s.person, s.itemPerson, s.image, s.mediaSource, s.mediaStream}, s.clearChild...) {
+		if stmt != nil {
+			_ = stmt.Close()
+		}
+	}
+}
+
+// UpsertItems 在一个事务内写入条目及其关联数据。
+//
+// 条目的子表（类型、标签、工作室、人物关联、图片、媒体源）采用
+// "先删后插"策略，保证与内存中的模型严格一致。
+func (s *Store) UpsertItems(ctx context.Context, items []model.Item) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin upsert: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmts, err := prepareUpsertStmts(ctx, tx)
+	if err != nil {
+		return err
+	}
+	defer stmts.close()
+
+	for _, item := range items {
+		if err := upsertItemWithStmts(ctx, stmts, item); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func upsertItemWithStmts(ctx context.Context, stmts *upsertStmts, item model.Item) error {
+	providerIDs, err := json.Marshal(item.ProviderIDs)
+	if err != nil {
+		return fmt.Errorf("marshal provider ids: %w", err)
+	}
+	tags, err := json.Marshal(item.Tags)
+	if err != nil {
+		return fmt.Errorf("marshal tags: %w", err)
+	}
+	if _, err := stmts.item.ExecContext(ctx,
 		item.ID, item.LibraryID, item.RootPath, item.Type, item.Name, item.OriginalTitle,
 		item.SortName, item.Overview, item.ProductionYear, item.PremiereDate,
 		item.CommunityRating, item.OfficialRating, item.RuntimeTicks, item.Container,
 		item.SizeBytes, item.Path, item.Folder, item.DateCreated, item.DateModified,
 		item.NFOPath, item.Series, item.CollectionType, string(providerIDs), string(tags),
-		item.Fingerprint, item.UpdatedAt)
-	if err != nil {
+		item.Fingerprint, item.UpdatedAt); err != nil {
 		return fmt.Errorf("upsert item %s: %w", item.ID, err)
 	}
 
-	for _, table := range []string{"item_genres", "item_tags", "item_studios", "item_people", "images", "media_sources"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE item_id = ?`, item.ID); err != nil {
-			return fmt.Errorf("clear %s for %s: %w", table, item.ID, err)
+	for idx, stmt := range stmts.clearChild {
+		if _, err := stmt.ExecContext(ctx, item.ID); err != nil {
+			return fmt.Errorf("clear %s for %s: %w", itemChildTables[idx], item.ID, err)
 		}
 	}
-	for _, genre := range item.Genres {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO item_genres(item_id, genre) VALUES(?,?)`, item.ID, genre); err != nil {
-			return fmt.Errorf("insert genre: %w", err)
-		}
-	}
-	for _, tag := range item.Tags {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO item_tags(item_id, tag) VALUES(?,?)`, item.ID, tag); err != nil {
-			return fmt.Errorf("insert tag: %w", err)
-		}
-	}
-	for _, studio := range item.Studios {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO item_studios(item_id, studio) VALUES(?,?)`, item.ID, studio); err != nil {
-			return fmt.Errorf("insert studio: %w", err)
+	for _, spec := range []struct {
+		stmt   *sql.Stmt
+		label  string
+		values []string
+	}{
+		{stmts.genre, "genre", item.Genres},
+		{stmts.tag, "tag", item.Tags},
+		{stmts.studio, "studio", item.Studios},
+	} {
+		for _, v := range spec.values {
+			if _, err := spec.stmt.ExecContext(ctx, item.ID, v); err != nil {
+				return fmt.Errorf("insert %s: %w", spec.label, err)
+			}
 		}
 	}
 	for _, person := range item.People {
-		if err := upsertPerson(ctx, tx, person, item.UpdatedAt); err != nil {
-			return err
+		if _, err := stmts.person.ExecContext(ctx, person.PersonID, person.Name, item.UpdatedAt); err != nil {
+			return fmt.Errorf("upsert person %s: %w", person.PersonID, err)
 		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT OR REPLACE INTO item_people(item_id, person_id, type, role, sort_order)
-VALUES(?,?,?,?,?)`, item.ID, person.PersonID, person.Type, person.Role, person.SortOrder); err != nil {
+		if _, err := stmts.itemPerson.ExecContext(ctx, item.ID, person.PersonID, person.Type, person.Role, person.SortOrder); err != nil {
 			return fmt.Errorf("insert item person: %w", err)
 		}
 	}
 	for _, image := range item.Images {
-		if _, err := tx.ExecContext(ctx, `
-INSERT OR REPLACE INTO images(item_id, image_type, idx, path, size_bytes, mtime_ns, width, height, etag, source)
-VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		if _, err := stmts.image.ExecContext(ctx,
 			item.ID, image.Type, image.Index, image.Path, image.SizeBytes,
 			image.MtimeNS, image.Width, image.Height, image.ETag, image.Source); err != nil {
 			return fmt.Errorf("insert image: %w", err)
 		}
 	}
 	for _, source := range item.Sources {
-		if _, err := tx.ExecContext(ctx, `
-INSERT OR REPLACE INTO media_sources(id, item_id, name, container, size, path)
-VALUES(?,?,?,?,?,?)`,
-			source.ID, item.ID, source.Name, source.Container, source.Size, source.Path); err != nil {
+		if _, err := stmts.mediaSource.ExecContext(ctx,
+			source.ID, item.ID, source.Name, source.Container, source.Size, source.Bitrate, source.Path); err != nil {
 			return fmt.Errorf("insert media source: %w", err)
 		}
-	}
-	return nil
-}
-
-// upsertPerson 写入或更新人物基础资料；更新时间只用于新插入记录。
-func upsertPerson(ctx context.Context, tx *sql.Tx, person model.ItemPerson, updatedAt int64) error {
-	_, err := tx.ExecContext(ctx, `
-INSERT INTO people(id, name, updated_at) VALUES(?,?,?)
-ON CONFLICT(id) DO UPDATE SET name=excluded.name`,
-		person.PersonID, person.Name, updatedAt)
-	if err != nil {
-		return fmt.Errorf("upsert person %s: %w", person.PersonID, err)
+		for _, stream := range source.Streams {
+			if _, err := stmts.mediaStream.ExecContext(ctx,
+				item.ID, source.ID, stream.Index, stream.Type, stream.Codec, stream.Language,
+				stream.DisplayTitle, stream.Width, stream.Height, stream.Channels, stream.Bitrate,
+				stream.AverageFrameRate, stream.RealFrameRate, stream.ExternalPath,
+				boolInt(stream.IsExternal), boolInt(stream.IsDefault)); err != nil {
+				return fmt.Errorf("insert media stream: %w", err)
+			}
+		}
 	}
 	return nil
 }
@@ -242,20 +433,35 @@ ON CONFLICT(id) DO UPDATE SET
 
 // deleteItemsTx 在调用方事务内删除条目及其关联数据。
 func deleteItemsTx(ctx context.Context, tx *sql.Tx, ids []string) error {
-	stmt, err := tx.PrepareContext(ctx, `DELETE FROM items WHERE id = ?`)
-	if err != nil {
-		return fmt.Errorf("prepare delete: %w", err)
-	}
-	defer stmt.Close()
-	for _, id := range ids {
-		for _, table := range []string{"item_genres", "item_tags", "item_studios", "item_people", "images", "media_sources"} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE item_id = ?`, id); err != nil {
-				return fmt.Errorf("clear %s for %s: %w", table, id, err)
+	childStmts := make([]*sql.Stmt, len(itemDeleteTables))
+	closeAll := func(main *sql.Stmt) {
+		if main != nil {
+			_ = main.Close()
+		}
+		for _, s := range childStmts {
+			if s != nil {
+				_ = s.Close()
 			}
 		}
-		for _, table := range []string{"item_aliases", "identity_merges"} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE item_id = ?`, id); err != nil {
-				return fmt.Errorf("clear %s for %s: %w", table, id, err)
+	}
+	for idx, table := range itemDeleteTables {
+		s, err := tx.PrepareContext(ctx, `DELETE FROM `+table+` WHERE item_id = ?`)
+		if err != nil {
+			closeAll(nil)
+			return fmt.Errorf("prepare clear %s: %w", table, err)
+		}
+		childStmts[idx] = s
+	}
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM items WHERE id = ?`)
+	if err != nil {
+		closeAll(nil)
+		return fmt.Errorf("prepare delete: %w", err)
+	}
+	defer closeAll(stmt)
+	for _, id := range ids {
+		for idx, childStmt := range childStmts {
+			if _, err := childStmt.ExecContext(ctx, id); err != nil {
+				return fmt.Errorf("clear %s for %s: %w", itemDeleteTables[idx], id, err)
 			}
 		}
 		if _, err := stmt.ExecContext(ctx, id); err != nil {
@@ -344,25 +550,39 @@ type Snapshot struct {
 	People []model.Person
 }
 
+// queryer 是快照读取可用的查询接口，便于在同一读事务内复用。
+type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 // LoadSnapshot 读取全部条目与人物，供构建内存索引。
 func (s *Store) LoadSnapshot(ctx context.Context) (Snapshot, error) {
-	items, err := s.loadItems(ctx)
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("begin snapshot: %w", err)
+	}
+	defer tx.Rollback()
+
+	items, err := s.loadItems(ctx, tx)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	people, err := s.loadPeople(ctx)
+	people, err := s.loadPeople(ctx, tx)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if err := s.attachRelations(ctx, items); err != nil {
+	if err := s.attachRelations(ctx, tx, items); err != nil {
 		return Snapshot{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Snapshot{}, fmt.Errorf("commit snapshot: %w", err)
 	}
 	return Snapshot{Items: items, People: people}, nil
 }
 
 // loadItems 读取 items 表并处理可空字段，不加载关联子表。
-func (s *Store) loadItems(ctx context.Context) ([]model.Item, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *Store) loadItems(ctx context.Context, db queryer) ([]model.Item, error) {
+	rows, err := db.QueryContext(ctx, `
 SELECT id, library_id, root_path, type, name, original_title, sort_name, overview,
        production_year, premiere_date, community_rating, official_rating,
        runtime_ticks, container, size_bytes, path, folder, date_created, date_modified,
@@ -409,8 +629,8 @@ FROM items`)
 }
 
 // loadPeople 读取 people 表并处理可空字段。
-func (s *Store) loadPeople(ctx context.Context) ([]model.Person, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *Store) loadPeople(ctx context.Context, db queryer) ([]model.Person, error) {
+	rows, err := db.QueryContext(ctx, `
 SELECT id, name, original_name, overview, birth_date, gender, folder, image_path, updated_at
 FROM people`)
 	if err != nil {
@@ -440,7 +660,7 @@ FROM people`)
 // attachRelations 把类型标签、标签、工作室、人物、图片与媒体源挂回条目。
 //
 // items.tags 是写入时冗余副本，这里先清空，避免与 item_tags 重复。
-func (s *Store) attachRelations(ctx context.Context, items []model.Item) error {
+func (s *Store) attachRelations(ctx context.Context, db queryer, items []model.Item) error {
 	byID := make(map[string]*model.Item, len(items))
 	for i := range items {
 		byID[items[i].ID] = &items[i]
@@ -449,21 +669,21 @@ func (s *Store) attachRelations(ctx context.Context, items []model.Item) error {
 		items[i].Tags = nil
 	}
 
-	if err := scanChild(ctx, s.db, `SELECT item_id, genre FROM item_genres`, func(itemID, value string) {
+	if err := scanChild(ctx, db, `SELECT item_id, genre FROM item_genres`, func(itemID, value string) {
 		if item, ok := byID[itemID]; ok {
 			item.Genres = append(item.Genres, value)
 		}
 	}); err != nil {
 		return err
 	}
-	if err := scanChild(ctx, s.db, `SELECT item_id, studio FROM item_studios`, func(itemID, value string) {
+	if err := scanChild(ctx, db, `SELECT item_id, studio FROM item_studios`, func(itemID, value string) {
 		if item, ok := byID[itemID]; ok {
 			item.Studios = append(item.Studios, value)
 		}
 	}); err != nil {
 		return err
 	}
-	if err := scanChild(ctx, s.db, `SELECT item_id, tag FROM item_tags`, func(itemID, value string) {
+	if err := scanChild(ctx, db, `SELECT item_id, tag FROM item_tags`, func(itemID, value string) {
 		if item, ok := byID[itemID]; ok {
 			item.Tags = append(item.Tags, value)
 		}
@@ -471,7 +691,7 @@ func (s *Store) attachRelations(ctx context.Context, items []model.Item) error {
 		return err
 	}
 
-	peopleRows, err := s.db.QueryContext(ctx, `
+	peopleRows, err := db.QueryContext(ctx, `
 SELECT p.item_id, p.person_id, p.type, p.role, p.sort_order, COALESCE(pe.name, '')
 FROM item_people p LEFT JOIN people pe ON pe.id = p.person_id`)
 	if err != nil {
@@ -490,7 +710,7 @@ FROM item_people p LEFT JOIN people pe ON pe.id = p.person_id`)
 		}
 	}
 
-	imageRows, err := s.db.QueryContext(ctx, `
+	imageRows, err := db.QueryContext(ctx, `
 SELECT item_id, image_type, idx, path, size_bytes, mtime_ns, width, height, etag, COALESCE(source,'')
 FROM images`)
 	if err != nil {
@@ -508,26 +728,56 @@ FROM images`)
 		}
 	}
 
-	sourceRows, err := s.db.QueryContext(ctx, `SELECT id, item_id, name, container, size, path FROM media_sources`)
+	sourceRows, err := db.QueryContext(ctx, `SELECT id, item_id, name, container, size, COALESCE(bitrate, 0), path FROM media_sources`)
 	if err != nil {
 		return fmt.Errorf("query media sources: %w", err)
 	}
 	defer sourceRows.Close()
+	sourceByID := make(map[string]*model.MediaSource)
 	for sourceRows.Next() {
 		var source model.MediaSource
 		if err := sourceRows.Scan(&source.ID, &source.ItemID, &source.Name,
-			&source.Container, &source.Size, &source.Path); err != nil {
+			&source.Container, &source.Size, &source.Bitrate, &source.Path); err != nil {
 			return fmt.Errorf("scan media sources: %w", err)
 		}
 		if item, ok := byID[source.ItemID]; ok {
 			item.Sources = append(item.Sources, source)
+			sourceByID[source.ID] = &item.Sources[len(item.Sources)-1]
 		}
 	}
-	return nil
+	if err := sourceRows.Err(); err != nil {
+		return fmt.Errorf("read media sources: %w", err)
+	}
+
+	streamRows, err := db.QueryContext(ctx, `
+SELECT item_id, source_id, stream_index, stream_type, COALESCE(codec,''), COALESCE(language,''),
+       COALESCE(display_title,''), width, height, channels, bitrate, avg_frame_rate, real_frame_rate,
+       COALESCE(external_path,''), is_external, is_default
+FROM media_streams ORDER BY item_id, source_id, stream_index`)
+	if err != nil {
+		return fmt.Errorf("query media streams: %w", err)
+	}
+	defer streamRows.Close()
+	for streamRows.Next() {
+		var stream model.MediaStream
+		var isExt, isDef int
+		if err := streamRows.Scan(&stream.ItemID, &stream.SourceID, &stream.Index, &stream.Type,
+			&stream.Codec, &stream.Language, &stream.DisplayTitle, &stream.Width, &stream.Height,
+			&stream.Channels, &stream.Bitrate, &stream.AverageFrameRate, &stream.RealFrameRate,
+			&stream.ExternalPath, &isExt, &isDef); err != nil {
+			return fmt.Errorf("scan media streams: %w", err)
+		}
+		stream.IsExternal = isExt != 0
+		stream.IsDefault = isDef != 0
+		if source, ok := sourceByID[stream.SourceID]; ok {
+			source.Streams = append(source.Streams, stream)
+		}
+	}
+	return streamRows.Err()
 }
 
 // scanChild 执行两列查询并把结果逐行回调给调用方。
-func scanChild(ctx context.Context, db *sql.DB, query string, fn func(itemID, value string)) error {
+func scanChild(ctx context.Context, db queryer, query string, fn func(itemID, value string)) error {
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return fmt.Errorf("query %s: %w", query, err)
@@ -571,9 +821,16 @@ func (s *Store) RecordScanRun(ctx context.Context, libraryID string, started, fi
 // LastScanAt 返回最近一次扫描完成的时间。
 func (s *Store) LastScanAt(ctx context.Context) (int64, error) {
 	var finished sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT MAX(finished_at) FROM scan_runs`).Scan(&finished)
+	err := s.reader().QueryRowContext(ctx, `SELECT MAX(finished_at) FROM scan_runs`).Scan(&finished)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("query last scan: %w", err)
 	}
 	return finished.Int64, nil
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }

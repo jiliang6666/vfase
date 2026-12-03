@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_analysis_jobs_due
   ON analysis_jobs(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_item
+  ON analysis_runs(item_id);
 `
 
 // Store 是 analysis.db 的句柄。
@@ -61,7 +63,7 @@ type Store struct {
 
 // Open 打开或创建 analysis.db。
 func Open(path string) (*Store, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)&_pragma=synchronous(NORMAL)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open analysis: %w", err)

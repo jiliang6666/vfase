@@ -42,11 +42,27 @@ func createSQLiteObject(t *testing.T, path, statement string) {
 	db.Close()
 }
 
+type startupLog struct {
+	bytes.Buffer
+	ready chan struct{}
+}
+
+func (log *startupLog) Write(data []byte) (int, error) {
+	written, err := log.Buffer.Write(data)
+	if log.ready != nil && bytes.Contains(data, []byte(`msg="vfast listening"`)) {
+		close(log.ready)
+		log.ready = nil
+	}
+	return written, err
+}
+
 func runWithCancel(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var out, errOut bytes.Buffer
+	ready := make(chan struct{})
+	out := startupLog{ready: ready}
+	var errOut bytes.Buffer
 	result := make(chan int, 1)
 	go func() {
 		result <- run(ctx, args, &out, &errOut)
@@ -54,8 +70,10 @@ func runWithCancel(t *testing.T, args ...string) (int, string, string) {
 	select {
 	case code := <-result:
 		return code, out.String(), errOut.String()
-	case <-time.After(200 * time.Millisecond):
+	case <-ready:
 		cancel()
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not finish startup")
 	}
 	select {
 	case code := <-result:

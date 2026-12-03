@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"vfast/internal/index"
 	"vfast/internal/model"
 	"vfast/internal/sidecar"
 )
@@ -47,10 +48,7 @@ func (s *Server) handleJellyfinUpdateItem(w http.ResponseWriter, r *http.Request
 			jellyfinError(w, http.StatusInternalServerError, "failed to update person")
 			return
 		}
-		if err := s.ReloadIndex(r.Context()); err != nil {
-			jellyfinError(w, http.StatusInternalServerError, "failed to reload index")
-			return
-		}
+		s.applyItemMutation(index.Mutation{Person: &person})
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -59,6 +57,7 @@ func (s *Server) handleJellyfinUpdateItem(w http.ResponseWriter, r *http.Request
 		jellyfinError(w, http.StatusNotFound, "item not found")
 		return
 	}
+	item = cloneItemForWrite(item)
 	var raw map[string]json.RawMessage
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&raw); err != nil {
 		jellyfinError(w, http.StatusBadRequest, "invalid item body")
@@ -74,10 +73,7 @@ func (s *Server) handleJellyfinUpdateItem(w http.ResponseWriter, r *http.Request
 		jellyfinError(w, http.StatusInternalServerError, "failed to save metadata")
 		return
 	}
-	if err := s.ReloadIndex(r.Context()); err != nil {
-		jellyfinError(w, http.StatusInternalServerError, "failed to reload index")
-		return
-	}
+	s.applyItemMutation(index.Mutation{Upsert: &updated})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -264,13 +260,14 @@ func (s *Server) handleJellyfinImageUpload(w http.ResponseWriter, r *http.Reques
 		jellyfinError(w, http.StatusNotFound, "item not found")
 		return
 	}
+	item = cloneItemForWrite(item)
 	kind := canonicalImageType(r.PathValue("type"))
 	if kind == "" {
 		jellyfinError(w, http.StatusBadRequest, "unsupported image type")
 		return
 	}
-	index, err := strconv.Atoi(r.PathValue("index"))
-	if err != nil || index < 0 {
+	imgIndex, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || imgIndex < 0 {
 		jellyfinError(w, http.StatusBadRequest, "invalid image index")
 		return
 	}
@@ -289,7 +286,7 @@ func (s *Server) handleJellyfinImageUpload(w http.ResponseWriter, r *http.Reques
 		jellyfinError(w, http.StatusBadRequest, "unsupported image data")
 		return
 	}
-	name := imageFilename(kind, index)
+	name := imageFilename(kind, imgIndex)
 	path := filepath.Join(item.Folder, name)
 	if !s.pathWithinLibrary(item.LibraryID, path) {
 		jellyfinError(w, http.StatusForbidden, "image path is outside the library")
@@ -305,14 +302,14 @@ func (s *Server) handleJellyfinImageUpload(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	imageValue := model.Image{
-		ItemID: item.ID, Type: kind, Index: index, Path: path,
+		ItemID: item.ID, Type: kind, Index: imgIndex, Path: path,
 		SizeBytes: info.Size(), MtimeNS: info.ModTime().UnixNano(),
 		Width: config.Width, Height: config.Height,
 		ETag: shortETag(path, info.Size(), info.ModTime().UnixNano()), Source: "api",
 	}
 	replaced := false
 	for position := range item.Images {
-		if strings.EqualFold(item.Images[position].Type, kind) && item.Images[position].Index == index {
+		if strings.EqualFold(item.Images[position].Type, kind) && item.Images[position].Index == imgIndex {
 			item.Images[position] = imageValue
 			replaced = true
 			break
@@ -326,11 +323,27 @@ func (s *Server) handleJellyfinImageUpload(w http.ResponseWriter, r *http.Reques
 		jellyfinError(w, http.StatusInternalServerError, "failed to update image index")
 		return
 	}
-	if err := s.ReloadIndex(r.Context()); err != nil {
-		jellyfinError(w, http.StatusInternalServerError, "failed to reload index")
-		return
-	}
+	s.thumbnails.EvictItem(item.ID)
+	s.applyItemMutation(index.Mutation{Upsert: &item})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func cloneItemForWrite(item model.Item) model.Item {
+	item.ProviderIDs = cloneStringMap(item.ProviderIDs)
+	item.Tags = append([]string(nil), item.Tags...)
+	item.Genres = append([]string(nil), item.Genres...)
+	item.Studios = append([]string(nil), item.Studios...)
+	item.People = append([]model.ItemPerson(nil), item.People...)
+	item.Images = append([]model.Image(nil), item.Images...)
+	if item.Sources != nil {
+		sources := make([]model.MediaSource, len(item.Sources))
+		copy(sources, item.Sources)
+		for position := range sources {
+			sources[position].Streams = append([]model.MediaStream(nil), sources[position].Streams...)
+		}
+		item.Sources = sources
+	}
+	return item
 }
 
 func canonicalImageType(value string) string {
@@ -440,9 +453,7 @@ func (s *Server) handleJellyfinDeleteItem(w http.ResponseWriter, r *http.Request
 		jellyfinError(w, http.StatusInternalServerError, "failed to delete item")
 		return
 	}
-	if err := s.ReloadIndex(r.Context()); err != nil {
-		jellyfinError(w, http.StatusInternalServerError, "failed to reload index")
-		return
-	}
+	s.evictItemCaches([]string{item.ID})
+	s.applyItemMutation(index.Mutation{DeleteID: item.ID})
 	w.WriteHeader(http.StatusNoContent)
 }

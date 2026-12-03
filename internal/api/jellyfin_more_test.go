@@ -436,15 +436,21 @@ func TestJellyfinPlaybackNoSourceAndFilesystemErrors(t *testing.T) {
 	if !ok {
 		t.Fatal("scanned item missing from index")
 	}
-	subtitle := filepath.Join(original.Folder, "API-001.srt")
-	if err := os.WriteFile(subtitle, []byte("1\n"), 0o644); err != nil {
+	unscannedSubtitle := filepath.Join(original.Folder, "unscanned-stray.srt")
+	if err := os.WriteFile(unscannedSubtitle, []byte("1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !hasLocalSubtitle(original) {
-		t.Fatal("subtitle not detected")
-	}
-	original.Folder = filepath.Join(t.TempDir(), "missing")
 	if hasLocalSubtitle(original) {
-		t.Fatal("missing subtitle folder accepted")
+		t.Fatal("unscanned disk subtitle should not trigger per-item disk I/O")
+	}
+	original.Sources = append(original.Sources, model.MediaSource{
+		Streams: []model.MediaStream{{Type: "Subtitle", IsExternal: true}},
+	})
+	if !hasLocalSubtitle(original) {
+		t.Fatal("scanned subtitle stream not detected")
+	}
+	original.Sources = nil
+	if hasLocalSubtitle(original) {
+		t.Fatal("empty sources should not report subtitle")
 	}
 }

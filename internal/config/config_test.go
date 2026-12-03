@@ -154,3 +154,21 @@ func TestIsWithinError(t *testing.T) {
 		t.Fatal("child should be within parent")
 	}
 }
+
+func TestResolvedTranscodeDirAndValidation(t *testing.T) {
+	cfg := Config{DataDir: "/var/lib/vfast", Tokens: Tokens{Admin: "a"}, Sidecar: Sidecar{Primary: "nfo"}}
+	if got := cfg.ResolvedTranscodeDir(); got != filepath.Join("/var/lib/vfast", "transcode") {
+		t.Fatalf("default transcode dir = %q", got)
+	}
+	cfg.TranscodeDir = " /dev/shm/vfast-transcode/ "
+	if got := cfg.ResolvedTranscodeDir(); got != filepath.Clean("/dev/shm/vfast-transcode") {
+		t.Fatalf("configured transcode dir = %q", got)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid transcode_dir rejected: %v", err)
+	}
+	cfg.TranscodeDir = "/tmp/bad\x00path"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("transcode_dir with NUL byte should fail")
+	}
+}

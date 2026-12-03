@@ -17,6 +17,14 @@ const expectedIds = [
   'apiDocGroups',
   'apiDocSearch',
   'apiDocStatus',
+  'apiTestBody',
+  'apiTestConfirm',
+  'apiTestHistory',
+  'apiTestPanel',
+  'apiTestParams',
+  'apiTestPreview',
+  'apiTestResult',
+  'apiTestRun',
   'backfillNow',
   'backfillOnStart',
   'connect',
@@ -25,7 +33,40 @@ const expectedIds = [
   'createToken',
   'dismissToken',
   'frames',
+  'forgetConnection',
   'height',
+  'movieLibrary',
+  'movieUser',
+  'movieFavoriteFilter',
+  'movieResume',
+  'movieRows',
+  'movieSearch',
+  'movieSort',
+  'movieStatus',
+  'movieSummary',
+  'movieWatched',
+  'moviePrev',
+  'movieNext',
+  'moviePageInfo',
+  'movieEditor',
+  'movieEditorForm',
+  'movieEditId',
+  'movieEditorName',
+  'movieEditUser',
+  'moviePositionMinutes',
+  'moviePlayCount',
+  'movieLastPlayed',
+  'moviePlayed',
+  'movieEditFavorite',
+  'movieEditStatus',
+  'saveMovie',
+  'closeMovieEditor',
+  'cancelMovieEditor',
+  'historyKey',
+  'historyFields',
+  'historySyncForm',
+  'historySyncStatus',
+  'historyURL',
   'issuedToken',
   'libraryEditorForm',
   'libraryId',
@@ -34,7 +75,9 @@ const expectedIds = [
   'libraryRoots',
   'librarySettingsStatus',
   'refreshTokens',
-  'refreshLibraries',
+  'scanAllLibraries',
+  'refreshMovies',
+  'refreshSchedules',
   'reloadDocs',
   'reload',
   'resetWeights',
@@ -42,15 +85,58 @@ const expectedIds = [
   'save',
   'saveNote',
   'scanNow',
+  'runAnalysisSchedule',
+  'runScanSchedule',
+  'scheduleHistory',
+  'scheduleStatus',
   'statAnalyzed',
+  'statSeries',
+  'statEpisodes',
+  'statHours',
+  'statAvgRating',
+  'statWithOverview',
+  'statWithImages',
   'statFavorites',
   'statFailed',
   'statItems',
+  'statMovies',
   'statPending',
   'statPlayed',
   'statPlays',
   'statResume',
   'statSessions',
+  'statActors',
+  'statTags',
+  'statStudios',
+  'statRecent7',
+  'statRecent30',
+  'statAvgPlays',
+  'overviewLibraries',
+  'overviewYears',
+  'overviewGenres',
+  'overviewTags',
+  'overviewStudios',
+  'overviewActors',
+  'overviewDecades',
+  'overviewRatings',
+  'overviewRuntimes',
+  'pageTitle',
+  'pageLede',
+  'pbAllowAV1',
+  'pbCapabilitiesDetail',
+  'pbCapabilitiesSummary',
+  'pbDevice',
+  'pbHWAccel',
+  'pbIdleTimeout',
+  'pbMax1080p',
+  'pbMax4K',
+  'pbMax720p',
+  'pbMaxRemux',
+  'pbSegmentSeconds',
+  'pbSessionRows',
+  'pbSessionsStatus',
+  'refreshPlayback',
+  'syncHistory',
   'timeout',
   'timezone',
   'toast',
@@ -79,6 +165,14 @@ const expectedApiPaths = [
   '/api/v1/analysis/backfill',
   '/api/v1/api-docs',
   '/api/v1/library-settings',
+  '/api/v1/movies',
+  '/api/v1/movies/',
+  '/api/v1/overview',
+  '/api/v1/playback/cache',
+  '/api/v1/playback/status',
+  '/api/v1/playback/transcodes/',
+  '/api/v1/users',
+  '/api/v1/schedules',
   '/api/v1/scan',
   '/api/v1/settings',
   '/api/v1/tokens',
@@ -379,6 +473,13 @@ class FakeElement {
     }
   }
 
+  remove() {
+    if (!this.parentNode) return;
+    const index = this.parentNode.children.indexOf(this);
+    if (index >= 0) this.parentNode.children.splice(index, 1);
+    this.parentNode = null;
+  }
+
   select() {}
 
   setSelectionRange() {}
@@ -541,6 +642,12 @@ function matchSelector(element, selector) {
     if (Object.hasOwn(element.data, name)) {
       return expected === undefined || String(element.data[name]) === expected;
     }
+    if (name.startsWith('data-')) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+      if (Object.hasOwn(element.dataset, key)) {
+        return expected === undefined || String(element.dataset[key]) === expected;
+      }
+    }
     const actual = element.getAttribute(name);
     return actual !== null && (expected === undefined || actual === expected);
   }
@@ -557,9 +664,30 @@ function buildDocument(html) {
   };
 
   const page = add(document.body, 'div', '', {});
+  add(page, 'h1', 'pageTitle');
+  add(page, 'p', 'pageLede');
   const main = add(page, 'main', '');
+  const apiDocs = add(main, 'section', 'api-docs');
+  add(apiDocs, 'div', 'apiDocGroups');
+  const apiTestPanel = add(apiDocs, 'section', 'apiTestPanel');
+  apiTestPanel.classList.add('hidden');
+  const apiTestForm = add(apiTestPanel, 'form', 'apiTestForm');
+  add(apiTestForm, 'div', 'apiTestParams');
+  add(apiTestForm, 'textarea', 'apiTestBody');
+  add(apiTestForm, 'input', 'apiTestFile', {type: 'file'});
+  add(apiTestForm, 'input', 'apiTestConfirm', {type: 'checkbox'});
+  add(apiTestForm, 'button', 'apiTestRun', {type: 'submit'});
+  add(apiTestPanel, 'p', 'apiTestResult');
+  add(apiTestPanel, 'pre', 'apiTestPreview');
+  add(apiDocs, 'ol', 'apiTestHistory');
   const rail = add(page, 'aside', '');
-  const connectForm = add(rail, 'form', 'connectForm');
+  const connectionCard = add(page, 'section', 'connectionCard', {dataset: {pagePanel: 'overview'}});
+  connectionCard.setAttribute('data-page-panel', 'overview');
+  connectionCard.setAttribute('hidden', '');
+  const connectionRequired = add(page, 'p', 'connectionRequired');
+  connectionRequired.setAttribute('hidden', '');
+  add(connectionRequired, 'a', 'connectFromOverview');
+  const connectForm = add(connectionCard, 'form', 'connectForm');
   add(connectForm, 'input', 'token', {type: 'password', name: 'token'});
   add(connectForm, 'button', 'connect', {type: 'submit'});
   add(rail, 'p', 'connection', {textContent: '输入管理员令牌后加载配置。'});
@@ -567,16 +695,38 @@ function buildDocument(html) {
 
   const stats = add(page, 'section', '');
   for (const id of [
-    'statItems', 'statAnalyzed', 'statPending', 'statFailed',
-    'statFavorites', 'statPlayed', 'statResume', 'statPlays', 'statSessions'
+    'statItems', 'statMovies', 'statAnalyzed', 'statPending', 'statFailed',
+    'statSeries', 'statEpisodes', 'statHours', 'statAvgRating', 'statWithOverview', 'statWithImages',
+    'statFavorites', 'statPlayed', 'statResume', 'statPlays', 'statSessions',
+    'statActors', 'statTags', 'statStudios', 'statRecent7', 'statRecent30', 'statAvgPlays'
   ]) {
     add(stats, 'strong', id, {textContent: '—'});
   }
+  for (const id of ['overviewLibraries', 'overviewYears', 'overviewGenres', 'overviewTags',
+    'overviewStudios', 'overviewActors', 'overviewDecades', 'overviewRatings', 'overviewRuntimes']) {
+    add(stats, 'div', id);
+  }
+  add(stats, 'p', 'playbackMetricsEmpty', {textContent: '连接后查看播放协商数据。'});
+  const playbackMetrics = add(stats, 'div', 'playbackMetricsCards');
+  playbackMetrics.hidden = true;
+  for (const mode of ['Direct', 'Remux', 'Transcode']) {
+    for (const field of ['Count', 'Share', 'Latency']) add(playbackMetrics, 'span', `pb${mode}${field}`);
+  }
 
   const libraries = add(main, 'section', 'libraries');
+  const history = add(main, 'section', 'jellyfin-history');
+  const historyForm = add(history, 'form', 'historySyncForm');
+  add(historyForm, 'input', 'historyURL', {type: 'url'});
+  add(historyForm, 'input', 'historyKey', {type: 'password'});
+  const historyFields = add(historyForm, 'fieldset', 'historyFields');
+  for (const [, value, checked] of html.matchAll(/<input type="checkbox" name="history-field" value="([^"]+)"( checked)?>/g)) {
+    add(historyFields, 'input', '', {type: 'checkbox', value, checked: Boolean(checked)});
+  }
+  add(historyForm, 'button', 'syncHistory', {type: 'submit'});
+  add(historyForm, 'p', 'historySyncStatus');
   const libraryListPanel = add(libraries, 'section', '');
   add(libraryListPanel, 'p', 'librarySettingsStatus');
-  add(libraryListPanel, 'button', 'refreshLibraries', {type: 'button'});
+  add(libraryListPanel, 'button', 'scanAllLibraries', {type: 'button'});
   add(libraryListPanel, 'div', 'libraryList');
   const libraryEditor = add(libraries, 'section', '');
   add(libraryEditor, 'h3', 'libraryEditorTitle');
@@ -590,8 +740,45 @@ function buildDocument(html) {
   add(libraryForm, 'div', 'libraryRoots');
   add(libraryForm, 'p', 'libraryEditorStatus');
   add(libraryForm, 'button', 'saveLibrary', {type: 'submit'});
-  add(libraryForm, 'button', 'scanLibrary', {type: 'button'});
   add(libraryForm, 'button', 'resetLibrary', {type: 'button'});
+
+  const movies = add(main, 'section', 'movies');
+  add(movies, 'input', 'movieSearch', {type: 'search'});
+  add(movies, 'select', 'movieUser');
+  add(movies, 'select', 'movieLibrary');
+  add(movies, 'select', 'movieWatched');
+  add(movies, 'select', 'movieFavoriteFilter');
+  add(movies, 'select', 'movieResume');
+  add(movies, 'select', 'movieSort');
+  add(movies, 'button', 'refreshMovies', {type: 'button'});
+  add(movies, 'div', 'movieSummary');
+  add(movies, 'tbody', 'movieRows');
+  add(movies, 'p', 'movieStatus');
+  add(movies, 'button', 'moviePrev', {type: 'button'});
+  add(movies, 'button', 'movieNext', {type: 'button'});
+  add(movies, 'span', 'moviePageInfo');
+  const editor = add(movies, 'dialog', 'movieEditor');
+  const editorForm = add(editor, 'form', 'movieEditorForm');
+  add(editorForm, 'input', 'movieEditId', {type: 'hidden'});
+  add(editorForm, 'p', 'movieEditorName');
+  add(editorForm, 'input', 'movieEditUser', {type: 'text'});
+  add(editorForm, 'input', 'moviePositionMinutes', {type: 'number'});
+  add(editorForm, 'input', 'moviePlayCount', {type: 'number'});
+  add(editorForm, 'input', 'movieLastPlayed', {type: 'datetime-local'});
+  add(editorForm, 'input', 'moviePlayed', {type: 'checkbox'});
+  add(editorForm, 'input', 'movieEditFavorite', {type: 'checkbox'});
+  add(editorForm, 'p', 'movieEditStatus');
+  add(editorForm, 'button', 'saveMovie', {type: 'submit'});
+  add(editorForm, 'button', 'closeMovieEditor', {type: 'button'});
+  add(editorForm, 'button', 'cancelMovieEditor', {type: 'button'});
+
+  const playback = add(main, 'section', 'playback');
+  add(playback, 'button', 'refreshPlayback', {type: 'button'});
+  add(playback, 'button', 'clearPlaybackCache', {type: 'button'});
+  add(playback, 'p', 'pbCacheStatus', {textContent: '连接后加载缓存占用。'});
+  const cacheSizes = add(playback, 'div', 'pbCacheSizes');
+  add(cacheSizes, 'span', 'pbTranscodeBytes', {textContent: '—'});
+  add(cacheSizes, 'span', 'pbThumbnailBytes', {textContent: '—'});
 
   const analysis = add(main, 'section', 'analysis');
   for (const id of ['autoNew', 'backfillOnStart', 'workers', 'frames', 'width', 'height', 'timeout']) {
@@ -618,6 +805,9 @@ function buildDocument(html) {
 
   const schedule = add(main, 'section', 'schedule');
   add(schedule, 'span', 'timezone');
+  add(schedule, 'button', 'runScanSchedule', {type: 'button'});
+  add(schedule, 'button', 'runAnalysisSchedule', {type: 'button'});
+  add(schedule, 'p', 'scheduleStatus');
   for (const name of ['scan', 'analysis']) {
     const block = add(schedule, 'div', '', {data: {'data-schedule': name}});
     const enabled = add(block, 'input', '', {type: 'checkbox'});
@@ -636,6 +826,7 @@ function buildDocument(html) {
     dailyTime.setAttribute('data-schedule-time', '');
     meta.setAttribute('data-schedule-meta', '');
   }
+  add(schedule, 'div', 'scheduleHistory');
 
   const tokens = add(main, 'section', 'tokens');
   const form = add(tokens, 'form', 'tokenCreateForm');
@@ -700,7 +891,7 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
-function createHarness(route) {
+function createHarness(route, page = 'overview', storedToken = '', sessionToken = '', storedValues = []) {
   const html = readPage();
   const script = inlineScript(html);
   const {document, main} = buildDocument(html);
@@ -711,7 +902,8 @@ function createHarness(route) {
 
   const fetch = async (url, options = {}) => {
     const headers = {};
-    for (const [key, value] of Object.entries(options.headers || {})) {
+    const entries = options.headers instanceof Headers ? options.headers.entries() : Object.entries(options.headers || {});
+    for (const [key, value] of entries) {
       headers[key.toLowerCase()] = value;
     }
     const call = {
@@ -719,7 +911,8 @@ function createHarness(route) {
       method: options.method || 'GET',
       token: String(headers.authorization || '').replace(/^Bearer\s+/i, ''),
       headers,
-      body: options.body
+      body: options.body,
+      signal: options.signal
     };
     calls.push(call);
     return route(call);
@@ -728,6 +921,19 @@ function createHarness(route) {
   const context = vm.createContext({
     document,
     window: null,
+    location: {pathname: `/admin/${page}`, hash: '', origin: 'http://127.0.0.1:8090'},
+    localStorage: {
+      values: new Map([...storedValues, ...(storedToken ? [['vfast.admin.token', storedToken]] : [])]),
+      getItem(key) { return this.values.has(key) ? this.values.get(key) : null; },
+      setItem(key, value) { this.values.set(key, String(value)); },
+      removeItem(key) { this.values.delete(key); }
+    },
+    sessionStorage: {
+      values: new Map(sessionToken ? [['vfast.session.token', sessionToken]] : []),
+      getItem(key) { return this.values.get(key) ?? null; },
+      setItem(key, value) { this.values.set(key, String(value)); },
+      removeItem(key) { this.values.delete(key); }
+    },
     navigator: {clipboard: null},
     fetch,
     console,
@@ -740,7 +946,13 @@ function createHarness(route) {
     Math,
     JSON,
     Promise,
+    URL,
+    Headers,
+    AbortController,
+    TextDecoder,
+    performance,
     encodeURIComponent,
+    URLSearchParams,
     FormData: FakeFormData,
     setInterval(callback, delay) {
       const id = nextTimer++;
@@ -789,6 +1001,7 @@ function createHarness(route) {
     main,
     calls,
     intervals,
+    timers,
     settle,
     connect
   };
@@ -810,7 +1023,7 @@ test('保留现有控件 ID 与 API 路径', () => {
   for (const apiPath of expectedApiPaths) {
     assert.ok(html.includes(`"${apiPath}`), `缺少现有 API 路径 ${apiPath}`);
   }
-  for (const id of ['refreshLibraries', 'saveLibrary', 'reload', 'save', 'createToken']) {
+  for (const id of ['scanAllLibraries', 'saveLibrary', 'reload', 'save', 'createToken']) {
     assert.doesNotMatch(openingTag(html, id), /\bdisabled\b/i, `#${id} 不应在首屏静态禁用`);
   }
 });
@@ -871,7 +1084,7 @@ test('重连失败时保留已有连接和旧令牌', async () => {
       return jsonResponse({queued: 0});
     }
     throw new Error(`未处理请求: ${call.method} ${call.url} (${call.token})`);
-  });
+  }, 'tokens');
 
   await harness.connect('old-token');
   assert.equal(harness.document.getElementById('workers').value, '3');
@@ -907,7 +1120,7 @@ test('启动扫描期间编辑区保留焦点且不禁用输入', async () => {
     if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
     if (call.url === '/api/v1/scan') return scanGate.promise;
     throw new Error(`未处理请求: ${call.method} ${call.url}`);
-  });
+  }, 'tokens');
 
   await harness.connect('old-token');
   const workers = harness.document.getElementById('workers');
@@ -1024,7 +1237,7 @@ test('连接前和列表加载期间都能选择令牌权限', async () => {
     }
     if (call.url === '/api/v1/tokens' && call.method === 'GET') return tokensGate.promise;
     throw new Error(`未处理请求: ${call.method} ${call.url}`);
-  });
+  }, 'tokens');
   const document = harness.document;
   const role = document.getElementById('tokenRole');
   const name = document.getElementById('tokenName');
@@ -1068,7 +1281,7 @@ test('首次成功连接后才加载令牌，且令牌 busy 不影响配置编�
       return createGate.promise;
     }
     throw new Error(`未处理请求: ${call.method} ${call.url}`);
-  });
+  }, 'tokens');
 
   harness.document.getElementById('token').value = 'old-token';
   harness.document.getElementById('connect').click();
@@ -1226,14 +1439,119 @@ test('保存配置失败时保留错误状态而不是显示已保存', async ()
   assert.match(harness.document.getElementById('saveNote').textContent, /保存失败.*数据目录不可写/);
 });
 
-test('刷新媒体库同时更新已收录条目统计', async () => {
-  let settingsCalls = 0;
+test('管理员可以同步 Jellyfin 历史，完成后更新行为统计', async () => {
+  const pending = deferred();
+  let synced = false;
+  let submissions = 0;
   const harness = createHarness(async (call) => {
     if (call.url === '/api/v1/settings') {
-      settingsCalls++;
       return jsonResponse({
         settings: sampleSettings,
-        runtime: {items: settingsCalls === 1 ? 1 : 2, analyzed: 0, pending: 0, feature_failed: 0, analysis_available: true},
+        runtime: {behavior: {favorites: synced ? 1 : 0}},
+        can_manage_tokens: call.token === 'admin-token',
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    if (call.url === '/api/v1/api-docs') return jsonResponse({routes: []});
+    if (call.url === '/api/v1/jellyfin/history-sync') {
+      if (++submissions === 1) return failureResponse('Jellyfin API Key 无效');
+      return pending.promise;
+    }
+    throw new Error(`未处理请求 ${call.url}`);
+  });
+  const input = (id) => harness.document.getElementById(id);
+  const button = input('syncHistory');
+  const status = input('historySyncStatus');
+  const fieldset = input('historyFields');
+  const options = fieldset.querySelectorAll('input');
+  assert.deepEqual(options.filter((option) => option.checked).map((option) => option.value),
+    ['user_profiles', 'played', 'playback_progress', 'play_count', 'last_played', 'favorites']);
+  assert.equal(button.disabled, true);
+  await harness.connect('write-token');
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /管理员令牌/);
+  await harness.connect('admin-token');
+  assert.equal(button.disabled, false);
+  input('historyURL').value = 'http://nas:8096/jellyfin';
+  input('historyKey').value = 'source-key';
+  options.forEach((option) => { option.checked = false; });
+  input('historySyncForm').requestSubmit(button);
+  await harness.settle();
+  assert.match(status.textContent, /至少选择一项/);
+  assert.equal(harness.document.activeElement, options[0]);
+  assert.equal(submissions, 0);
+  assert.equal(input('historyKey').value, 'source-key');
+  options[2].checked = options[5].checked = true;
+  input('historySyncForm').requestSubmit(button);
+  await harness.settle();
+  assert.match(status.textContent, /API Key 无效/);
+  assert.equal(button.disabled, false);
+  assert.equal(fieldset.disabled, false);
+  assert.deepEqual(options.filter((option) => option.checked).map((option) => option.value),
+    ['playback_progress', 'favorites']);
+  input('historyKey').value = 'source-key';
+  input('historySyncForm').requestSubmit(button);
+  await harness.settle();
+  assert.equal(button.disabled, true);
+  assert.equal(fieldset.disabled, true);
+  assert.equal(input('historyKey').value, '');
+  assert.match(status.textContent, /正在读取/);
+  const submit = harness.calls.find((call) => call.url === '/api/v1/jellyfin/history-sync');
+  assert.equal(submit.method, 'POST');
+  assert.equal(submit.token, 'admin-token');
+  assert.deepEqual(JSON.parse(submit.body), {url: 'http://nas:8096/jellyfin', api_key: 'source-key',
+    fields: ['playback_progress', 'favorites']});
+  synced = true;
+  pending.resolve(jsonResponse({users: 1, written: 1, unchanged: 0, preserved: 0, unmatched: 2, ambiguous: 0}));
+  await harness.settle();
+  assert.match(status.textContent, /用户 1.*写入 1.*未匹配 2/);
+  assert.equal(input('statFavorites').textContent, '1');
+  assert.equal(button.disabled, false);
+  assert.equal(fieldset.disabled, false);
+});
+
+test('定时任务最近执行与说明、记录保持可见间距', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {items: 1, analyzed: 1, pending: 0, analysis_available: true},
+        schedules: {},
+        default_similarity: sampleSettings.similarity,
+        timezone: 'Asia/Shanghai'
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/schedules') {
+      return jsonResponse({items: [{
+        name: 'scan', config: {}, status: {},
+        history: [{task: 'scan', trigger: 'manual', status: 'succeeded', started_at: 1770000000}]
+      }]});
+    }
+    throw new Error(`未处理请求 ${call.url}`);
+  }, 'schedules');
+  await harness.connect('read-token');
+  await harness.settle();
+  const css = readPage().match(/\.task-history\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(css, /padding:\s*18px 20px/);
+  assert.match(readPage(), /#scheduleHistory:not\(:empty\)\s*\{[^}]*margin-top:\s*14px/);
+  assert.match(readPage(), /\.task-run\s*\{[^}]*padding:\s*11px 0/);
+  assert.match(harness.document.getElementById('scheduleHistory').textContent, /扫描媒体库 · 成功/);
+});
+
+test('概览分别显示条目总数和影片数，状态刷新后同步更新', async () => {
+  let settingsCalls = 0;
+  const counts = [
+    {items: 4, types: {Movie: 2, Series: 1, Episode: 1}},
+    {items: 5, types: {Movie: 3, Series: 1, Episode: 1}},
+    {items: 1, types: {Episode: 1}},
+  ];
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {...counts[settingsCalls++], analysis_available: true},
         default_similarity: sampleSettings.similarity
       });
     }
@@ -1244,15 +1562,18 @@ test('刷新媒体库同时更新已收录条目统计', async () => {
     throw new Error(`未处理请求: ${call.method} ${call.url}`);
   });
 
+  const items = harness.document.getElementById('statItems');
+  const movies = harness.document.getElementById('statMovies');
+  assert.equal(movies.textContent, '—');
   await harness.connect('admin-token');
-  assert.equal(harness.document.getElementById('statItems').textContent, '1');
-  harness.document.getElementById('refreshLibraries').click();
-  await harness.settle();
-  assert.equal(harness.document.getElementById('statItems').textContent, '2');
-  assert.equal(
-    harness.calls.filter((call) => call.url === '/api/v1/library-settings' && call.method === 'GET').length,
-    2
-  );
+  assert.equal(items.textContent, '4');
+  assert.equal(movies.textContent, '2');
+  await harness.context.refreshRuntimeStatus('admin-token');
+  assert.equal(items.textContent, '5');
+  assert.equal(movies.textContent, '3');
+  await harness.context.refreshRuntimeStatus('admin-token');
+  assert.equal(items.textContent, '1');
+  assert.equal(movies.textContent, '0');
 });
 
 test('删除媒体库调用 DELETE 并移除列表项', async () => {
@@ -1272,7 +1593,7 @@ test('删除媒体库调用 DELETE 并移除列表项', async () => {
       return jsonResponse({libraries: [], deleted_items: 3});
     }
     throw new Error(`未处理请求: ${call.method} ${call.url}`);
-  });
+  }, 'libraries');
 
   await harness.connect('admin-token');
   const item = harness.document.querySelector('[data-library-id="lib"]');
@@ -1289,6 +1610,92 @@ test('删除媒体库调用 DELETE 并移除列表项', async () => {
   assert.match(harness.document.getElementById('librarySettingsStatus').textContent, /已删除/);
 });
 
+test('媒体库扫描位于卡片操作区，支持单库和全量扫描', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      return jsonResponse({
+        settings: sampleSettings,
+        runtime: {items: 3, analyzed: 0, pending: 0, analysis_available: true},
+        default_similarity: sampleSettings.similarity
+      });
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') {
+      return jsonResponse({libraries: [
+        {id: 'lib', name: 'Lib', enabled: true, roots: ['/media/lib']},
+        {id: 'paused', name: 'Paused', enabled: false, roots: ['/media/paused']}
+      ], scan_progress: {}});
+    }
+    if (call.url === '/api/v1/scan' && call.method === 'POST') {
+      return jsonResponse({id: 'task-1', status: 'running'});
+    }
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  }, 'libraries');
+
+  await harness.connect('admin-token');
+  const cards = harness.document.querySelectorAll('[data-library-id]');
+  const lib = cards.find((card) => card.getAttribute('data-library-id') === 'lib');
+  const paused = cards.find((card) => card.getAttribute('data-library-id') === 'paused');
+  const libScan = lib.querySelectorAll('button').find((button) => button.getAttribute('data-library-scan') === 'lib');
+  const pausedScan = paused.querySelectorAll('button').find((button) => button.getAttribute('data-library-scan') === 'paused');
+  assert.ok(libScan, '每个启用的媒体库应提供扫描按钮');
+  assert.equal(pausedScan.disabled, true, '停用的媒体库不能扫描');
+  assert.equal(harness.document.getElementById('libraryEditorForm').querySelector('[data-library-scan]'), null,
+    '扫描入口不应放在编辑表单里');
+
+  libScan.click();
+  await harness.settle();
+  let request = harness.calls.filter((call) => call.url === '/api/v1/scan' && call.method === 'POST').at(-1);
+  assert.equal(request.token, 'admin-token');
+  assert.deepEqual(JSON.parse(request.body), {library_id: 'lib'});
+  assert.equal(harness.document.getElementById('scanAllLibraries').getAttribute('aria-busy'), null);
+
+  harness.document.getElementById('scanAllLibraries').click();
+  await harness.settle();
+  request = harness.calls.filter((call) => call.url === '/api/v1/scan' && call.method === 'POST').at(-1);
+  assert.deepEqual(JSON.parse(request.body), {});
+  assert.equal(harness.calls.filter((call) => call.url === '/api/v1/scan' && call.method === 'POST').length, 2);
+});
+
+test('扫描进度显示在对应媒体库卡片底部', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      return jsonResponse({settings: sampleSettings, runtime: {analysis_available: true}});
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') {
+      return jsonResponse({
+        libraries: [
+          {id: 'lib', name: 'Lib', enabled: true, roots: ['/media/lib']},
+          {id: 'empty', name: 'Empty', enabled: true, roots: ['/media/empty']}
+        ],
+        scan_progress: {
+          lib: {task_id: 'task-1', status: 'running', phase: 'ingest', processed: 12, total: 40},
+          empty: {task_id: 'task-1', status: 'pending', phase: 'discover', processed: 0, total: 0}
+        }
+      });
+    }
+    throw new Error(`未处理请求: ${call.method} ${call.url}`);
+  }, 'libraries');
+
+  await harness.connect('admin-token');
+  const lib = harness.document.querySelector('[data-library-id="lib"]');
+  const progress = lib.querySelector('.library-progress');
+  const track = progress.querySelector('.library-progress-track');
+  assert.doesNotMatch(progress.className, /\bhidden\b/, '正在扫描的库应显示进度条');
+  assert.match(progress.textContent, /正在扫描/);
+  assert.match(progress.textContent, /12 \/ 40 · 30%/);
+  assert.equal(track.getAttribute('aria-valuenow'), '30');
+  assert.equal(progress.parentNode, lib, '进度条应位于媒体库卡片内');
+
+  const empty = harness.document.querySelector('[data-library-id="empty"]');
+  const emptyProgress = empty.querySelector('.library-progress');
+  assert.match(emptyProgress.textContent, /等待扫描/);
+  assert.doesNotMatch(emptyProgress.className, /indeterminate/);
+  assert.equal(harness.document.getElementById('scanAllLibraries').disabled, true,
+    '已有扫描运行时不能重复启动全量扫描');
+});
+
 test('接口文档按原生与 Jellyfin 分组展示、可搜索并复制 curl', async () => {
   const docs = {
     jellyfin_version: '10.11.0',
@@ -1299,18 +1706,48 @@ test('接口文档按原生与 Jellyfin 分组展示、可搜索并复制 curl',
         group: '原生',
         summary: '条目查询',
         auth: 'read',
-        params: 'library、limit',
-        response: '{code,data,message}',
+        request_headers: [{name: 'Authorization', required: true, example: 'Bearer <令牌>', description: '读取权限'}],
+        parameters: [{name: 'cursor', in: 'query', type: 'string', required: false, description: '下一页游标'}],
+        responses: [{status: 200, content_type: 'application/json', description: '条目分页',
+          example: '{"code":0,"data":{"items":[],"next_cursor":"example"},"message":"ok"}'}],
         status: '已实现'
       },
       {
-        method: 'DELETE',
-        path: '/Items/{id}',
+        method: 'POST',
+        path: '/Users/AuthenticateByName',
         group: 'Jellyfin',
-        summary: '删除条目与媒体文件',
+        summary: '用户登录',
+        auth: 'read',
+        request_content_type: 'application/json',
+        request_example: '{"Username":"demo","Pw":"example"}',
+        request_headers: [{name: 'Content-Type', required: true, example: 'application/json', description: 'JSON 请求体'}],
+        parameters: [{name: 'Username', in: 'body', type: 'string', required: true, description: '登录名'}],
+        responses: [
+          {status: 200, content_type: 'application/json', description: '用户与访问令牌',
+            example: '{"User":{"Id":"example"},"AccessToken":"user-example"}'},
+          {status: 401, description: '用户名或密码错误'}
+        ],
+        status: '已实现'
+      },
+      {
+        method: 'POST',
+        path: '/ScheduledTasks/Running/{id}',
+        group: 'Jellyfin',
+        summary: '运行媒体库扫描',
         auth: 'write',
-        request: '完整 Item DTO',
-        response: '204',
+        parameters: [{name: 'id', in: 'path', type: 'string', required: true, description: '任务 ID'}],
+        responses: [{status: 204, description: '启动成功'}],
+        status: '已实现'
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/items/{id}/images/{type}',
+        group: '原生',
+        summary: '上传条目图片',
+        auth: 'write Bearer',
+        request_content_type: 'image/jpeg',
+        request_example_file: 'poster.jpg',
+        responses: [{status: 200, description: '保存成功'}],
         status: '已实现'
       }
     ]
@@ -1335,7 +1772,7 @@ test('接口文档按原生与 Jellyfin 分组展示、可搜索并复制 curl',
     if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
     if (call.url === '/api/v1/api-docs') return jsonResponse(docs);
     throw new Error(`未处理请求: ${call.method} ${call.url}`);
-  });
+  }, 'api-docs');
   let copied = '';
   harness.context.navigator.clipboard = {
     async writeText(value) { copied = value; }
@@ -1351,22 +1788,39 @@ test('接口文档按原生与 Jellyfin 分组展示、可搜索并复制 curl',
   const groups = harness.document.getElementById('apiDocGroups');
   assert.match(groups.textContent, /vfast 原生 API/);
   assert.match(groups.textContent, /Jellyfin 兼容 API/);
-  assert.match(harness.document.getElementById('apiDocStatus').textContent, /2 \/ 2/);
+  assert.match(harness.document.getElementById('apiDocStatus').textContent, /4 \/ 4/);
+  for (const text of [/请求类型/, /请求头/, /请求参数/, /返回结果/, /下一页游标/, /用户名或密码错误/, /"AccessToken": "user-example"/, /204 无响应体/]) {
+    assert.match(groups.textContent, text);
+  }
 
   const search = harness.document.getElementById('apiDocSearch');
-  search.value = 'jellyfin';
+  search.value = '登录名';
   search.dispatchEvent(new FakeEvent('input', {target: search}));
-  assert.match(groups.textContent, /DELETE/);
+  assert.match(groups.textContent, /AuthenticateByName/);
   assert.doesNotMatch(groups.textContent, /条目查询/);
-  assert.match(harness.document.getElementById('apiDocStatus').textContent, /1 \/ 2/);
+  assert.match(harness.document.getElementById('apiDocStatus').textContent, /1 \/ 4/);
 
-  const copy = groups.querySelectorAll('button')[0];
+  const copy = groups.querySelector('[data-copy-method]');
   assert.ok(copy, '文档行必须提供复制按钮');
   groups.dispatchEvent(new FakeEvent('click', {target: copy, currentTarget: groups}));
   await harness.settle();
-  assert.match(copied, /curl -X DELETE/);
-  assert.match(copied, /\/Items\/\{id\}/);
+  assert.match(copied, /curl -X POST.*\/Users\/AuthenticateByName/);
   assert.match(copied, /Bearer write-token/);
+  assert.match(copied, /Content-Type: application\/json/);
+  assert.match(copied, /--data-raw '\{"Username":"demo","Pw":"example"\}'/);
+
+  search.value = 'Running';
+  search.dispatchEvent(new FakeEvent('input', {target: search}));
+  await harness.context.copyDocCommand(groups.querySelector('[data-copy-method]'));
+  assert.match(copied, /\/ScheduledTasks\/Running\/\{id\}/);
+  assert.doesNotMatch(copied, /Content-Type|--data/);
+
+  search.value = '上传条目图片';
+  search.dispatchEvent(new FakeEvent('input', {target: search}));
+  assert.match(groups.textContent, /poster\.jpg/);
+  await harness.context.copyDocCommand(groups.querySelector('[data-copy-method]'));
+  assert.match(copied, /Content-Type: image\/jpeg/);
+  assert.match(copied, /--data-binary '@poster\.jpg'/);
 });
 
 test('接口文档加载失败显示错误且不破坏其他设置', async () => {
@@ -1384,10 +1838,717 @@ test('接口文档加载失败显示错误且不破坏其他设置', async () =>
     if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
     if (call.url === '/api/v1/api-docs') return failureResponse('文档不可用');
     throw new Error(`未处理请求: ${call.method} ${call.url}`);
-  });
+  }, 'api-docs');
 
   await harness.connect('write-token');
 
   assert.match(harness.document.getElementById('apiDocStatus').textContent, /文档不可用/);
   assert.equal(harness.document.getElementById('workers').value, '3', '文档失败不应清空设置');
+});
+
+const apiTestHistoryKey = 'vfast.admin.api-test-history.v1';
+
+const apiTesterRoutes = [
+  {
+    method: 'GET',
+    path: '/api/v1/items',
+    group: '原生',
+    summary: '查询条目',
+    auth: 'read',
+    parameters: [{name: 'limit', in: 'query', type: 'integer', required: false}]
+  },
+  {
+    method: 'GET',
+    path: '/Persons/{name}',
+    group: 'Jellyfin',
+    summary: '查询人物',
+    auth: 'read',
+    parameters: [{name: 'name', in: 'path', type: 'string', required: true}]
+  },
+  {
+    method: 'GET',
+    path: '/api/v1/events',
+    group: '原生',
+    summary: '事件流',
+    auth: 'read',
+    parameters: []
+  },
+  {
+    method: 'POST',
+    path: '/api/v1/scan',
+    group: '原生',
+    summary: '启动扫描',
+    auth: 'write',
+    request_content_type: 'application/json',
+    request_example: '{}',
+    parameters: [{name: 'library_id', in: 'body', type: 'string', required: false}]
+  }
+];
+
+function apiTesterHarness(testRequest, history = null) {
+  return createHarness(async (call) => {
+    switch (call.method + ' ' + call.url) {
+      case 'GET /api/v1/settings':
+        return jsonResponse({settings: sampleSettings, runtime: {}, schedules: {}, can_manage_tokens: true});
+      case 'GET /api/v1/tokens':
+        return jsonResponse({items: []});
+      case 'GET /api/v1/api-docs':
+        return jsonResponse({routes: apiTesterRoutes});
+      case 'GET /api/v1/library-settings':
+        return jsonResponse({libraries: []});
+      default: {
+        const url = new URL(call.url, 'http://127.0.0.1:8090');
+        assert.equal(url.origin, 'http://127.0.0.1:8090');
+        return testRequest({...call, url: url.pathname + url.search});
+      }
+    }
+  }, 'api-docs', '', '', history === null ? [] : [[apiTestHistoryKey, history]]);
+}
+
+function openAPITest(harness, method, path) {
+  const groups = harness.document.getElementById('apiDocGroups');
+  const button = groups.querySelectorAll('[data-test-method]').find((candidate) =>
+    candidate.dataset.testMethod === method && candidate.dataset.testPath === path);
+  assert.ok(button, `${method} ${path} 应提供接口测试入口`);
+  groups.dispatchEvent(new FakeEvent('click', {target: button, currentTarget: groups}));
+}
+
+function apiTestResponse(status, data) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {'Content-Type': 'application/json'}
+  });
+}
+
+test('接口测试预填可编辑查询参数，发送真实请求并记录耗时', async () => {
+  const requests = [];
+  const harness = apiTesterHarness((request) => {
+    requests.push(request);
+    return apiTestResponse(200, {code: 0, data: {items: [{name: '样本影片'}]}});
+  });
+  await harness.connect('admin-token');
+
+  openAPITest(harness, 'GET', '/api/v1/items');
+  const panel = harness.document.getElementById('apiTestPanel');
+  const params = harness.document.getElementById('apiTestParams');
+  const limit = params.querySelector('[data-param-name="limit"]');
+  assert.ok(limit, '接口测试提供 limit 输入框');
+  const optionalGroup = params.querySelector('.doc-test-optional');
+  assert.ok(optionalGroup, '可选参数应放在折叠区域内');
+  assert.match(optionalGroup.querySelector('.doc-test-optional-title').textContent, /可选参数 · 1 项/,
+    '可选参数默认折叠并保留可编辑字段');
+  assert.equal(panel.classList.contains('hidden'), false);
+  assert.equal(limit.value, '10');
+  assert.equal(requests.length, 0, '打开测试面板不应自动发送请求');
+
+  const run = harness.document.getElementById('apiTestRun');
+  run.click();
+  await harness.settle();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/v1/items?limit=10');
+  assert.equal(requests[0].method, 'GET');
+  assert.equal(requests[0].token, 'admin-token');
+  assert.equal(requests[0].body, undefined);
+  const result = harness.document.getElementById('apiTestResult');
+  assert.match(result.textContent, /200/);
+  assert.match(result.textContent, /\d+(?:\.\d+)?\s*(?:ms|毫秒)/i);
+  assert.match(harness.document.getElementById('apiTestPreview').textContent, /样本影片/);
+
+  limit.value = '3';
+  run.click();
+  await harness.settle();
+  assert.equal(requests[1].url, '/api/v1/items?limit=3');
+  const history = harness.document.getElementById('apiTestHistory');
+  assert.match(history.textContent, /\/api\/v1\/items/);
+  assert.match(history.textContent, /200/);
+  const persisted = harness.context.localStorage.getItem(apiTestHistoryKey);
+  assert.ok(persisted);
+  assert.doesNotMatch(persisted, /admin-token|limit=|样本影片/);
+});
+
+test('接口测试校验必填路径参数，并对参数值编码', async () => {
+  const requests = [];
+  const harness = apiTesterHarness((request) => {
+    requests.push(request);
+    return apiTestResponse(200, {Name: '张 三?'});
+  });
+  await harness.connect('admin-token');
+
+  openAPITest(harness, 'GET', '/Persons/{name}');
+  const name = harness.document.getElementById('apiTestParams').querySelector('[data-param-name="name"]');
+  const run = harness.document.getElementById('apiTestRun');
+  assert.ok(name);
+  name.value = '';
+  run.click();
+  await harness.settle();
+  assert.equal(requests.length, 0);
+  assert.match(harness.document.getElementById('apiTestResult').textContent, /name|必填|路径/);
+
+  name.value = '张 三?';
+  run.click();
+  await harness.settle();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/Persons/%E5%BC%A0%20%E4%B8%89%3F');
+  const persisted = harness.context.localStorage.getItem(apiTestHistoryKey);
+  assert.match(persisted, /\/Persons\/\{name\}/);
+  assert.doesNotMatch(persisted, /张 三|%E5%BC%A0/);
+});
+
+test('接口测试确认写入操作，校验 JSON 后才发送请求', async () => {
+  const requests = [];
+  const harness = apiTesterHarness((request) => {
+    requests.push(request);
+    return apiTestResponse(200, {code: 0, data: {id: 'sample-scan'}});
+  });
+  await harness.connect('admin-token');
+
+  openAPITest(harness, 'POST', '/api/v1/scan');
+  const confirm = harness.document.getElementById('apiTestConfirm');
+  const run = harness.document.getElementById('apiTestRun');
+  const body = harness.document.getElementById('apiTestBody');
+  const result = harness.document.getElementById('apiTestResult');
+  assert.equal(confirm.checked, false);
+  assert.deepEqual(JSON.parse(body.value), {});
+  run.click();
+  await harness.settle();
+  assert.equal(requests.length, 0);
+
+  confirm.checked = true;
+  confirm.dispatchEvent(new FakeEvent('change'));
+  body.value = '{"library_id":';
+  run.click();
+  await harness.settle();
+  assert.equal(requests.length, 0);
+  assert.match(result.textContent, /JSON/i);
+
+  body.value = '{"library_id":"sample-secret-root"}';
+  run.click();
+  await harness.settle();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/v1/scan');
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[0].headers['content-type'], 'application/json');
+  assert.deepEqual(JSON.parse(requests[0].body), {library_id: 'sample-secret-root'});
+  assert.match(result.textContent, /200/);
+  assert.doesNotMatch(harness.context.localStorage.getItem(apiTestHistoryKey),
+    /sample-secret-root|sample-scan|admin-token/);
+});
+
+test('接口测试区分 HTTP 错误和网络失败，并在刷新后恢复测量记录', async () => {
+  let attempts = 0;
+  const harness = apiTesterHarness(() => {
+    attempts++;
+    if (attempts === 1) return apiTestResponse(403, {code: 1103, message: '权限不足'});
+    throw new TypeError('network disconnected');
+  });
+  await harness.connect('admin-token');
+  openAPITest(harness, 'GET', '/api/v1/items');
+  const result = harness.document.getElementById('apiTestResult');
+  const run = harness.document.getElementById('apiTestRun');
+
+  run.click();
+  await harness.settle();
+  assert.match(result.textContent, /403/);
+  assert.match(harness.document.getElementById('apiTestPreview').textContent, /权限不足/);
+  run.click();
+  await harness.settle();
+  assert.match(result.textContent, /网络|连接|请求失败/);
+  assert.doesNotMatch(result.textContent, /403/);
+
+  const persisted = harness.context.localStorage.getItem(apiTestHistoryKey);
+  assert.ok(persisted);
+  assert.match(persisted, /403/);
+  assert.doesNotMatch(persisted, /network disconnected|权限不足/);
+  const refreshed = apiTesterHarness(() => assert.fail('加载历史不应重新请求接口'), persisted);
+  await refreshed.connect('admin-token');
+  openAPITest(refreshed, 'GET', '/api/v1/items');
+  const history = refreshed.document.getElementById('apiTestHistory');
+  assert.match(history.textContent, /403/);
+  assert.match(history.textContent, /网络|连接|请求失败/);
+});
+
+test('接口测试只测量事件流响应头，并取消流以释放连接', async () => {
+  let cancelCount = 0;
+  const harness = apiTesterHarness((request) => {
+    assert.equal(request.url, '/api/v1/events');
+    const body = new ReadableStream({
+      cancel() { cancelCount++; }
+    });
+    return new Response(body, {headers: {'Content-Type': 'text/event-stream'}});
+  });
+  await harness.connect('admin-token');
+  openAPITest(harness, 'GET', '/api/v1/events');
+
+  harness.document.getElementById('apiTestRun').click();
+  await harness.settle();
+  const result = harness.document.getElementById('apiTestResult');
+  assert.match(result.textContent, /200/);
+  assert.match(result.textContent, /响应头.*ms/);
+  assert.match(harness.document.getElementById('apiTestPreview').textContent, /仅测量响应头/);
+  assert.equal(cancelCount, 1);
+});
+
+test('接口测试超时取消请求、记录超时并允许重试', async () => {
+  const harness = apiTesterHarness(({signal}) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+  }));
+  await harness.connect('admin-token');
+  openAPITest(harness, 'GET', '/api/v1/items');
+
+  const run = harness.document.getElementById('apiTestRun');
+  run.click();
+  await harness.settle();
+  assert.equal(run.disabled, true);
+  assert.match(harness.document.getElementById('apiTestResult').textContent, /正在请求|请求中/);
+  const timeout = [...harness.timers.values()].find((timer) => timer.delay === 15000);
+  assert.ok(timeout, '性能测试应该设有请求超时');
+  timeout.callback();
+  await harness.settle();
+
+  assert.equal(run.disabled, false);
+  assert.match(harness.document.getElementById('apiTestResult').textContent, /超时/);
+  assert.match(harness.document.getElementById('apiTestHistory').textContent, /超时/);
+  assert.equal([...harness.timers.values()].some((timer) => timer.delay === 15000), false);
+});
+
+test('只有概览显示连接表单，未连接的子页提供概览入口', async () => {
+  const html = readPage();
+  assert.match(openingTag(html, 'connectionCard'), /data-page-panel="overview"/);
+  assert.match(openingTag(html, 'connectFromOverview'), /href="\/admin\/overview#connectTitle"/);
+  const unexpected = ({url}) => assert.fail(`未连接时不应请求 ${url}`);
+  const overview = createHarness(unexpected);
+  assert.equal(overview.document.getElementById('connectionCard').hasAttribute('hidden'), false);
+  assert.equal(overview.document.getElementById('connectionRequired').hasAttribute('hidden'), true);
+  for (const page of ['libraries', 'movies', 'analysis', 'strategy', 'schedules', 'tokens', 'history', 'api-docs']) {
+    const subpage = createHarness(unexpected, page);
+    assert.equal(subpage.document.getElementById('connectionCard').hasAttribute('hidden'), true, page);
+    assert.equal(subpage.document.getElementById('connectionRequired').hasAttribute('hidden'), false, page);
+  }
+  const libraries = createHarness(unexpected, 'libraries');
+  libraries.document.getElementById('scanAllLibraries').click();
+  assert.equal(libraries.document.activeElement, libraries.document.getElementById('connectFromOverview'));
+});
+
+test('读写令牌只在当前标签页延续连接', async () => {
+  const route = async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings});
+    if (call.url === '/api/v1/overview') return jsonResponse({});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    assert.fail(`未处理请求 ${call.url}`);
+  };
+  const overview = createHarness(route);
+  await overview.connect('write-token');
+  assert.equal(overview.context.localStorage.getItem('vfast.admin.token'), null);
+  const saved = overview.context.sessionStorage.getItem('vfast.session.token');
+  assert.equal(saved, 'write-token');
+  const libraries = createHarness(route, 'libraries', '', saved);
+  await libraries.settle();
+  assert.ok(libraries.calls.some((call) => call.url === '/api/v1/library-settings' && call.token === 'write-token'));
+  assert.equal(libraries.document.getElementById('connectionRequired').hasAttribute('hidden'), true);
+});
+
+test('管理员令牌写入本地存储，刷新子页后自动连接', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      return jsonResponse({settings: sampleSettings, runtime: {}, can_manage_tokens: true});
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    if (call.url === '/api/v1/api-docs') return jsonResponse({routes: []});
+    if (call.url.startsWith('/api/v1/overview')) return jsonResponse({items: 3, movies: 2, actors: 1});
+    if (call.url.startsWith('/api/v1/movies')) return jsonResponse({items: [], total: 0, summary: {}});
+    if (call.url === '/api/v1/schedules') return jsonResponse({items: []});
+    throw new Error(`未处理请求 ${call.url}`);
+  });
+  await harness.connect('admin-token');
+  assert.equal(harness.context.localStorage.getItem('vfast.admin.token'), 'admin-token');
+
+  const auto = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') {
+      return jsonResponse({settings: sampleSettings, runtime: {items: 8, types: {Movie: 5}}, can_manage_tokens: true});
+    }
+    if (call.url === '/api/v1/tokens') return jsonResponse({items: []});
+    throw new Error(`自动连接未处理请求 ${call.url}`);
+  }, 'tokens', 'admin-token');
+  await auto.settle();
+  assert.equal(auto.document.getElementById('statMovies').textContent, '5');
+  assert.ok(auto.calls.some((call) => call.url === '/api/v1/tokens' && call.token === 'admin-token'));
+  assert.equal(auto.document.getElementById('connectionCard').hasAttribute('hidden'), true);
+  assert.equal(auto.document.getElementById('connectionRequired').hasAttribute('hidden'), true);
+});
+
+test('独立页面只加载当前页概览、影片或任务数据', async () => {
+  const overview = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings, runtime: {}});
+    if (call.url.startsWith('/api/v1/overview')) {
+      return jsonResponse({
+        items: 3, movies: 2, actors: 1, tags: 4, studios: 2, recent_7d: 1, recent_30d: 2, plays: 4,
+        libraries: [{id: 'lib', name: 'Main', items: 3, movies: 2, series: 0, episodes: 1}],
+        years: [{name: '2014', count: 1}], top_genres: [], top_tags: [], top_studios: [], top_actors: [],
+        ratings: [], runtimes: []
+      });
+    }
+    throw new Error(`概览页未处理请求 ${call.url}`);
+  });
+  await overview.connect('admin-token');
+  assert.equal(overview.document.getElementById('statActors').textContent, '1');
+  assert.equal(overview.document.getElementById('statTags').textContent, '4');
+  assert.equal(overview.calls.some((call) => call.url.startsWith('/api/v1/movies')), false);
+
+  const movies = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings, runtime: {}});
+    if (call.url === '/api/v1/users') return jsonResponse({items: [{id: 'u1', name: 'Viewer'}]});
+    if (call.url.startsWith('/api/v1/overview')) return jsonResponse({movies: 1, libraries: [{id: 'lib', name: 'Main'}]});
+    if (call.url.startsWith('/api/v1/movies')) {
+      return jsonResponse({
+        items: [{id: 'm1', name: 'Example', year: 2014, library_id: 'lib', progress_pct: 42, remaining_seconds: 600,
+          user_data: {played: false, play_count: 2, last_played_date: '2026-01-01T00:00:00Z'}}],
+        total: 1, offset: 0, limit: 50, summary: {total: 1, watched: 0, favorites: 0, resume: 1}
+      });
+    }
+    throw new Error(`影片页未处理请求 ${call.url}`);
+  }, 'movies');
+  await movies.connect('admin-token');
+  assert.match(movies.document.getElementById('movieRows').textContent, /Example/);
+  assert.match(movies.document.getElementById('movieRows').textContent, /42%/);
+
+  const schedules = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings, runtime: {}});
+    if (call.url === '/api/v1/schedules') {
+      return jsonResponse({items: [
+        {name: 'scan', config: {}, status: {next_run_local: '01-01 03:00'}, history: [{task: 'scan', trigger: 'manual', status: 'succeeded', started_at: 1, message: '新增 2'}]},
+        {name: 'analysis', config: {}, status: {}, history: []}
+      ]});
+    }
+    throw new Error(`任务页未处理请求 ${call.url}`);
+  }, 'schedules');
+  await schedules.connect('admin-token');
+  assert.match(schedules.document.getElementById('scheduleHistory').textContent, /新增 2/);
+});
+
+test('令牌列表显示遮罩并通过专用接口复制完整令牌', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings, runtime: {}, can_manage_tokens: true});
+    if (call.url === '/api/v1/tokens') {
+      return jsonResponse({items: [{id: 't1', name: 'Player', role: 'read', token_prefix: 'vfast_abc', can_copy: true, created_at: 1}]});
+    }
+    if (call.url === '/api/v1/tokens/t1/secret') {
+      return jsonResponse({token: 'vfast_abcdefghijklmnopqrstuvwxyz0123456789'});
+    }
+    throw new Error(`未处理请求 ${call.url}`);
+  }, 'tokens');
+  let copied = '';
+  harness.context.navigator.clipboard = {writeText: async (value) => { copied = value; }};
+  harness.context.isSecureContext = true;
+  await harness.connect('admin-token');
+  const list = harness.document.getElementById('tokenList');
+  assert.match(list.textContent, /vfast_••••••••/);
+  assert.doesNotMatch(list.textContent, /abcdefghijklmnopqrstuvwxyz/);
+  const copy = list.querySelectorAll('button').find((button) => button.textContent === '复制');
+  assert.ok(copy, '缺少复制按钮');
+  copy.click();
+  await harness.settle();
+  assert.equal(copied, 'vfast_abcdefghijklmnopqrstuvwxyz0123456789');
+  assert.ok(harness.calls.some((call) => call.url === '/api/v1/tokens/t1/secret' && call.token === 'admin-token'));
+});
+
+test('影片页可以录入播放进度、次数、已看和收藏', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings, runtime: {}});
+    if (call.url === '/api/v1/users') return jsonResponse({items: [{id: 'u1', name: 'Viewer'}]});
+    if (call.url.startsWith('/api/v1/overview')) return jsonResponse({movies: 1, libraries: [{id: 'lib', name: 'Main'}]});
+    if (call.url.startsWith('/api/v1/movies') && call.method === 'GET') {
+      return jsonResponse({
+        items: [{id: 'm1', name: 'Example', year: 2014, library_id: 'lib', progress_pct: 50, remaining_seconds: 600,
+          user_data: {playback_position_ticks: 3000000000, played: false, play_count: 1, is_favorite: false}}],
+        total: 1, offset: 0, limit: 50, summary: {total: 1, watched: 0, favorites: 0, resume: 1}
+      });
+    }
+    if (call.url === '/api/v1/movies/m1' && call.method === 'PUT') {
+      return jsonResponse({id: 'm1', name: 'Example', user_data: JSON.parse(call.body)});
+    }
+    throw new Error(`影片编辑未处理请求 ${call.method} ${call.url}`);
+  }, 'movies');
+  await harness.connect('admin-token');
+  harness.document.getElementById('movieUser').value = 'u1';
+  harness.document.getElementById('movieUser').dispatchEvent(new FakeEvent('change', {target: harness.document.getElementById('movieUser')}));
+  await harness.settle();
+  const edit = harness.document.getElementById('movieRows').querySelectorAll('button').find((button) => button.textContent === '编辑');
+  assert.ok(edit, '影片行应提供编辑按钮');
+  edit.click();
+  await harness.settle();
+  assert.equal(harness.document.getElementById('moviePositionMinutes').value, '5.0');
+  harness.document.getElementById('moviePositionMinutes').value = '12.5';
+  harness.document.getElementById('moviePlayCount').value = '3';
+  harness.document.getElementById('movieEditFavorite').checked = true;
+  harness.document.getElementById('movieEditorForm').requestSubmit(harness.document.getElementById('saveMovie'));
+  await harness.settle();
+  const request = harness.calls.find((call) => call.url === '/api/v1/movies/m1' && call.method === 'PUT');
+  assert.ok(request, '保存观看记录应发出 PUT 请求');
+  const payload = JSON.parse(request.body);
+  assert.equal(payload.user_id, 'u1');
+  assert.equal(payload.playback_position_ticks, 7500000000);
+  assert.equal(payload.play_count, 3);
+  assert.equal(payload.is_favorite, true);
+  assert.equal(payload.played, false);
+});
+
+test('播放与转码页加载硬件能力、停止会话并保存转码配额设置', async () => {
+  let savedPayload = null;
+  let active = [{
+    play_session_id: 'ps-1',
+    item_id: 'movie-4k',
+    mode: 'transcode',
+    tier: '4k',
+    backend: 'vaapi',
+    video_codec: 'h264',
+    audio_codec: 'aac',
+    started_at: 1759999900,
+    last_used_at: 1760000000
+  }];
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings' && call.method === 'GET') {
+      return jsonResponse({
+        settings: {
+          ...sampleSettings,
+          playback: {
+            hw_accel: 'vaapi',
+            hardware_device: '/dev/dri/renderD128',
+            segment_seconds: 4,
+            idle_timeout_seconds: 180,
+            max_4k: 1,
+            max_1080p: 3,
+            max_720p: 5,
+            max_remux: 10,
+            allow_av1_transcode: true
+          }
+        },
+        runtime: {},
+        default_similarity: sampleSettings.similarity
+      });
+    }
+    if (call.url === '/api/v1/playback/status' && call.method === 'GET') {
+      return jsonResponse({
+        capabilities: {available: true, preferred_backend: 'vaapi', device_path: '/dev/dri/renderD128', device_ready: true, encoders: ['h264_vaapi', 'libx264']},
+        active,
+        active_sessions: 1
+      });
+    }
+    if (call.url === '/api/v1/playback/cache' && call.method === 'GET') {
+      return jsonResponse({transcode_bytes: 0, thumbnail_bytes: 0});
+    }
+    if (call.url === '/api/v1/playback/transcodes/ps-1' && call.method === 'DELETE') {
+      active = [];
+      return jsonResponse({stopped: true, play_session_id: 'ps-1'});
+    }
+    if (call.url === '/api/v1/settings' && call.method === 'PUT') {
+      savedPayload = JSON.parse(call.body);
+      return jsonResponse({settings: savedPayload, runtime: {}, default_similarity: sampleSettings.similarity});
+    }
+    throw new Error(`未处理请求 ${call.method} ${call.url}`);
+  }, 'playback');
+
+  await harness.connect('admin-token');
+  assert.equal(harness.document.getElementById('pbHWAccel').value, 'vaapi');
+  assert.equal(harness.document.getElementById('pbDevice').value, '/dev/dri/renderD128');
+  assert.equal(harness.document.getElementById('pbSegmentSeconds').value, '4');
+  assert.equal(harness.document.getElementById('pbAllowAV1').checked, true);
+  assert.match(harness.document.getElementById('pbCapabilitiesSummary').textContent, /VAAPI 可用/);
+  assert.match(harness.document.getElementById('pbCapabilitiesDetail').textContent, /已就绪/);
+  assert.match(harness.document.getElementById('pbSessionRows').textContent, /movie-4k/);
+  assert.match(harness.document.getElementById('pbSessionRows').textContent, /4k \(vaapi\)/);
+
+  const stop = harness.document.getElementById('pbSessionRows').querySelectorAll('button').find((button) => button.textContent === '停止');
+  assert.ok(stop, '活动会话应提供停止按钮');
+  stop.click();
+  await harness.settle();
+  assert.ok(harness.calls.some((call) => call.method === 'DELETE' && call.url === '/api/v1/playback/transcodes/ps-1'));
+  assert.match(harness.document.getElementById('pbSessionRows').textContent, /当前没有活动的转码或 Remux 会话/);
+
+  harness.document.getElementById('pbMax4K').value = '2';
+  harness.document.getElementById('pbAllowAV1').checked = false;
+  harness.document.getElementById('save').click();
+  await harness.settle();
+  assert.equal(savedPayload.playback.max_4k, 2);
+  assert.equal(savedPayload.playback.allow_av1_transcode, false);
+});
+
+function playbackCacheHarness(cacheRequest) {
+  return createHarness((call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings});
+    if (call.url === '/api/v1/playback/status') return jsonResponse({capabilities: {}, active: []});
+    if (call.url === '/api/v1/playback/cache') return cacheRequest(call);
+    assert.fail(`未处理请求 ${call.method} ${call.url}`);
+  }, 'playback');
+}
+
+test('播放缓存展示磁盘占用，确认后用读写 Bearer 清理并展示剩余占用', async () => {
+  const read = deferred();
+  const clear = deferred();
+  const harness = playbackCacheHarness((call) => call.method === 'GET' ? read.promise : clear.promise);
+  const get = (id) => harness.document.getElementById(id);
+  const button = get('clearPlaybackCache');
+  const refresh = get('refreshPlayback');
+  const status = get('pbCacheStatus');
+  const requests = () => harness.calls.filter((call) => call.url === '/api/v1/playback/cache');
+  assert.equal(button.disabled, true);
+  assert.equal(refresh.disabled, true);
+  assert.match(status.textContent, /连接后/);
+  button.click();
+  assert.equal(requests().length, 0);
+
+  await harness.connect('write-token');
+  assert.match(status.textContent, /正在读取/);
+  assert.equal(get('pbCacheSizes').getAttribute('aria-busy'), 'true');
+  assert.equal(button.disabled, true);
+  assert.equal(refresh.disabled, true);
+  assert.equal(requests()[0].headers.authorization, 'Bearer write-token');
+  read.resolve(jsonResponse({transcode_bytes: 2 * 1024 * 1024, thumbnail_bytes: 1536}));
+  await harness.settle();
+  assert.equal(get('pbTranscodeBytes').textContent, '2 MiB');
+  assert.equal(get('pbThumbnailBytes').textContent, '1.5 KiB');
+  assert.equal(button.disabled, false);
+
+  harness.context.confirm = (message) => {
+    assert.match(message, /活动转码会话的缓存会保留/);
+    return false;
+  };
+  button.click();
+  assert.equal(requests().length, 1);
+  harness.context.confirm = () => true;
+  button.click();
+  button.click();
+  refresh.click();
+  assert.match(status.textContent, /正在清理/);
+  assert.equal(button.disabled, true);
+  assert.equal(refresh.disabled, true);
+  assert.deepEqual(requests().map(({method}) => method), ['GET', 'DELETE']);
+  assert.equal(requests()[1].headers.authorization, 'Bearer write-token');
+  assert.equal(requests()[1].body, undefined);
+  clear.resolve(jsonResponse({transcode_bytes: 512, thumbnail_bytes: 0}));
+  await harness.settle();
+  assert.equal(get('pbTranscodeBytes').textContent, '512 B');
+  assert.equal(get('pbThumbnailBytes').textContent, '0 B');
+  assert.equal(get('pbCacheSizes').getAttribute('aria-busy'), 'false');
+  assert.match(status.textContent, /清理完成/);
+});
+
+test('播放缓存读取失败可刷新，清理权限被拒绝后保留只读占用', async () => {
+  let reads = 0;
+  let deletes = 0;
+  const harness = playbackCacheHarness((call) => {
+    if (call.method === 'DELETE') {
+      deletes++;
+      return jsonResponse(null, {ok: false, status: 403, message: '权限不足'});
+    }
+    if (++reads === 1) return jsonResponse(null, {ok: false, status: 500, message: '磁盘读取失败'});
+    return jsonResponse({transcode_bytes: 0, thumbnail_bytes: 768});
+  });
+  const get = (id) => harness.document.getElementById(id);
+  const status = get('pbCacheStatus');
+  const button = get('clearPlaybackCache');
+  const refresh = get('refreshPlayback');
+  await harness.connect('write-token');
+  assert.match(status.textContent, /读取缓存占用失败.*磁盘读取失败/);
+  assert.ok(status.classList.contains('bad'));
+  assert.equal(button.disabled, true);
+  assert.equal(refresh.disabled, false);
+  refresh.click();
+  await harness.settle();
+  assert.equal(button.disabled, false);
+  button.click();
+  await harness.settle();
+  assert.match(status.textContent, /清理缓存需要.*令牌/);
+  assert.ok(status.classList.contains('bad'));
+  assert.equal(get('pbThumbnailBytes').textContent, '768 B');
+  assert.equal(button.disabled, true);
+  refresh.click();
+  await harness.settle();
+  assert.equal(reads, 3);
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /清理缓存需要.*令牌/);
+  assert.equal(deletes, 1);
+});
+
+test('概览按模式展示全服务播放协商次数、占比和平均协商耗时', async () => {
+  const harness = createHarness((call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings});
+    if (call.url === '/api/v1/overview') return jsonResponse({playback_metrics: {
+      direct: {count: 5, average_ms: 0.42}, remux: {count: 2, average_ms: 2.5}, transcode: {count: 1, average_ms: 18}
+    }});
+    assert.fail(`未处理请求 ${call.url}`);
+  });
+  const get = (id) => harness.document.getElementById(id);
+  await harness.connect('write-token');
+  assert.equal(get('playbackMetricsCards').hidden, false);
+  assert.equal(get('playbackMetricsEmpty').hidden, true);
+  for (const [mode, count, share, latency] of [
+    ['Direct', '5 次', '占比 62.5%', '平均协商耗时 0.42 ms'],
+    ['Remux', '2 次', '占比 25%', '平均协商耗时 2.5 ms'],
+    ['Transcode', '1 次', '占比 12.5%', '平均协商耗时 18 ms']
+  ]) {
+    assert.equal(get(`pb${mode}Count`).textContent, count);
+    assert.equal(get(`pb${mode}Share`).textContent, share);
+    assert.equal(get(`pb${mode}Latency`).textContent, latency);
+  }
+});
+
+test('概览处理空协商指标和零次数的模式', async () => {
+  let metrics;
+  const harness = createHarness((call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings});
+    if (call.url === '/api/v1/overview') return jsonResponse({playback_metrics: metrics});
+    assert.fail(`未处理请求 ${call.url}`);
+  });
+  const get = (id) => harness.document.getElementById(id);
+  await harness.connect('write-token');
+  assert.equal(get('playbackMetricsCards').hidden, true);
+  assert.equal(get('playbackMetricsEmpty').hidden, false);
+  assert.match(get('playbackMetricsEmpty').textContent, /暂无播放协商数据/);
+
+  metrics = {direct: {count: 0, average_ms: 0}, remux: {count: 0, average_ms: 0}, transcode: {count: 0, average_ms: 0}};
+  await harness.connect('write-token');
+  assert.equal(get('playbackMetricsCards').hidden, true);
+  metrics.direct.count = 1;
+  await harness.connect('write-token');
+  assert.equal(get('playbackMetricsCards').hidden, false);
+  assert.equal(get('pbDirectLatency').textContent, '平均协商耗时 0 ms');
+  assert.equal(get('pbTranscodeCount').textContent, '0 次');
+  assert.equal(get('pbTranscodeShare').textContent, '占比 0%');
+  assert.equal(get('pbTranscodeLatency').textContent, '平均协商耗时 —');
+});
+
+test('影片页渲染容器、分辨率与音字幕轨摘要', async () => {
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings, runtime: {}});
+    if (call.url === '/api/v1/users') return jsonResponse({items: [{id: 'u1', name: 'Viewer'}]});
+    if (call.url.startsWith('/api/v1/overview')) return jsonResponse({movies: 1, libraries: [{id: 'lib', name: 'Main'}]});
+    if (call.url.startsWith('/api/v1/movies')) {
+      return jsonResponse({
+        items: [{
+          id: 'm1',
+          name: '4K Movie',
+          year: 2025,
+          library_id: 'lib',
+          container: 'mkv',
+          media_streams: [
+            {type: 'Video', codec: 'hevc', width: 3840, height: 2160},
+            {type: 'Audio', codec: 'aac'},
+            {type: 'Subtitle', codec: 'srt'}
+          ],
+          progress_pct: 10,
+          remaining_seconds: 1200,
+          user_data: {played: false, play_count: 1}
+        }],
+        total: 1, offset: 0, limit: 50, summary: {total: 1, watched: 0, favorites: 0, resume: 1}
+      });
+    }
+    throw new Error(`未处理请求 ${call.url}`);
+  }, 'movies');
+  await harness.connect('admin-token');
+  const text = harness.document.getElementById('movieRows').textContent;
+  assert.match(text, /MKV/);
+  assert.match(text, /4K HEVC/);
+  assert.match(text, /AAC/);
+  assert.match(text, /1字幕/);
 });

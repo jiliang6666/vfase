@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"mime"
@@ -25,12 +26,21 @@ import (
 	"vfast/internal/model"
 	"vfast/internal/scanner"
 	"vfast/internal/settings"
+	"vfast/internal/thumbnail"
 	"vfast/internal/tokenstore"
+	"vfast/internal/transcode"
 	"vfast/internal/userstore"
 )
 
 // Version 是当前服务版本，构建时可通过 -ldflags 覆盖。
 var Version = "0.1.0-dev"
+
+var indexMutationBatchDelay = 2 * time.Millisecond
+
+type pendingIndexMutation struct {
+	mutations []index.Mutation
+	done      chan struct{}
+}
 
 // Server 持有 API 依赖。元数据索引通过原子指针热替换，查询无锁。
 type Server struct {
@@ -39,7 +49,11 @@ type Server struct {
 	tokens              *tokenstore.Store
 	users               *userstore.Store
 	scanner             *scanner.Scanner
+	indexMu             sync.Mutex
 	index               atomic.Pointer[index.Index]
+	indexBatchMu        sync.Mutex
+	indexPending        []pendingIndexMutation
+	indexFlushing       bool
 	analysis            *featurestore.Store
 	featureExtract      *feature.Extractor
 	analysisQueue       chan string
@@ -52,14 +66,19 @@ type Server struct {
 	analysisWorked      bool
 	analysisWorkerCount int
 	settingsWriteMu     sync.Mutex
+	historySyncMu       sync.Mutex
 	settingsMu          sync.RWMutex
 	runtimeSettings     settings.Settings
 	librarySettings     atomic.Pointer[librarySettings]
 	scheduleMu          sync.Mutex
 	scheduleWG          sync.WaitGroup
+	scheduleJobs        sync.WaitGroup
 	schedules           map[string]scheduledTask
 	events              *EventHub
 	tasks               *taskRegistry
+	transcoder          *transcode.Manager
+	thumbnails          *thumbnail.Cache
+	playbackMetrics     playbackMetrics
 	log                 *slog.Logger
 	started             time.Time
 
@@ -113,17 +132,23 @@ func New(cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
 		userStore.Close()
 		userStore = nil
 	}
+	sc := scanner.New(store, cfg.Sidecar.Primary, cfg.Scan.Workers, log)
+	sc.SetFFprobe(cfg.Analysis.FFprobe)
+	feature.MigrateLegacyTrickplayRaw(filepath.Join(cfg.DataDir, "cache", "trickplay"))
+	transcodeMgr := transcode.NewManager(cfg.Analysis.FFmpeg, cfg.ResolvedTranscodeDir(), runtimeSettings.Playback)
 	server := &Server{
 		cfg:                 cfg,
 		store:               store,
 		tokens:              tokenStore,
 		users:               userStore,
-		scanner:             scanner.New(store, cfg.Sidecar.Primary, cfg.Scan.Workers, log),
+		scanner:             sc,
 		analysis:            analysisStore,
 		analysisQueue:       make(chan string, 4096),
 		analysisQueued:      make(map[string]struct{}),
 		events:              NewEventHub(),
 		tasks:               newTaskRegistry(),
+		transcoder:          transcodeMgr,
+		thumbnails:          thumbnail.New(filepath.Join(cfg.DataDir, "cache", "images"), 2048),
 		log:                 log,
 		started:             time.Now(),
 		scanCtx:             scanCtx,
@@ -141,16 +166,21 @@ func New(cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
 	}
 	server.configureSchedules(runtimeSettings.Schedules, time.Now())
 	server.scheduleWG.Go(server.runSchedules)
+	server.scheduleWG.Go(func() { transcodeMgr.StartReaper(scanCtx) })
 	return server
 }
 
-// Close 停止后台扫描与分析。
+// Close 停止后台扫描、转码与分析。
 func (s *Server) Close() {
 	s.tasks.mu.Lock()
 	s.scanCancel()
 	s.tasks.mu.Unlock()
 	s.scheduleWG.Wait()
+	s.scheduleJobs.Wait()
 	s.scanWG.Wait()
+	if s.transcoder != nil {
+		s.transcoder.StopAll()
+	}
 	s.analysisWorkMu.Lock()
 	s.analysisCancel()
 	s.analysisWorkMu.Unlock()
@@ -168,6 +198,8 @@ func (s *Server) Close() {
 
 // ReloadIndex 从 catalog.db 重建内存索引。
 func (s *Server) ReloadIndex(ctx context.Context) error {
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
 	snapshot, err := s.store.LoadSnapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("load snapshot: %w", err)
@@ -189,6 +221,96 @@ func (s *Server) ReloadIndex(ctx context.Context) error {
 	return nil
 }
 
+// applyIndexPatch 在不整库重读 SQLite 的情况下串行增量替换内存索引快照。
+func (s *Server) applyIndexPatch(patch func(*index.Index) *index.Index) {
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	current := s.index.Load()
+	if next := patch(current); next != nil {
+		s.index.Store(next)
+	}
+}
+
+// applyItemMutation 合并并发写回，同一批变更只重建一次内存索引。
+//
+// 调用方在返回前等待自己的变更进入新快照，因此写后读仍然一致；并发写
+// 在短暂防抖窗口内合并，避免每条记录都触发一次全量索引构建。
+func (s *Server) applyItemMutation(mutation index.Mutation) {
+	s.applyItemMutations([]index.Mutation{mutation})
+}
+
+func (s *Server) applyItemMutations(mutations []index.Mutation) {
+	if len(mutations) == 0 {
+		return
+	}
+	done := make(chan struct{})
+	pending := pendingIndexMutation{
+		mutations: append([]index.Mutation(nil), mutations...),
+		done:      done,
+	}
+	s.indexBatchMu.Lock()
+	s.indexPending = append(s.indexPending, pending)
+	if !s.indexFlushing {
+		s.indexFlushing = true
+		go s.flushIndexMutations()
+	}
+	s.indexBatchMu.Unlock()
+	<-done
+}
+
+func (s *Server) flushIndexMutations() {
+	time.Sleep(indexMutationBatchDelay)
+	for {
+		s.indexBatchMu.Lock()
+		pending := s.indexPending
+		s.indexPending = nil
+		if len(pending) == 0 {
+			s.indexFlushing = false
+			s.indexBatchMu.Unlock()
+			return
+		}
+		s.indexBatchMu.Unlock()
+
+		mutations := make([]index.Mutation, 0, len(pending))
+		for _, batch := range pending {
+			mutations = append(mutations, batch.mutations...)
+		}
+		s.indexMu.Lock()
+		current := s.index.Load()
+		if next := current.WithMutations(mutations); next != nil {
+			s.index.Store(next)
+		}
+		s.indexMu.Unlock()
+		for _, batch := range pending {
+			close(batch.done)
+		}
+
+		s.indexBatchMu.Lock()
+		if len(s.indexPending) == 0 {
+			s.indexFlushing = false
+			s.indexBatchMu.Unlock()
+			return
+		}
+		s.indexBatchMu.Unlock()
+	}
+}
+
+// reloadFeatures 只重新读取分析库特征并替换内存索引特征集合，避免重复读取 catalog.db。
+func (s *Server) reloadFeatures(ctx context.Context) error {
+	if s.analysis == nil {
+		return nil
+	}
+	loaded, err := s.analysis.LoadAll(ctx)
+	if err != nil {
+		return err
+	}
+	if s.index.Load() == nil {
+		return nil
+	}
+	s.applyItemMutation(index.Mutation{Features: loaded, FeaturesSet: true})
+	return nil
+}
+
 // currentIndex 返回当前只读索引快照；未完成首次构建时返回 nil。
 func (s *Server) currentIndex() *index.Index { return s.index.Load() }
 
@@ -203,14 +325,23 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /health", s.handleHealth)
 	mux.HandleFunc("GET /admin", s.handleAdminPage)
 	mux.HandleFunc("GET /admin/{$}", s.handleAdminPage)
+	mux.HandleFunc("GET /admin/{page}", s.handleAdminPage)
 	// 服务运行状态与 SSE 事件流。
 	s.route(mux, "GET /api/v1/status", s.require(accessRead, s.handleStatus))
+	s.route(mux, "GET /api/v1/overview", s.require(accessRead, s.handleOverview))
+	s.route(mux, "GET /api/v1/users", s.require(accessRead, s.handleUsers))
+	s.route(mux, "GET /api/v1/movies", s.require(accessRead, s.handleMovies))
+	mux.HandleFunc("PUT /api/v1/movies/{id}", s.requireBearer(accessWrite, s.handleMovieUpdate))
+	s.route(mux, "GET /api/v1/schedules", s.require(accessRead, s.handleSchedules))
+	mux.HandleFunc("POST /api/v1/schedules/{name}/run", s.requireBearer(accessAdmin, s.handleScheduleRun))
 	s.route(mux, "GET /api/v1/settings", s.requireBearer(accessWrite, s.handleSettingsGet))
 	mux.HandleFunc("PUT /api/v1/settings", s.requireBearer(accessWrite, s.handleSettingsPut))
 	s.route(mux, "GET /api/v1/events", s.require(accessRead, s.handleEvents))
 	s.route(mux, "GET /api/v1/tokens", s.requireBearer(accessAdmin, s.handleTokenList))
 	mux.HandleFunc("POST /api/v1/tokens", s.requireBearer(accessAdmin, s.handleTokenCreate))
+	s.route(mux, "GET /api/v1/tokens/{id}/secret", s.requireBearer(accessAdmin, s.handleTokenSecret))
 	s.route(mux, "DELETE /api/v1/tokens/{id}", s.requireBearer(accessAdmin, s.handleTokenRevoke))
+	s.route(mux, "POST /api/v1/jellyfin/history-sync", s.requireBearer(accessAdmin, s.handleJellyfinHistorySync))
 
 	// 媒体库列表与单库统计。
 	s.route(mux, "GET /api/v1/libraries", s.require(accessRead, s.handleLibraries))
@@ -229,6 +360,32 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/items/{id}/related", s.require(accessRead, s.handleItemRelated))
 	s.route(mux, "GET /api/v1/items/{id}/similar", s.require(accessRead, s.handleItemSimilar))
 	s.route(mux, "GET /api/v1/items/{id}/images/{type}", s.require(accessRead, s.handleItemImage))
+	mux.HandleFunc("POST /api/v1/items/{id}/images/{type}", s.requireBearer(accessWrite, s.handleNativeItemImageUpload))
+	mux.HandleFunc("DELETE /api/v1/items/{id}/images/{type}", s.requireBearer(accessWrite, s.handleNativeItemImageDelete))
+	s.route(mux, "PUT /api/v1/items/{id}/metadata", s.requireBearer(accessWrite, s.handleNativeItemMetadata))
+	s.route(mux, "PUT /api/v1/items/{id}/user-data", s.requireBearer(accessWrite, s.handleNativeItemUserDataUpdate))
+	// 这两个字面路径与 /api/v1/items/{id} 共用前缀；不能再注册无方法兜底，
+	// 否则会和 items/{id} 的兜底模式冲突。错误方法由后者的兜底返回 1008。
+	mux.HandleFunc("GET /api/v1/items/resume", s.require(accessRead, s.handleNativeResume))
+	s.route(mux, "GET /api/v1/recommendations/attributions", s.require(accessRead, s.handleNativeRecommendationAttributions))
+	s.route(mux, "GET /api/v1/recommendations/feedback", s.require(accessRead, s.handleNativeRecommendationFeedback))
+	mux.HandleFunc("POST /api/v1/recommendations/feedback/rebuild", s.requireBearer(accessWrite, s.handleNativeRecommendationFeedbackRebuild))
+	mux.HandleFunc("POST /api/v1/items/lookup", s.require(accessRead, s.handleNativeItemLookup))
+	// 原生播放协商、直放流、HLS Remux/转码、字幕与转码管理。
+	s.route(mux, "POST /api/v1/items/{id}/playback", s.require(accessRead, s.handleNativePlayback))
+	s.route(mux, "GET /api/v1/items/{id}/stream", s.require(accessRead, s.handleNativeStream))
+	s.route(mux, "GET /api/v1/items/{id}/master.m3u8", s.require(accessRead, s.handleNativeMasterPlaylist))
+	s.route(mux, "GET /api/v1/items/{id}/hls/{sessionId}/{file}", s.require(accessRead, s.handleNativeHLSFile))
+	s.route(mux, "GET /api/v1/items/{id}/subtitles/{index}", s.require(accessRead, s.handleNativeSubtitle))
+	s.route(mux, "GET /api/v1/items/{id}/trickplay", s.require(accessRead, s.handleItemTrickplay))
+	s.route(mux, "GET /api/v1/items/{id}/trickplay/{file}", s.require(accessRead, s.handleItemTrickplaySprite))
+	s.route(mux, "GET /api/v1/playback/status", s.require(accessRead, s.handlePlaybackStatus))
+	s.route(mux, "GET /api/v1/playback/cache", s.require(accessRead, s.handlePlaybackCache))
+	s.route(mux, "GET /api/v1/playback/statistics", s.require(accessRead, s.handleWatchStatistics))
+	s.route(mux, "GET /api/v1/playback/intervals", s.require(accessRead, s.handleWatchIntervals))
+	mux.HandleFunc("DELETE /api/v1/playback/cache", s.requireBearer(accessWrite, s.handlePlaybackCache))
+	s.route(mux, "POST /api/v1/playback/report", s.requireBearer(accessWrite, s.handleNativePlaybackReport))
+	mux.HandleFunc("DELETE /api/v1/playback/transcodes/{sessionId}", s.requireBearer(accessWrite, s.handlePlaybackStopTranscode))
 	// 零模型特征分析状态；未启用分析库时返回 enabled=false。
 	s.route(mux, "GET /api/v1/analysis/status", s.require(accessRead, s.handleAnalysisStatus))
 	s.route(mux, "POST /api/v1/analysis/backfill", s.requireBearer(accessWrite, s.handleAnalysisBackfill))
@@ -430,15 +587,17 @@ func (s *Server) handleLibraryStats(w http.ResponseWriter, r *http.Request) {
 // handleItemImage 处理 GET /api/v1/items/{id}/images/{type}。
 //
 // 权限：read。type 不区分大小写，匹配 model.Image.Type；可选 index 指定同类型
-// 图片序号。响应为图片二进制，支持 ETag/If-None-Match、Range 与一天缓存。
-// 条目或图片不存在返回 1200，index 非法返回 1001，负数返回 1002。
+// 图片序号。maxWidth/maxHeight 为空或 0 时返回原图，正整数范围为 1..8192。
+// 响应为图片二进制，支持 ETag/If-None-Match、Range 与一天缓存。
+// 条目或图片不存在返回 1200，参数非法返回 1001，越界返回 1002。
 func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
 		respondError(w, CodeInternal)
 		return
 	}
-	item, ok := ix.Item(r.PathValue("id"))
+	itemID := r.PathValue("id")
+	item, ok := ix.Item(itemID)
 	if !ok {
 		respondError(w, CodeNotFound)
 		return
@@ -457,6 +616,16 @@ func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		}
 		indexWanted = value
 	}
+	maxWidth, code := parseImageDimension(r.URL.Query().Get("maxWidth"))
+	if code != 0 {
+		respondError(w, code)
+		return
+	}
+	maxHeight, code := parseImageDimension(r.URL.Query().Get("maxHeight"))
+	if code != 0 {
+		respondError(w, code)
+		return
+	}
 	for _, image := range item.Images {
 		if strings.ToLower(image.Type) != kind {
 			continue
@@ -464,10 +633,72 @@ func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request) {
 		if indexWanted >= 0 && image.Index != indexWanted {
 			continue
 		}
-		s.serveImage(w, r, image.Path, image.ETag, image.MtimeNS)
+		s.serveItemImage(w, r, itemID, image, maxWidth, maxHeight)
 		return
 	}
 	respondError(w, CodeNotFound)
+}
+
+func parseImageDimension(raw string) (int, int) {
+	if raw == "" {
+		return 0, 0
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, CodeOutOfRange
+		}
+		return 0, CodeInvalidParam
+	}
+	if value == 0 {
+		return 0, 0
+	}
+	if value < 1 || value > thumbnail.MaxDimension {
+		return 0, CodeOutOfRange
+	}
+	return value, 0
+}
+
+func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, itemID string, image model.Image, maxWidth, maxHeight int) {
+	if maxWidth == 0 && maxHeight == 0 {
+		s.serveImage(w, r, image.Path, image.ETag, image.MtimeNS)
+		return
+	}
+
+	etag := thumbnail.DimensionETag(image.ETag, maxWidth, maxHeight)
+	if s.thumbnails == nil {
+		s.serveImage(w, r, image.Path, etag, image.MtimeNS)
+		return
+	}
+	result, err := s.thumbnails.Get(thumbnail.Request{
+		ItemID:          itemID,
+		Type:            strings.ToLower(image.Type),
+		Index:           image.Index,
+		SourcePath:      image.Path,
+		SourceETag:      image.ETag,
+		SourceMTimeNS:   image.MtimeNS,
+		SourceSizeBytes: image.SizeBytes,
+		SourceWidth:     image.Width,
+		SourceHeight:    image.Height,
+		MaxWidth:        maxWidth,
+		MaxHeight:       maxHeight,
+	})
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("thumbnail generation failed; serving original", "item_id", itemID,
+				"type", image.Type, "index", image.Index, "error", err)
+		}
+		s.serveImage(w, r, image.Path, etag, image.MtimeNS)
+		return
+	}
+	if result.Path != image.Path {
+		if file, err := os.Open(result.Path); err == nil {
+			defer file.Close()
+			serveOpenedImage(w, r, file, etag, result.MTimeNS)
+			return
+		}
+	}
+	s.serveImage(w, r, image.Path, image.ETag, image.MtimeNS)
 }
 
 // handlePersonImage 处理 GET /api/v1/people/{id}/images/{type}。
@@ -505,8 +736,14 @@ func (s *Server) serveImage(w http.ResponseWriter, r *http.Request, path, etag s
 		return
 	}
 	defer file.Close()
+	serveOpenedImage(w, r, file, etag, mtimeNS)
+}
+
+func serveOpenedImage(w http.ResponseWriter, r *http.Request, file *os.File, etag string, mtimeNS int64) {
+	path := file.Name()
 	quotedETag := `"` + etag + `"`
 	w.Header().Set("ETag", quotedETag)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
 	if r.Header.Get("If-None-Match") == quotedETag {
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -514,7 +751,6 @@ func (s *Server) serveImage(w http.ResponseWriter, r *http.Request, path, etag s
 	if contentType := mime.TypeByExtension(filepath.Ext(path)); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
-	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeContent(w, r, filepath.Base(path), time.Unix(0, mtimeNS), file)
 }
 

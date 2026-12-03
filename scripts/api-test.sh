@@ -10,11 +10,13 @@ PORT=${PORT:-18091}
 BASE="http://127.0.0.1:$PORT"
 ADMIN="a-token"
 READ="r-token"
+DEFAULT_USER_ID=7f1b6d8d8b8f4a49a6f7666508f0ad14
 SERVICE_TZ=${SERVICE_TZ:-UTC}
 TMP=$(mktemp -d)
 BODY=""
 STATUS=""
 PID=""
+HISTORY_SOURCE_PID=""
 export TZ="$SERVICE_TZ"
 
 fail() {
@@ -113,6 +115,105 @@ item_count() {
   printf '%s' "$1" | grep -o '"metadata_status"' | wc -l | tr -d ' '
 }
 
+watched_milliseconds_from_body() {
+  local label=$1 matches count value
+  matches=$(printf '%s' "$BODY" | grep -o '"watched_milliseconds":[0-9][0-9]*' || true)
+  count=$(printf '%s\n' "$matches" | sed '/^$/d' | wc -l | tr -d ' ')
+  [ "$count" = 1 ] || fail "$label: expected exactly one watched_milliseconds, got $count; body=$BODY"
+  value=${matches#*:}
+  printf '%s' "$value"
+}
+
+movie_watched_milliseconds() {
+  local count
+  request GET "/api/v1/movies?q=ABC-123&limit=10" "$READ"
+  expect_status 200 "movie watched milliseconds"
+  expect_code 0 "movie watched milliseconds"
+  count=$(printf '%s' "$BODY" | grep -o '"user_data":' | wc -l | tr -d ' ' || true)
+  [ "$count" = 1 ] || fail "movie watched milliseconds: q=ABC-123 returned $count movies; body=$BODY"
+  expect_contains "\"id\":\"$ITEM_ID\"" "movie watched milliseconds fixture"
+  watched_milliseconds_from_body "movie watched milliseconds"
+}
+
+overview_watched_milliseconds() {
+  request GET "/api/v1/overview?user_id=$DEFAULT_USER_ID" "$READ"
+  expect_status 200 "overview watched milliseconds"
+  expect_code 0 "overview watched milliseconds"
+  watched_milliseconds_from_body "overview watched milliseconds"
+}
+
+expect_watched_delta() {
+  local before=$1 after=$2 minimum=$3 maximum=$4 label=$5 delta
+  delta=$((after - before))
+  [ "$delta" -ge "$minimum" ] || fail "$label: watched delta $delta ms < $minimum ms"
+  [ "$delta" -le "$maximum" ] || fail "$label: watched delta $delta ms > $maximum ms"
+}
+
+movie_user_data_json() {
+  local label=$1 value
+  value=$(printf '%s' "$BODY" | grep -o '"user_data":{[^}]*}' | head -1 || true)
+  [ -n "$value" ] || fail "$label: user_data missing; body=$BODY"
+  printf '%s' "$value"
+}
+
+expect_movie_user_data_rating() {
+  local want=$1 label=$2 object actual
+  object=$(movie_user_data_json "$label")
+  actual=$(printf '%s' "$object" | grep -o '"rating":[0-9][0-9.]*' | head -1 | cut -d: -f2)
+  [ "$actual" = "$want" ] || fail "$label: user_data rating '$actual', want '$want'; user_data=$object; body=$BODY"
+}
+
+expect_movie_user_data_unrated() {
+  local label=$1 object
+  object=$(movie_user_data_json "$label")
+  case "$object" in
+    *'"rating":'*) fail "$label: unrated user_data has rating; user_data=$object; body=$BODY" ;;
+  esac
+}
+
+similar_body_normalized() {
+  printf '%s' "$1" | sed -E 's/("recommendation":\{"id":")[^"]*"/\1<ignored>"/g'
+}
+
+attribution_view_json() {
+  local id=$1 label=$2 value
+  value=$(printf '%s' "$BODY" | grep -o "\"recommendation_id\":\"$id\"[^}]*" | head -1 || true)
+  [ -n "$value" ] || fail "$label: attribution $id missing; body=$BODY"
+  printf '%s' "$value"
+}
+
+body_item_ids() {
+  printf '%s' "$1" | grep -o '"id":"[0-9a-f]\{32\}"' | cut -d '"' -f4 || true
+}
+
+similar_candidate_count() {
+  printf '%s' "$1" | grep -o '"recommendation":' | wc -l | tr -d ' '
+}
+
+expect_similar_score_fields() {
+  local label=$1 candidates field matches count value
+  candidates=$(similar_candidate_count "$BODY")
+  [ "$candidates" -ge 1 ] || fail "$label: no similar candidates; body=$BODY"
+  for field in rating_score feedback_score; do
+    matches=$(printf '%s' "$BODY" | grep -o "\"$field\":[-0-9.]*" || true)
+    count=$(printf '%s\n' "$matches" | sed '/^$/d' | wc -l | tr -d ' ')
+    [ "$count" = "$candidates" ] \
+      || fail "$label: $field appears $count times for $candidates candidates; body=$BODY"
+    for value in $matches; do
+      value=${value#*:}
+      awk -v score="$value" 'BEGIN { exit !(score >= 0 && score <= 1) }' \
+        || fail "$label: $field '$value' outside 0-1; body=$BODY"
+    done
+  done
+}
+
+feedback_object_for() {
+  local key=$1 value=$2 label=$3 object
+  object=$(printf '%s' "$BODY" | grep -o "\"$key\":\"$value\"[^}]*" | head -1 || true)
+  [ -n "$object" ] || fail "$label: $key=$value missing; body=$BODY"
+  printf '%s' "$object"
+}
+
 start_scan() {
   local payload=${1:-'{}'} token=${2:-$ADMIN}
   request POST /api/v1/scan "$token" "$payload"
@@ -151,6 +252,19 @@ wait_scan_failed() {
     sleep 0.05
   done
   fail "failed scan timed out: $BODY"
+}
+
+wait_schedule_history() {
+  local attempt
+  for attempt in $(seq 1 100); do
+    request GET /api/v1/schedules "$READ"
+    expect_status 200 "schedule history poll"
+    case "$BODY" in
+      *'"trigger":"manual"'*'"status":"succeeded"'*) return 0 ;;
+    esac
+    sleep 0.05
+  done
+  fail "schedule history did not reach succeeded: $BODY"
 }
 
 if command -v lsof >/dev/null 2>&1 && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -269,7 +383,15 @@ stop_server() {
   fi
 }
 
-trap stop_server EXIT
+stop_history_source() {
+  if [ -n "$HISTORY_SOURCE_PID" ]; then
+    kill "$HISTORY_SOURCE_PID" 2>/dev/null || true
+    wait "$HISTORY_SOURCE_PID" 2>/dev/null || true
+    HISTORY_SOURCE_PID=""
+  fi
+}
+
+trap 'stop_history_source; stop_server' EXIT
 start_server
 
 # 健康检查与认证
@@ -390,6 +512,16 @@ expect_contains 'API 写入' "tokens list write name"
 expect_contains '"token_prefix":"vfast_' "tokens list prefix"
 expect_not_contains "$TOKEN_SECRET" "tokens list secret"
 expect_not_contains "$WRITE_TOKEN" "tokens list write secret"
+request GET "/api/v1/tokens/$TOKEN_ID/secret" "$READ"
+expect_status 403 "token secret read role"
+expect_code 1103 "token secret read role"
+request GET "/api/v1/tokens/$TOKEN_ID/secret" "$ADMIN"
+expect_status 200 "token secret copy"
+expect_code 0 "token secret copy"
+expect_contains "\"token\":\"$TOKEN_SECRET\"" "token secret value"
+request GET "/api/v1/tokens/missing/secret" "$ADMIN"
+expect_status 404 "token secret missing"
+expect_code 1200 "token secret missing"
 
 # 设置与分析补跑的管理端点接受 admin/write Bearer，不接受 ?api_key=
 request GET /api/v1/settings
@@ -552,10 +684,49 @@ expect_code 1700 "missing scan library"
 request POST "/api/v1/scan?api_key=$WRITE_TOKEN" "" '{}'
 expect_status 401 "scan query write token"
 expect_code 1100 "scan query write token"
+request GET /api/v1/library-settings "$ADMIN"
+expect_status 200 "initial library scan progress"
+expect_contains '"scan_progress":{}' "initial library scan progress"
 start_scan '{}'
 wait_scan
 expect_contains '"added":2' "initial scan added"
 expect_contains '"code":0' "initial scan"
+request GET /api/v1/library-settings "$ADMIN"
+expect_status 200 "full library scan progress"
+expect_contains "\"lib\":{\"task_id\":\"$TASK_ID\",\"status\":\"succeeded\",\"phase\":\"done\",\"processed\":2,\"total\":2" "full scan lib progress"
+expect_contains "\"empty\":{\"task_id\":\"$TASK_ID\",\"status\":\"succeeded\",\"phase\":\"done\",\"processed\":0,\"total\":0" "full scan empty progress"
+
+# 定时任务：状态、手动触发、实际扫描与持久历史
+request GET /api/v1/schedules "$READ"
+expect_status 200 "schedules list"
+expect_code 0 "schedules list"
+expect_contains '"name":"scan"' "schedules scan"
+expect_contains '"name":"analysis"' "schedules analysis"
+expect_contains '"history":[' "schedules history"
+request POST /api/v1/schedules/missing/run "$ADMIN" '{}'
+expect_status 404 "schedule unknown run"
+expect_code 1200 "schedule unknown run"
+request POST /api/v1/schedules/scan/run "$READ" '{}'
+expect_status 403 "schedule manual read role"
+expect_code 1103 "schedule manual read role"
+request POST /api/v1/schedules/scan/run "$ADMIN" '{}'
+expect_status 200 "schedule manual scan"
+expect_code 0 "schedule manual scan"
+expect_contains '"task_id":"' "schedule manual task id"
+TASK_ID=$(printf '%s' "$BODY" | sed -n 's/.*"task_id":"\([^"]*\)".*/\1/p')
+[ -n "$TASK_ID" ] || fail "schedule manual scan task id missing: $BODY"
+wait_scan
+wait_schedule_history
+request GET /api/v1/schedules "$READ"
+expect_status 200 "schedules after manual scan"
+expect_code 0 "schedules after manual scan"
+expect_contains '"trigger":"manual"' "schedule manual history trigger"
+expect_contains '"status":"succeeded"' "schedule manual history status"
+
+request GET /api/v1/settings "$ADMIN"
+expect_status 200 "settings indexed counts"
+expect_contains '"items":2' "settings indexed item count"
+expect_contains '"types":{"Movie":2}' "settings indexed movie count"
 start_scan '{}' "$WRITE_TOKEN"
 wait_scan
 expect_contains '"skipped":2' "write token scan"
@@ -593,6 +764,10 @@ start_scan '{"library":"empty"}'
 wait_scan
 expect_contains '"status":"succeeded"' empty-library-scan
 expect_contains '"total":0' empty-library-scan
+request GET /api/v1/library-settings "$ADMIN"
+expect_status 200 "single library scan progress"
+expect_contains "\"empty\":{\"task_id\":\"$TASK_ID\",\"status\":\"succeeded\",\"phase\":\"done\"" "single scan updates empty"
+expect_not_contains "\"lib\":{\"task_id\":\"$TASK_ID\"" "single scan leaves lib progress unchanged"
 start_scan '{"library_id":"lib"}'
 wait_scan
 expect_contains '"skipped":2' library-alias-scan
@@ -606,9 +781,122 @@ expect_contains '"total":2' items
 ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
 [ -n "$ITEM_ID" ] || fail "item id missing: $BODY"
 
+request GET "/api/v1/movies?limit=1" "$READ"
+expect_status 200 "movie page summary"
+expect_code 0 "movie page summary"
+expect_contains '"total":2' "movie page summary total"
+expect_contains '"summary":{"total":2}' "movie page summary counts"
+expect_contains '"limit":1' "movie page summary limit"
+
 request GET "/api/v1/items/$ITEM_ID" "$READ"
 expect_code 0 "item detail"
 expect_contains '"metadata_status":"complete"' "item detail"
+
+# 管理台影片记录：用户列表、观看记录写入、筛选与错误分支
+request GET /api/v1/users "$READ"
+expect_status 200 "movie users"
+expect_code 0 "movie users"
+expect_contains '"id":"7f1b6d8d8b8f4a49a6f7666508f0ad14"' "movie default user"
+request PUT "/api/v1/movies/$ITEM_ID" "$READ" '{"played":true}'
+expect_status 403 "movie update read role"
+expect_code 1103 "movie update read role"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" '{}'
+expect_status 400 "movie update empty"
+expect_code 1001 "movie update empty"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" '{"user_id":"missing","played":true}'
+expect_status 400 "movie update missing user"
+expect_code 1001 "movie update missing user"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" '{"last_played_date":"not-a-date"}'
+expect_status 400 "movie update bad date"
+expect_code 1001 "movie update bad date"
+request PUT "/api/v1/movies/missing" "$ADMIN" '{"played":true}'
+expect_status 404 "movie update missing item"
+expect_code 1200 "movie update missing item"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" \
+  '{"playback_position_ticks":600000000,"played":false,"is_favorite":true,"play_count":3,"last_played_date":"2026-02-03T04:05:06Z"}'
+expect_status 200 "movie update"
+expect_code 0 "movie update"
+expect_contains '"playback_position_ticks":600000000' "movie update position"
+expect_contains '"play_count":3' "movie update play count"
+expect_contains '"is_favorite":true' "movie update favorite"
+request GET '/api/v1/movies?favorite=true&limit=10' "$READ"
+expect_status 200 "movie favorite filter"
+expect_code 0 "movie favorite filter"
+expect_contains "$ITEM_ID" "movie favorite item"
+expect_contains '"favorites":1' "movie favorite summary"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" '{"played":true,"playback_position_ticks":0}'
+expect_status 200 "movie played update"
+expect_code 0 "movie played update"
+expect_contains '"progress_pct":100' "movie played progress"
+request GET '/api/v1/movies?watched=true&limit=10' "$READ"
+expect_code 0 "movie watched filter"
+expect_contains "$ITEM_ID" "movie watched item"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" \
+  '{"playback_position_ticks":0,"played":false,"is_favorite":false,"play_count":0,"last_played_date":""}'
+expect_status 200 "movie reset default user"
+expect_code 0 "movie reset default user"
+
+# 用户评分：1–5 半星、null 清除、省略保留，并与收藏独立。
+request GET '/api/v1/movies?q=ABC-123&limit=10' "$READ"
+expect_status 200 "movie rating initially unrated"
+expect_code 0 "movie rating initially unrated"
+expect_movie_user_data_unrated "movie rating initially unrated"
+while IFS= read -r invalid_rating; do
+  request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" "{\"rating\":$invalid_rating}"
+  expect_status 400 "native rating invalid $invalid_rating"
+  expect_code 1001 "native rating invalid $invalid_rating"
+done <<'EOF'
+0
+5.5
+3.25
+"4"
+EOF
+for valid_rating in 1 5 4.5; do
+  request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" "{\"rating\":$valid_rating}"
+  expect_status 200 "native rating $valid_rating"
+  expect_code 0 "native rating $valid_rating"
+  expect_contains "\"rating\":$valid_rating" "native rating $valid_rating"
+done
+request GET '/api/v1/movies?q=ABC-123&limit=10' "$READ"
+expect_status 200 "movie rating item readback"
+expect_code 0 "movie rating item readback"
+expect_movie_user_data_rating 4.5 "movie rating item readback"
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"play_count":0}'
+expect_status 200 "native rating omitted preserve"
+expect_code 0 "native rating omitted preserve"
+expect_contains '"rating":4.5' "native rating omitted preserve"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" '{"is_favorite":true}'
+expect_status 200 "movie rating favorite independent"
+expect_code 0 "movie rating favorite independent"
+expect_contains '"is_favorite":true' "movie rating favorite independent"
+expect_movie_user_data_rating 4.5 "movie rating favorite independent"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" '{"is_favorite":false}'
+expect_status 200 "movie rating unfavorite preserve"
+expect_code 0 "movie rating unfavorite preserve"
+expect_not_contains '"is_favorite":true' "movie rating unfavorite preserve"
+expect_movie_user_data_rating 4.5 "movie rating unfavorite preserve"
+request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" '{"rating":3.5}'
+expect_status 200 "movie rating update"
+expect_code 0 "movie rating update"
+expect_movie_user_data_rating 3.5 "movie rating update"
+request GET '/api/v1/movies?q=ABC-123&limit=10' "$READ"
+expect_status 200 "movie rating update readback"
+expect_code 0 "movie rating update readback"
+expect_movie_user_data_rating 3.5 "movie rating update readback"
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"rating":null}'
+expect_status 200 "native rating null clear"
+expect_code 0 "native rating null clear"
+expect_not_contains '"rating":' "native rating null clear"
+request GET '/api/v1/movies?q=ABC-123&limit=10' "$READ"
+expect_status 200 "movie rating cleared readback"
+expect_code 0 "movie rating cleared readback"
+expect_movie_user_data_unrated "movie rating cleared readback"
+
+MOVIE_WATCHED_BASELINE=$(movie_watched_milliseconds)
+OVERVIEW_WATCHED_BASELINE=$(overview_watched_milliseconds)
+[ "$MOVIE_WATCHED_BASELINE" -eq "$OVERVIEW_WATCHED_BASELINE" ] \
+  || fail "initial watched milliseconds differ: movie=$MOVIE_WATCHED_BASELINE overview=$OVERVIEW_WATCHED_BASELINE"
+
 request GET "/api/v1/items/$ITEM_ID/related" "$READ"
 expect_code 0 "item related"
 request GET "/api/v1/items/$ITEM_ID/similar?limit=10" "$READ"
@@ -807,6 +1095,19 @@ expect_status 200 "jellyfin media folders"
 request GET "/Items/Filters?ParentId=$PUBLIC_LIBRARY_ID&IncludeItemTypes=Movie&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin filters"
 expect_contains '"Drama"' "jellyfin filters genres"
+expect_contains '2024' "jellyfin filters years include 2024"
+expect_contains '2025' "jellyfin filters years include 2025"
+request GET "/Items?Ids=$ITEM_ID,$SECOND_ID&IncludeItemTypes=Movie&Genres=Drama&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin ids with filters"
+expect_contains '"TotalRecordCount":1' "jellyfin ids with filters total"
+expect_contains '"Id":"'"$ITEM_ID"'"' "jellyfin ids with filters item"
+expect_not_contains '"Id":"'"$SECOND_ID"'"' "jellyfin ids with filters excludes other item"
+request GET "/Items?Recursive=true&IncludeItemTypes=Movie&StartIndex=0&Limit=1&SortBy=DatePlayed&SortOrder=Descending&UserId=$USER_ID&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin date played page"
+expect_contains '"TotalRecordCount":2' "jellyfin date played page total"
+expect_contains '"Id":"'"$ITEM_ID"'"' "jellyfin date played page first item"
+expect_not_contains '"Id":"'"$SECOND_ID"'"' "jellyfin date played page limit"
+expect_contains '"UserData":' "jellyfin date played page user data"
 request GET "/Items?Recursive=true&IncludeItemTypes=Movie&StartIndex=0&Limit=10&SortBy=DateCreated,SortName&SortOrder=Descending,Ascending&EnableTotalRecordCount=true&EnableUserData=true&EnableImages=true&Fields=Overview,Genres,People,Studios,ProviderIds,Tags,CanDelete&SearchTerm=ABC&ParentId=$PUBLIC_LIBRARY_ID&Genres=Drama&Years=2025&IsFavorite=false&HasOverview=true&UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin items"
 expect_contains '"TotalRecordCount":1' "jellyfin items total"
@@ -833,6 +1134,80 @@ expect_contains '"Name":"API Studio"' "jellyfin studio list"
 request GET "/api/v1/api-docs" "$READ" ""
 expect_status 200 "api docs"
 expect_contains '"group":"Jellyfin"' "api docs compatibility routes"
+expect_contains '"/api/v1/jellyfin/history-sync"' "api docs history sync"
+expect_contains '"request_content_type":"application/json"' "api docs request content type"
+expect_contains '"request_headers":' "api docs request headers"
+expect_contains '"parameters":' "api docs request parameters"
+expect_contains '"responses":' "api docs response details"
+expect_contains '"request_example":' "api docs request examples"
+
+go build -o "$TMP/jellyfin-source" ./scripts/testdata/jellyfin_source.go
+"$TMP/jellyfin-source" > "$TMP/jellyfin-source.url" 2> "$TMP/jellyfin-source.log" &
+HISTORY_SOURCE_PID=$!
+for attempt in $(seq 1 100); do
+  [ ! -s "$TMP/jellyfin-source.url" ] || break
+  sleep 0.05
+done
+[ -s "$TMP/jellyfin-source.url" ] || fail "Jellyfin source fixture failed to start"
+HISTORY_SOURCE_URL=$(cat "$TMP/jellyfin-source.url")
+HISTORY_SYNC=/api/v1/jellyfin/history-sync
+HISTORY_PAYLOAD="{\"url\":\"$HISTORY_SOURCE_URL\",\"api_key\":\"fixture-jellyfin-key\"}"
+request POST "$HISTORY_SYNC" "$WRITE_TOKEN" "$HISTORY_PAYLOAD"
+expect_status 403 "history sync requires admin"
+request POST "$HISTORY_SYNC" "$ADMIN" "{\"url\":\"$HISTORY_SOURCE_URL\",\"api_key\":\"rejected-key\"}"
+expect_status 502 "history sync upstream rejection"
+expect_code 1810 "history sync upstream rejection"
+expect_not_contains 'rejected-key' "history sync redacts key"
+request POST "$HISTORY_SYNC" "$ADMIN" "${HISTORY_PAYLOAD%\}},\"fields\":[]}"
+expect_status 400 "history sync rejects empty selection"
+expect_code 1001 "history sync empty selection"
+request POST "$HISTORY_SYNC" "$ADMIN" "${HISTORY_PAYLOAD%\}},\"fields\":[\"user_profiles\"]}"
+expect_status 200 "history sync profiles only"
+expect_contains '"users":1' "history sync imports one user"
+expect_contains '"written":0' "profile sync does not write playing data"
+request GET /Users "$ADMIN"
+HISTORY_USER=$(printf '%s' "$BODY" | sed -n 's/.*"Id":"\([0-9a-f]*\)","Name":"Jellyfin 测试用户".*/\1/p')
+[ -n "$HISTORY_USER" ] || fail "imported user missing"
+expect_contains '"LastLoginDate":"2025-01-02T03:04:05Z"' "imported profile login date"
+HISTORY_DATA="/UserItems/$ITEM_ID/UserData?UserId=$HISTORY_USER"
+
+expect_history() {
+  request GET "$HISTORY_DATA" "$ADMIN"
+  expect_status 200 "read imported user data"
+  expect_contains "\"PlaybackPositionTicks\":$1" "selected playback progress"
+  expect_contains "\"PlayCount\":$2" "selected play count"
+  expect_contains "\"Played\":$3" "selected watched state"
+  expect_contains "\"IsFavorite\":$4" "selected favorite status"
+  if [ "$#" -eq 5 ]; then
+    expect_contains "\"LastPlayedDate\":\"$5\"" "selected last played date"
+  else
+    expect_not_contains '"LastPlayedDate"' "unselected last played date"
+  fi
+}
+
+sync_history_field() {
+  request POST "$HISTORY_SYNC" "$ADMIN" "${HISTORY_PAYLOAD%\}},\"fields\":[\"$1\"]}"
+  expect_status 200 "history sync $1"
+  expect_contains '"matched":1' "history sync $1 matches media across mount paths"
+  expect_contains '"written":1' "history sync $1 writes one item"
+}
+
+expect_history 0 0 false false
+sync_history_field playback_progress
+expect_history 234500000 0 false false
+sync_history_field play_count
+expect_history 234500000 4 false false
+sync_history_field favorites
+expect_history 234500000 4 false true
+sync_history_field played
+expect_history 234500000 4 true true
+sync_history_field last_played
+expect_history 234500000 4 true true '2025-01-02T03:04:05Z'
+request POST "$HISTORY_SYNC" "$ADMIN" "$HISTORY_PAYLOAD"
+expect_status 200 "history sync legacy default repeats all fields"
+expect_contains '"written":0' "history sync repeat does not add plays"
+expect_contains '"unchanged":1' "history sync counts unchanged record"
+stop_history_source
 
 request GET "/UserItems/$ITEM_ID/UserData?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin user data"
@@ -840,15 +1215,29 @@ expect_contains '"PlayCount":0' "jellyfin zero play count"
 request POST "/UserFavoriteItems/$ITEM_ID?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin favorite"
 expect_contains '"IsFavorite":true' "jellyfin favorite value"
+request GET "/Items?IncludeItemTypes=Movie&IsFavorite=true&UserId=$USER_ID&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin favorite filter"
+expect_contains '"TotalRecordCount":1' "jellyfin favorite filter total"
+expect_contains '"Id":"'"$ITEM_ID"'"' "jellyfin favorite filter item"
 request DELETE "/Users/7f1b6d8d8b8f4a49a6f7666508f0ad14/FavoriteItems/$ITEM_ID?api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin legacy unfavorite"
 expect_contains '"IsFavorite":false' "jellyfin unfavorite value"
+request GET "/Items?IncludeItemTypes=Movie&IsFavorite=true&UserId=$USER_ID&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin favorite filter after reset"
+expect_contains '"TotalRecordCount":0' "jellyfin favorite filter after reset total"
 request POST "/UserPlayedItems/$ITEM_ID?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin played"
 expect_contains '"Played":true' "jellyfin played value"
+request GET "/Items?IncludeItemTypes=Movie&IsPlayed=true&UserId=$USER_ID&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin played filter"
+expect_contains '"TotalRecordCount":1' "jellyfin played filter total"
+expect_contains '"Id":"'"$ITEM_ID"'"' "jellyfin played filter item"
 request DELETE "/Users/7f1b6d8d8b8f4a49a6f7666508f0ad14/PlayedItems/$ITEM_ID?api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin legacy unplayed"
 expect_contains '"Played":false' "jellyfin unplayed value"
+request GET "/Items?IncludeItemTypes=Movie&IsPlayed=true&UserId=$USER_ID&api_key=$USER_TOKEN" ""
+expect_status 200 "jellyfin played filter after reset"
+expect_contains '"TotalRecordCount":0' "jellyfin played filter after reset total"
 
 request POST "/Items/$ITEM_ID/PlaybackInfo?api_key=$USER_TOKEN" "" \
   '{"UserId":"7f1b6d8d8b8f4a49a6f7666508f0ad14","DeviceProfile":{"Name":"AVScrape"}}'
@@ -862,27 +1251,64 @@ PLAY_STATUS=$(curl -sS -H 'Range: bytes=0-1' -o "$TMP/stream.out" -w '%{http_cod
   "$BASE/Videos/$ITEM_ID/stream?Static=true&MediaSourceId=$MEDIA_SOURCE_ID&api_key=$READ")
 [ "$PLAY_STATUS" = 206 ] || fail "jellyfin stream HTTP $PLAY_STATUS"
 [ "$(cat "$TMP/stream.out")" = "vi" ] || fail "jellyfin stream body: $(cat "$TMP/stream.out")"
+JELLYFIN_WATCH_BEFORE=$(movie_watched_milliseconds)
 request POST "/Sessions/Playing?api_key=$USER_TOKEN" "" \
   "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PlaylistItemId\":\"api-viewing\",\"PositionTicks\":0,\"PlayMethod\":\"DirectPlay\"}"
 expect_status 204 "jellyfin session start"
+sleep 1.2
 request GET "/Sessions?deviceId=api-test&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin sessions"
 request POST "/Sessions/Playing/Progress?api_key=$USER_TOKEN" "" \
-  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PositionTicks\":120000000,\"PlayMethod\":\"DirectPlay\"}"
+  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PositionTicks\":10000000,\"PlayMethod\":\"DirectPlay\"}"
 expect_status 204 "jellyfin session progress"
 request GET "/UserItems/$ITEM_ID/UserData?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
-expect_contains '"PlaybackPositionTicks":120000000' "jellyfin progress persisted"
+expect_contains '"PlaybackPositionTicks":10000000' "jellyfin progress persisted"
 expect_contains '"PlayCount":1' "jellyfin play count"
 request GET "/UserItems/Resume?ParentId=$PUBLIC_LIBRARY_ID&Limit=5&UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin resume"
 expect_contains "$ITEM_ID" "jellyfin resume item"
+sleep 1.2
+request POST "/Sessions/Playing/Progress?api_key=$USER_TOKEN" "" \
+  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PositionTicks\":20000000,\"PlayMethod\":\"DirectPlay\"}"
+expect_status 204 "jellyfin second session progress"
 request POST "/Sessions/Playing/Ping?PlaySessionId=$PLAY_SESSION_ID&api_key=$USER_TOKEN" ""
 expect_status 204 "jellyfin session ping"
 request DELETE "/Videos/ActiveEncodings?PlaySessionId=$PLAY_SESSION_ID&api_key=$USER_TOKEN" ""
 expect_status 204 "jellyfin stop encoding"
 request POST "/Sessions/Playing/Stopped?api_key=$USER_TOKEN" "" \
-  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PositionTicks\":180000000}"
+  "{\"ItemId\":\"$ITEM_ID\",\"PlaySessionId\":\"$PLAY_SESSION_ID\",\"PositionTicks\":20000000}"
 expect_status 204 "jellyfin session stopped"
+JELLYFIN_WATCH_AFTER=$(movie_watched_milliseconds)
+expect_watched_delta "$JELLYFIN_WATCH_BEFORE" "$JELLYFIN_WATCH_AFTER" 1999 2000 "jellyfin watched milliseconds"
+
+# 原生播放接口（无 FFmpeg 时的直放、能力查询与错误分支）
+request GET /api/v1/playback/status "$READ"
+expect_status 200 "native playback status"
+expect_code 0 "native playback status"
+expect_contains '"available":false' "native playback unavailable without ffmpeg"
+request POST "/api/v1/items/$ITEM_ID/playback" "$READ" '{"direct_play_containers":["mkv"],"video_codecs":["h264"]}'
+expect_status 200 "native playback negotiate direct"
+expect_code 0 "native playback negotiate direct"
+expect_contains '"mode":"direct"' "native playback mode direct"
+NATIVE_STREAM_STATUS=$(curl -sS -H "Authorization: Bearer $READ" -H 'Range: bytes=0-1' -o "$TMP/native-stream.out" -w '%{http_code}' \
+  "$BASE/api/v1/items/$ITEM_ID/stream")
+[ "$NATIVE_STREAM_STATUS" = 206 ] || fail "native stream HTTP $NATIVE_STREAM_STATUS"
+[ "$(cat "$TMP/native-stream.out")" = "vi" ] || fail "native stream body: $(cat "$TMP/native-stream.out")"
+request POST /api/v1/items/missing-item-id/playback "$READ" '{}'
+expect_status 404 "native playback missing item"
+expect_code 1600 "native playback missing item"
+request GET "/api/v1/items/$ITEM_ID/master.m3u8" "$READ"
+expect_status 503 "native master without ffmpeg"
+expect_code 1603 "native master without ffmpeg"
+request GET "/api/v1/items/$ITEM_ID/subtitles/99" "$READ"
+expect_status 404 "native missing subtitle"
+expect_code 1610 "native missing subtitle"
+request GET "/api/v1/items/$ITEM_ID/subtitles/bad" "$READ"
+expect_status 400 "native invalid subtitle index"
+expect_code 1001 "native invalid subtitle index"
+request DELETE "/api/v1/playback/transcodes/missing-session" "$ADMIN"
+expect_status 404 "native stop missing transcode"
+expect_code 1604 "native stop missing transcode"
 request GET "/Sessions?deviceId=api-test&api_key=$USER_TOKEN" ""
 expect_status 200 "jellyfin sessions after stop"
 expect_not_contains 'api-viewing' "jellyfin stopped session removed"
@@ -956,6 +1382,251 @@ expect_contains '"removed":1' "removal scan"
 request GET '/api/v1/items?limit=10' "$READ"
 [ "$(item_count "$BODY")" = 1 ] || fail "item not removed: $BODY"
 
+# 原生写入/发现接口：元数据、观看数据、续播、批量定位、播放上报与图片维护
+request PUT "/api/v1/items/$ITEM_ID/metadata" "$READ" '{"overview":"native"}'
+expect_status 403 "native metadata read role"
+expect_code 1103 "native metadata read role"
+request PUT "/api/v1/items/$ITEM_ID/metadata" "$ADMIN" '{"unknown":true}'
+expect_status 400 "native metadata unknown field"
+expect_code 1003 "native metadata unknown field"
+request PUT "/api/v1/items/$ITEM_ID/metadata" "$ADMIN" '{"production_year":10000}'
+expect_status 400 "native metadata year range"
+expect_code 1002 "native metadata year range"
+request PUT "/api/v1/items/$ITEM_ID/metadata" "$ADMIN" \
+  '{"overview":"原生元数据写回","production_year":2025}'
+expect_status 200 "native metadata write"
+expect_code 0 "native metadata write"
+expect_contains '"overview":"原生元数据写回"' "native metadata write body"
+grep -Fq '原生元数据写回' "$TMP/media/ABC-123/ABC-123.nfo" || fail "native metadata did not update NFO"
+
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$READ" '{"played":false}'
+expect_status 403 "native user data read role"
+expect_code 1103 "native user data read role"
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"playback_position_ticks":420000000}'
+expect_status 200 "native user data update"
+expect_code 0 "native user data update"
+expect_contains '"playback_position_ticks":420000000' "native user data position"
+request GET '/api/v1/items/resume?limit=10' "$READ"
+expect_status 200 "native resume"
+expect_code 0 "native resume"
+expect_contains "$ITEM_ID" "native resume item"
+expect_contains '"playback_position_ticks":420000000' "native resume position"
+request GET '/api/v1/items/resume?limit=0' "$READ"
+expect_status 400 "native resume bad limit"
+expect_code 1002 "native resume bad limit"
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"playback_position_ticks":0}'
+expect_status 200 "native user data reset"
+
+request POST /api/v1/items/lookup "$READ" \
+  "{\"paths\":[\"$TMP/media/ABC-123/ABC-123.mkv\"],\"codes\":[\"ABC-123\",\"NOPE\"]}"
+expect_status 200 "native lookup"
+expect_code 0 "native lookup"
+expect_contains "$ITEM_ID" "native lookup item"
+expect_contains '"query_type":"path"' "native lookup path"
+expect_contains '"query_type":"codes"' "native lookup code"
+expect_contains '"missing":[' "native lookup missing"
+request POST /api/v1/items/lookup "$READ" '{}'
+expect_status 400 "native lookup empty"
+expect_code 1001 "native lookup empty"
+
+request POST /api/v1/playback/report "$READ" \
+  "{\"event\":\"start\",\"play_session_id\":\"native-session\",\"item_id\":\"$ITEM_ID\"}"
+expect_status 403 "native playback report read role"
+expect_code 1103 "native playback report read role"
+NATIVE_WATCH_BEFORE=$(movie_watched_milliseconds)
+request POST /api/v1/playback/report "$ADMIN" \
+  "{\"event\":\"start\",\"play_session_id\":\"native-session\",\"item_id\":\"$ITEM_ID\",\"position_ticks\":0}"
+expect_status 200 "native playback start"
+expect_code 0 "native playback start"
+expect_contains '"event":"start"' "native playback start body"
+sleep 1.2
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"progress","play_session_id":"native-session","position_ticks":10000000}'
+expect_status 200 "native playback progress"
+expect_code 0 "native playback progress"
+sleep 1.2
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"progress","play_session_id":"native-session","position_ticks":20000000}'
+expect_status 200 "native playback second progress"
+expect_code 0 "native playback second progress"
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"ping","play_session_id":"native-session"}'
+expect_status 200 "native playback ping"
+expect_code 0 "native playback ping"
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"progress","play_session_id":"missing-session","position_ticks":1}'
+expect_status 404 "native playback missing session"
+expect_code 1200 "native playback missing session"
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"stop","play_session_id":"native-session","position_ticks":20000000}'
+expect_status 200 "native playback stop"
+expect_code 0 "native playback stop"
+NATIVE_WATCH_AFTER=$(movie_watched_milliseconds)
+expect_watched_delta "$NATIVE_WATCH_BEFORE" "$NATIVE_WATCH_AFTER" 1999 2000 "native watched milliseconds"
+
+# 无位置证据与明显拖动不应把服务器等待时间或大幅跳播计入观看时长。
+NATIVE_NOPOSITION_BEFORE=$(movie_watched_milliseconds)
+request POST /api/v1/playback/report "$ADMIN" \
+  "{\"event\":\"start\",\"play_session_id\":\"native-noposition\",\"item_id\":\"$ITEM_ID\"}"
+expect_status 200 "native no-position start"
+expect_code 0 "native no-position start"
+sleep 1.2
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"progress","play_session_id":"native-noposition","is_paused":false}'
+expect_status 200 "native no-position progress"
+expect_code 0 "native no-position progress"
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"stop","play_session_id":"native-noposition"}'
+expect_status 200 "native no-position stop"
+expect_code 0 "native no-position stop"
+NATIVE_NOPOSITION_AFTER=$(movie_watched_milliseconds)
+expect_watched_delta "$NATIVE_NOPOSITION_BEFORE" "$NATIVE_NOPOSITION_AFTER" 0 0 "native no-position ignored"
+
+NATIVE_SEEK_BEFORE=$(movie_watched_milliseconds)
+request POST /api/v1/playback/report "$ADMIN" \
+  "{\"event\":\"start\",\"play_session_id\":\"native-seek\",\"item_id\":\"$ITEM_ID\",\"position_ticks\":500000000}"
+expect_status 200 "native seek start"
+expect_code 0 "native seek start"
+sleep 1.2
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"progress","play_session_id":"native-seek","position_ticks":2500000000}'
+expect_status 200 "native seek progress"
+expect_code 0 "native seek progress"
+request POST /api/v1/playback/report "$ADMIN" \
+  '{"event":"stop","play_session_id":"native-seek","position_ticks":2500000000}'
+expect_status 200 "native seek stop"
+expect_code 0 "native seek stop"
+NATIVE_SEEK_AFTER=$(movie_watched_milliseconds)
+expect_watched_delta "$NATIVE_SEEK_BEFORE" "$NATIVE_SEEK_AFTER" 0 0 "native seek ignored"
+
+FINAL_MOVIE_WATCH=$(movie_watched_milliseconds)
+FINAL_OVERVIEW_WATCH=$(overview_watched_milliseconds)
+[ "$FINAL_MOVIE_WATCH" -eq "$FINAL_OVERVIEW_WATCH" ] \
+  || fail "final watched milliseconds differ: movie=$FINAL_MOVIE_WATCH overview=$FINAL_OVERVIEW_WATCH"
+
+# 播放区间统计与明细：native 与 Jellyfin 真实上报后的影片/演员归属、区间列表与参数校验。
+playback_interval_count() {
+  printf '%s' "$1" | grep -o '"play_session_id"' | wc -l | tr -d ' ' || true
+}
+
+playback_watched_sum() {
+  printf '%s' "$1" | grep -o '"watched_milliseconds":[0-9][0-9]*' | cut -d: -f2 \
+    | awk '{sum += $1} END {print sum + 0}' || true
+}
+
+request GET '/api/v1/people?q=API&limit=10' "$READ"
+expect_code 0 "playback statistics actor lookup"
+PLAYBACK_ACTOR_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4 || true)
+[ -n "$PLAYBACK_ACTOR_ID" ] || fail "playback statistics actor id missing: $BODY"
+
+# 省略 user_id 时统计所有用户；影片与演员归属都必须出现在统计里。
+request GET "/api/v1/playback/statistics?limit=20" "$READ"
+expect_status 200 "playback statistics"
+expect_code 0 "playback statistics"
+expect_contains '"movies":[' "playback statistics movies"
+expect_contains '"actors":[' "playback statistics actors"
+expect_contains "\"id\":\"$ITEM_ID\"" "playback statistics movie id"
+expect_contains "\"id\":\"$PLAYBACK_ACTOR_ID\"" "playback statistics actor id"
+expect_contains '"name":"API Actor"' "playback statistics actor name"
+STATS_MOVIE_JSON=$(printf '%s' "$BODY" | tr '{' '\n' | grep -F "\"id\":\"$ITEM_ID\"" | head -1 || true)
+STATS_MOVIE_MS=$(printf '%s' "$STATS_MOVIE_JSON" | grep -o '"watched_milliseconds":[0-9][0-9]*' | head -1 | cut -d: -f2 || true)
+[ -n "$STATS_MOVIE_MS" ] || fail "playback statistics movie watched milliseconds missing: $BODY"
+[ "$STATS_MOVIE_MS" -gt 0 ] || fail "playback statistics movie watched milliseconds should be positive: $STATS_MOVIE_MS"
+STATS_ACTOR_JSON=$(printf '%s' "$BODY" | tr '{' '\n' | grep -F "\"id\":\"$PLAYBACK_ACTOR_ID\"" | head -1 || true)
+STATS_ACTOR_MS=$(printf '%s' "$STATS_ACTOR_JSON" | grep -o '"watched_milliseconds":[0-9][0-9]*' | head -1 | cut -d: -f2 || true)
+[ -n "$STATS_ACTOR_MS" ] || fail "playback statistics actor watched milliseconds missing: $BODY"
+[ "$STATS_ACTOR_MS" = "$STATS_MOVIE_MS" ] \
+  || fail "playback statistics actor attribution differs from movie: actor=$STATS_ACTOR_MS movie=$STATS_MOVIE_MS"
+
+request GET "/api/v1/playback/statistics?user_id=$DEFAULT_USER_ID&limit=20" "$READ"
+expect_status 200 "playback statistics user filter"
+expect_code 0 "playback statistics user filter"
+expect_contains "\"id\":\"$ITEM_ID\"" "playback statistics user filter movie"
+
+request GET "/api/v1/playback/statistics?limit=0" "$READ"
+expect_status 400 "playback statistics limit 0"
+expect_code 1002 "playback statistics limit 0"
+request GET "/api/v1/playback/statistics?limit=201" "$READ"
+expect_status 400 "playback statistics limit 201"
+expect_code 1002 "playback statistics limit 201"
+request GET "/api/v1/playback/statistics?limit=abc" "$READ"
+expect_status 400 "playback statistics limit format"
+expect_code 1001 "playback statistics limit format"
+request GET "/api/v1/playback/statistics" ""
+expect_status 401 "playback statistics missing token"
+expect_code 1100 "playback statistics missing token"
+request POST "/api/v1/playback/statistics" "$ADMIN" '{}'
+expect_status 405 "playback statistics method not allowed"
+expect_code 1008 "playback statistics method not allowed"
+
+# 区间明细：native 与 Jellyfin 两个真实会话都应留下区间，无位置与拖动会话不应留下。
+request GET "/api/v1/playback/intervals?user_id=$DEFAULT_USER_ID&item_id=$ITEM_ID&limit=50" "$READ"
+expect_status 200 "playback intervals"
+expect_code 0 "playback intervals"
+expect_contains '"items":[' "playback intervals items"
+expect_contains "\"item_id\":\"$ITEM_ID\"" "playback intervals item id"
+expect_contains '"play_session_id":"native-session"' "playback intervals native session"
+expect_contains '"play_session_id":"api-test-session"' "playback intervals jellyfin session"
+expect_contains '"started_at_ms":' "playback intervals started_at_ms"
+expect_contains '"ended_at_ms":' "playback intervals ended_at_ms"
+expect_contains '"watched_milliseconds":' "playback intervals watched milliseconds"
+expect_not_contains '"play_session_id":"native-noposition"' "playback intervals ignores session without position"
+expect_not_contains '"play_session_id":"native-seek"' "playback intervals ignores seek session"
+INTERVALS_MS=$(playback_watched_sum "$BODY")
+[ "$INTERVALS_MS" -gt 0 ] || fail "playback intervals total watched milliseconds should be positive: $BODY"
+[ "$INTERVALS_MS" = "$STATS_MOVIE_MS" ] \
+  || fail "playback intervals total differs from statistics movie total: intervals=$INTERVALS_MS statistics=$STATS_MOVIE_MS"
+
+request GET "/api/v1/playback/intervals?item_id=$ITEM_ID&limit=1" "$READ"
+expect_status 200 "playback intervals limit"
+expect_code 0 "playback intervals limit"
+[ "$(playback_interval_count "$BODY")" = 1 ] \
+  || fail "playback intervals limit should return a single interval: $BODY"
+request GET "/api/v1/playback/intervals?item_id=$ITEM_ID&limit=50&offset=1000" "$READ"
+expect_status 200 "playback intervals offset"
+expect_code 0 "playback intervals offset"
+[ "$(playback_interval_count "$BODY")" = 0 ] \
+  || fail "playback intervals offset beyond end should be empty: $BODY"
+request GET "/api/v1/playback/intervals?item_id=$SECOND_ID" "$READ"
+expect_status 200 "playback intervals other item"
+expect_code 0 "playback intervals other item"
+[ "$(playback_interval_count "$BODY")" = 0 ] \
+  || fail "playback intervals should not report unwatched item: $BODY"
+
+request GET "/api/v1/playback/intervals?limit=0" "$READ"
+expect_status 400 "playback intervals limit 0"
+expect_code 1002 "playback intervals limit 0"
+request GET "/api/v1/playback/intervals?limit=abc" "$READ"
+expect_status 400 "playback intervals limit format"
+expect_code 1001 "playback intervals limit format"
+request GET "/api/v1/playback/intervals" ""
+expect_status 401 "playback intervals missing token"
+expect_code 1100 "playback intervals missing token"
+request POST "/api/v1/playback/intervals" "$ADMIN" '{}'
+expect_status 405 "playback intervals method not allowed"
+expect_code 1008 "playback intervals method not allowed"
+
+cp "$TMP/media/ABC-123/poster.png" "$TMP/native-upload.png"
+request_file POST "/api/v1/items/$ITEM_ID/images/Primary?index=0" "$ADMIN" image/png \
+  "$TMP/native-upload.png"
+expect_status 200 "native image upload"
+expect_code 0 "native image upload"
+expect_contains '"type":"Primary"' "native image upload body"
+NATIVE_IMAGE_STATUS=$(curl -sS -o "$TMP/native-image.out" -w '%{http_code}' \
+  -H "Authorization: Bearer $READ" "$BASE/api/v1/items/$ITEM_ID/images/Primary?index=0")
+[ "$NATIVE_IMAGE_STATUS" = 200 ] || fail "native image read HTTP $NATIVE_IMAGE_STATUS"
+[ "$(wc -c < "$TMP/native-image.out" | tr -d ' ')" -gt 0 ] || fail "native image body empty"
+request DELETE "/api/v1/items/$ITEM_ID/images/Primary?index=0" "$ADMIN" ""
+expect_status 200 "native image delete"
+expect_code 0 "native image delete"
+expect_contains '"deleted":true' "native image delete body"
+request GET "/api/v1/items/$ITEM_ID/images/Primary?index=0" "$READ"
+expect_status 404 "native image deleted"
+expect_code 1200 "native image deleted"
+request_file POST "/api/v1/items/$ITEM_ID/images/Primary?index=0" "$ADMIN" image/png \
+  "$TMP/native-upload.png"
+expect_status 200 "native image restore"
+
 # 契约错误分支
 request POST /api/v1/items "$ADMIN"
 expect_status 405 "method not allowed"
@@ -981,6 +1652,9 @@ expect_contains '"revoked_at":' "revoke generated token timestamp"
 request GET /api/v1/items "$TOKEN_SECRET"
 expect_status 401 "revoked token"
 expect_code 1101 "revoked token"
+request GET "/api/v1/tokens/$TOKEN_ID/secret" "$ADMIN"
+expect_status 409 "revoked token secret"
+expect_code 1202 "revoked token secret"
 request DELETE "/api/v1/tokens/$TOKEN_ID" "$ADMIN"
 expect_status 200 "idempotent token revoke"
 expect_code 0 "idempotent token revoke"
@@ -1083,6 +1757,8 @@ request GET "/api/v1/items?library=$MULTI_ID&with_total=true" "$READ"
 expect_status 200 "multi-root query"
 expect_code 0 "multi-root query"
 [ "$(item_count "$BODY")" = 2 ] || fail "multi-root query should return two items: $BODY"
+ROOT_ONE_ID=""
+ROOT_TWO_ID=""
 for media_name in ROOT-001 ROOT-002; do
   request GET "/api/v1/items?library=$MULTI_ID&q=$media_name" "$READ"
   expect_status 200 "multi-root query $media_name"
@@ -1090,7 +1766,253 @@ for media_name in ROOT-001 ROOT-002; do
   [ "$(item_count "$BODY")" = 1 ] || fail "multi-root query should return $media_name: $BODY"
   expect_contains "\"name\":\"$media_name\"" "multi-root query $media_name"
   expect_contains "\"library_id\":\"$MULTI_ID\"" "multi-root query $media_name"
+  case "$media_name" in
+    ROOT-001) ROOT_ONE_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4) ;;
+    ROOT-002) ROOT_TWO_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4) ;;
+  esac
 done
+[ -n "$ROOT_ONE_ID" ] || fail "ROOT-001 item id missing"
+[ -n "$ROOT_TWO_ID" ] || fail "ROOT-002 item id missing"
+
+# 相似星级/反馈通道：候选得分字段、权重上下界与星级筛选参数校验。
+request GET "/api/v1/items/$ITEM_ID/similar?track=false&rating_weight=0.5&feedback_weight=0.5&limit=10" "$READ"
+expect_status 200 "similar rating and feedback weights"
+expect_code 0 "similar rating and feedback weights"
+expect_contains '"items":[' "similar rating and feedback weights items"
+expect_similar_score_fields "similar rating and feedback weights"
+while IFS='|' read -r query want_code; do
+  request GET "/api/v1/items/$ITEM_ID/similar?track=false&$query" "$READ"
+  expect_status 400 "similar rating filter $query"
+  expect_code "$want_code" "similar rating filter $query"
+done <<'EOF'
+rating_weight=1.5|1002
+rating_weight=abc|1001
+rating=2.25|1001
+user_id=missing|1001
+EOF
+
+# 星级筛选：种子条目不会出现在候选里，因此从 ROOT-001 查询 4.5/2.5 星候选。
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"rating":4.5}'
+expect_status 200 "similar rating filter high rating"
+expect_code 0 "similar rating filter high rating"
+request PUT "/api/v1/items/$ROOT_TWO_ID/user-data" "$ADMIN" '{"rating":2.5}'
+expect_status 200 "similar rating filter low rating"
+expect_code 0 "similar rating filter low rating"
+request GET "/api/v1/items/$ROOT_ONE_ID/similar?track=false&min_rating=4&limit=10" "$READ"
+expect_status 200 "similar min_rating"
+expect_code 0 "similar min_rating"
+expect_contains "\"id\":\"$ITEM_ID\"" "similar min_rating includes 4.5 stars"
+expect_not_contains "\"id\":\"$ROOT_TWO_ID\"" "similar min_rating excludes 2.5 stars"
+[ "$(item_count "$BODY")" = 2 ] || fail "similar min_rating should return only the 4.5 star candidate: $BODY"
+request GET "/api/v1/items/$ITEM_ID/similar?track=false&rating=2.5&limit=10" "$READ"
+expect_status 200 "similar exact rating"
+expect_code 0 "similar exact rating"
+expect_contains "\"item_id\":\"$ROOT_TWO_ID\"" "similar exact rating includes 2.5 stars"
+[ "$(similar_candidate_count "$BODY")" = 1 ] || fail "similar exact rating recommendation count: $BODY"
+[ "$(item_count "$BODY")" = 2 ] || fail "similar exact rating should return only the 2.5 star candidate: $BODY"
+
+# 影片列表同样支持星级筛选与排序；未评分条目排在已评分条目之后。
+request GET '/api/v1/movies?rating=4.5' "$READ"
+expect_status 200 "movie exact rating filter"
+expect_code 0 "movie exact rating filter"
+[ "$(body_item_ids "$BODY")" = "$ITEM_ID" ] || fail "movie exact rating filter: $BODY"
+request GET '/api/v1/movies?min_rating=4' "$READ"
+expect_status 200 "movie min rating filter"
+expect_code 0 "movie min rating filter"
+[ "$(body_item_ids "$BODY")" = "$ITEM_ID" ] || fail "movie min rating filter: $BODY"
+request GET '/api/v1/movies?max_rating=3' "$READ"
+expect_status 200 "movie max rating filter"
+expect_code 0 "movie max rating filter"
+[ "$(body_item_ids "$BODY")" = "$ROOT_TWO_ID" ] || fail "movie max rating filter: $BODY"
+request GET '/api/v1/movies?sort=rating' "$READ"
+expect_status 200 "movie rating sort"
+expect_code 0 "movie rating sort"
+RATING_SORT_IDS=$(printf '%s\n%s\n%s' "$ITEM_ID" "$ROOT_TWO_ID" "$ROOT_ONE_ID")
+[ "$(body_item_ids "$BODY")" = "$RATING_SORT_IDS" ] || fail "movie rating sort: $BODY"
+request GET '/api/v1/movies?rating=6' "$READ"
+expect_status 400 "movie rating out of range"
+expect_code 1001 "movie rating out of range"
+
+for rated_item_id in "$ITEM_ID" "$ROOT_TWO_ID"; do
+  request PUT "/api/v1/items/$rated_item_id/user-data" "$ADMIN" '{"rating":null}'
+  expect_status 200 "similar rating clear $rated_item_id"
+  expect_code 0 "similar rating clear $rated_item_id"
+  expect_not_contains '"rating":' "similar rating clear $rated_item_id"
+done
+
+# 相似条目库筛选：种子可来自其他库，候选只保留 library_id 指定的单个库。
+request GET "/api/v1/items?library=$MULTI_ID&q=ROOT-001" "$READ"
+expect_status 200 "similar seed lookup"
+expect_code 0 "similar seed lookup"
+SIMILAR_SEED_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ -n "$SIMILAR_SEED_ID" ] || fail "similar seed id missing: $BODY"
+
+request GET "/api/v1/items/$SIMILAR_SEED_ID/similar?limit=10" "$READ"
+expect_status 200 "similar without library filter"
+expect_code 0 "similar without library filter"
+expect_contains "\"id\":\"$ITEM_ID\"" "similar without library filter includes the lib candidate"
+expect_contains '"name":"ROOT-002"' "similar without library filter includes the source library candidate"
+SIMILAR_RECOMMENDATIONS=$(printf '%s' "$BODY" | grep -o '"recommendation":{[^}]*}' || true)
+SIMILAR_RECOMMENDATION_COUNT=$(printf '%s\n' "$SIMILAR_RECOMMENDATIONS" | sed '/^$/d' | wc -l | tr -d ' ')
+[ "$SIMILAR_RECOMMENDATION_COUNT" -ge 1 ] || fail "similar recommendations missing: $BODY"
+SIMILAR_RECOMMENDATION_ID_COUNT=$(printf '%s\n' "$SIMILAR_RECOMMENDATIONS" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | sort -u | wc -l | tr -d ' ')
+[ "$SIMILAR_RECOMMENDATION_ID_COUNT" = 1 ] || fail "similar response should share one recommendation id: $BODY"
+SIMILAR_RECOMMENDATION=$(printf '%s\n' "$SIMILAR_RECOMMENDATIONS" | grep -F "\"item_id\":\"$ROOT_TWO_ID\"" | head -1 || true)
+[ -n "$SIMILAR_RECOMMENDATION" ] || fail "ROOT-002 recommendation missing: $BODY"
+SIMILAR_RECOMMENDATION_JSON=${SIMILAR_RECOMMENDATION#*:}
+SIMILAR_RECOMMENDATION_ID=$(printf '%s' "$SIMILAR_RECOMMENDATION_JSON" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+SIMILAR_RECOMMENDATION_RANK=$(printf '%s' "$SIMILAR_RECOMMENDATION_JSON" | sed -n 's/.*"rank":\([0-9][0-9]*\).*/\1/p')
+[ -n "$SIMILAR_RECOMMENDATION_ID" ] || fail "recommendation id missing: $SIMILAR_RECOMMENDATION_JSON"
+case "$SIMILAR_RECOMMENDATION_RANK" in
+  ''|*[!0-9]*) fail "recommendation rank invalid: $SIMILAR_RECOMMENDATION_JSON" ;;
+esac
+[ "$SIMILAR_RECOMMENDATION_RANK" -ge 1 ] && [ "$SIMILAR_RECOMMENDATION_RANK" -le 200 ] \
+  || fail "recommendation rank out of range: $SIMILAR_RECOMMENDATION_JSON"
+case "$SIMILAR_RECOMMENDATION_JSON" in
+  "{\"id\":\"$SIMILAR_RECOMMENDATION_ID\",\"source_item_id\":\"$SIMILAR_SEED_ID\",\"item_id\":\"$ROOT_TWO_ID\",\"rank\":$SIMILAR_RECOMMENDATION_RANK}") ;;
+  *) fail "recommendation shape mismatch: $SIMILAR_RECOMMENDATION_JSON" ;;
+esac
+SIMILAR_UNFILTERED=$(similar_body_normalized "$BODY")
+request GET "/api/v1/items/$SIMILAR_SEED_ID/similar?limit=10&library_id=" "$READ"
+expect_status 200 "similar empty library filter"
+expect_code 0 "similar empty library filter"
+[ "$(similar_body_normalized "$BODY")" = "$SIMILAR_UNFILTERED" ] \
+  || fail "similar empty library filter should match omitted except recommendation ids: $BODY"
+request GET "/api/v1/items/$SIMILAR_SEED_ID/similar?limit=10&library_id=lib" "$READ"
+expect_status 200 "similar library candidate filter"
+expect_code 0 "similar library candidate filter"
+expect_contains "\"id\":\"$SIMILAR_SEED_ID\"" "similar library candidate filter keeps the seed in the response"
+expect_contains "\"id\":\"$ITEM_ID\"" "similar library candidate filter keeps the lib candidate"
+expect_not_contains '"name":"ROOT-002"' "similar library candidate filter excludes the source library candidate"
+[ "$(item_count "$BODY")" = 2 ] || fail "similar library filter should return the seed and one candidate: $BODY"
+request GET "/api/v1/items/$SIMILAR_SEED_ID/similar?limit=10&library_id=empty" "$READ"
+expect_status 200 "similar empty candidate library"
+expect_code 0 "similar empty candidate library"
+expect_contains '"items":[]' "similar empty candidate library returns an empty array"
+request GET "/api/v1/items/$SIMILAR_SEED_ID/similar?limit=10&library_id=missing-library" "$READ"
+expect_status 404 "similar unknown library filter"
+expect_code 1700 "similar unknown library filter"
+
+# 推荐归因：将 similar 返回的 recommendation 原样用于 start；目标条目必须一致。
+RECOMMENDATION_SESSION=native-recommendation
+request POST /api/v1/playback/report "$ADMIN" \
+  "{\"event\":\"start\",\"play_session_id\":\"$RECOMMENDATION_SESSION\",\"item_id\":\"$ITEM_ID\",\"recommendation\":$SIMILAR_RECOMMENDATION_JSON}"
+expect_status 400 "native recommendation target mismatch"
+expect_code 1001 "native recommendation target mismatch"
+request POST /api/v1/playback/report "$ADMIN" \
+  "{\"event\":\"start\",\"play_session_id\":\"$RECOMMENDATION_SESSION\",\"item_id\":\"$ROOT_TWO_ID\",\"recommendation\":$SIMILAR_RECOMMENDATION_JSON}"
+expect_status 200 "native recommendation start"
+expect_code 0 "native recommendation start"
+expect_contains "\"event\":\"start\"" "native recommendation start event"
+expect_contains "\"play_session_id\":\"$RECOMMENDATION_SESSION\"" "native recommendation start session"
+
+# 推荐反馈统计：前面的不带 track=false similar 已记录曝光，start 已记录点击归因。
+FEEDBACK_PATH=/api/v1/recommendations/feedback
+request POST "$FEEDBACK_PATH/rebuild" "$READ" ''
+expect_status 403 "recommendation feedback rebuild read role"
+expect_code 1103 "recommendation feedback rebuild read role"
+request POST "$FEEDBACK_PATH/rebuild" "$WRITE_TOKEN" ''
+expect_status 200 "recommendation feedback rebuild"
+expect_code 0 "recommendation feedback rebuild"
+expect_contains '"items":[' "recommendation feedback rebuild items"
+expect_contains '"seeds":[' "recommendation feedback rebuild seeds"
+expect_contains '"generated_at":' "recommendation feedback rebuild generated_at"
+REBUILD_GENERATED_AT=$(printf '%s' "$BODY" | sed -n 's/.*"generated_at":\([0-9][0-9]*\).*/\1/p')
+case "$REBUILD_GENERATED_AT" in
+  ''|*[!0-9]*) fail "recommendation feedback generated_at invalid: $BODY" ;;
+esac
+[ "$REBUILD_GENERATED_AT" -gt 0 ] || fail "recommendation feedback generated_at must be positive: $BODY"
+FEEDBACK_ITEM=$(feedback_object_for item_id "$ROOT_TWO_ID" "recommendation feedback item")
+case "$FEEDBACK_ITEM" in
+  *'"impressions":2'*'"clicks":1'*'"score":0.5'*) ;;
+  *) fail "recommendation feedback item counts mismatch: $FEEDBACK_ITEM; body=$BODY" ;;
+esac
+FEEDBACK_SEED=$(feedback_object_for source_item_id "$SIMILAR_SEED_ID" "recommendation feedback seed")
+case "$FEEDBACK_SEED" in
+  *'"impressions":5'*'"clicks":1'*) ;;
+  *) fail "recommendation feedback seed counts mismatch: $FEEDBACK_SEED; body=$BODY" ;;
+esac
+
+request GET "$FEEDBACK_PATH?limit=10" "$READ"
+expect_status 200 "recommendation feedback read"
+expect_code 0 "recommendation feedback read"
+expect_contains "\"source_item_id\":\"$SIMILAR_SEED_ID\"" "recommendation feedback read seed"
+expect_contains "\"item_id\":\"$ROOT_TWO_ID\"" "recommendation feedback read item"
+request GET "$FEEDBACK_PATH?limit=0" "$READ"
+expect_status 400 "recommendation feedback bad limit"
+expect_code 1002 "recommendation feedback bad limit"
+
+# 推荐归因列表：默认用户、来源/目标、会话、时间与当前个人评分。
+ATTRIBUTIONS_PATH=/api/v1/recommendations/attributions
+request GET "$ATTRIBUTIONS_PATH?limit=50" "$READ"
+expect_status 200 "native recommendation attribution default user"
+expect_code 0 "native recommendation attribution default user"
+expect_contains '"items":[' "native recommendation attribution items"
+ATTRIBUTION_VIEW=$(attribution_view_json "$SIMILAR_RECOMMENDATION_ID" "native recommendation attribution default user")
+case "$ATTRIBUTION_VIEW" in
+  *"\"recommendation_id\":\"$SIMILAR_RECOMMENDATION_ID\""*) ;;
+  *) fail "native recommendation attribution id mismatch: $ATTRIBUTION_VIEW" ;;
+esac
+case "$ATTRIBUTION_VIEW" in
+  *"\"source_item_id\":\"$SIMILAR_SEED_ID\""*) ;;
+  *) fail "native recommendation attribution source mismatch: $ATTRIBUTION_VIEW" ;;
+esac
+case "$ATTRIBUTION_VIEW" in
+  *"\"item_id\":\"$ROOT_TWO_ID\""*) ;;
+  *) fail "native recommendation attribution item mismatch: $ATTRIBUTION_VIEW" ;;
+esac
+case "$ATTRIBUTION_VIEW" in
+  *"\"rank\":$SIMILAR_RECOMMENDATION_RANK"*) ;;
+  *) fail "native recommendation attribution rank mismatch: $ATTRIBUTION_VIEW" ;;
+esac
+case "$ATTRIBUTION_VIEW" in
+  *"\"play_session_id\":\"$RECOMMENDATION_SESSION\""*) ;;
+  *) fail "native recommendation attribution session mismatch: $ATTRIBUTION_VIEW" ;;
+esac
+ATTRIBUTION_AT=$(printf '%s' "$ATTRIBUTION_VIEW" | sed -n 's/.*"at":\([0-9][0-9]*\).*/\1/p')
+case "$ATTRIBUTION_AT" in
+  ''|*[!0-9]*) fail "native recommendation attribution at invalid: $ATTRIBUTION_VIEW" ;;
+esac
+[ "$ATTRIBUTION_AT" -gt 0 ] || fail "native recommendation attribution at must be Unix seconds: $ATTRIBUTION_VIEW"
+ATTRIBUTION_USER_DATA=$(printf '%s' "$ATTRIBUTION_VIEW" | sed -n 's/.*"user_data":\(.*\)/\1/p')
+[ -n "$ATTRIBUTION_USER_DATA" ] || fail "native recommendation attribution user_data missing: $ATTRIBUTION_VIEW"
+case "$ATTRIBUTION_USER_DATA" in
+  *'"rating":'*) fail "native recommendation attribution unrated user_data has rating: $ATTRIBUTION_VIEW" ;;
+esac
+
+for bad_limit in 0 999; do
+  request GET "$ATTRIBUTIONS_PATH?limit=$bad_limit" "$READ"
+  expect_status 400 "native recommendation attribution limit $bad_limit"
+  expect_code 1002 "native recommendation attribution limit $bad_limit"
+done
+request GET "$ATTRIBUTIONS_PATH?limit=abc" "$READ"
+expect_status 400 "native recommendation attribution limit format"
+expect_code 1001 "native recommendation attribution limit format"
+request GET "$ATTRIBUTIONS_PATH?user_id=missing&limit=50" "$READ"
+expect_status 400 "native recommendation attribution missing user"
+expect_code 1001 "native recommendation attribution missing user"
+
+request PUT "/api/v1/items/$ROOT_TWO_ID/user-data" "$ADMIN" '{"rating":4.5}'
+expect_status 200 "native recommendation attribution rating set"
+expect_code 0 "native recommendation attribution rating set"
+request GET "$ATTRIBUTIONS_PATH?user_id=$DEFAULT_USER_ID&limit=50" "$READ"
+expect_status 200 "native recommendation attribution explicit default user"
+expect_code 0 "native recommendation attribution explicit default user"
+ATTRIBUTION_VIEW=$(attribution_view_json "$SIMILAR_RECOMMENDATION_ID" "native recommendation attribution explicit default user")
+ATTRIBUTION_USER_DATA=$(printf '%s' "$ATTRIBUTION_VIEW" | sed -n 's/.*"user_data":\(.*\)/\1/p')
+case "$ATTRIBUTION_USER_DATA" in
+  *'"rating":4.5'*) ;;
+  *) fail "native recommendation attribution user_data.rating mismatch: $ATTRIBUTION_VIEW" ;;
+esac
+request PUT "/api/v1/items/$ROOT_TWO_ID/user-data" "$ADMIN" '{"rating":null}'
+expect_status 200 "native recommendation attribution rating clear"
+expect_code 0 "native recommendation attribution rating clear"
+
+request POST /api/v1/playback/report "$ADMIN" \
+  "{\"event\":\"stop\",\"play_session_id\":\"$RECOMMENDATION_SESSION\"}"
+expect_status 200 "native recommendation stop"
+expect_code 0 "native recommendation stop"
+expect_contains "\"event\":\"stop\"" "native recommendation stop event"
 
 request PUT "$MULTI_PATH" "$ADMIN" "{\"name\":\"One Root\",\"enabled\":true,\"roots\":[\"$ROOT_ONE\"]}"
 expect_library_setting "$MULTI_ID" "One Root" true "$ROOT_ONE"
@@ -1141,6 +2063,9 @@ expect_status 200 "library settings after delete restart"
 expect_code 0 "library settings after delete restart"
 expect_not_contains "\"id\":\"$MULTI_ID\"" "deleted library tombstone after restart"
 expect_library_setting lib API true "$TMP/media"
+request GET "/UserItems/$ITEM_ID/UserData?UserId=$HISTORY_USER" "$ADMIN"
+expect_status 200 "history data survives restart"
+expect_contains '"PlayCount":4' "persisted imported play count"
 
 request DELETE "$LIBRARY_SETTINGS/lib" "$ADMIN" ""
 expect_status 200 "delete base library"
@@ -1178,6 +2103,234 @@ request GET "/Items/$COMPAT_ITEM_ID?api_key=$ADMIN" ""
 expect_status 404 "jellyfin deleted item missing"
 request DELETE "/api/v1/library-settings/$COMPAT_LIBRARY" "$ADMIN" ""
 expect_status 200 "compat delete library cleanup"
+
+# 启用真实 ffmpeg/ffprobe，端到端验证媒体流提取、Remux HLS 切片与外挂字幕转换
+if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+  REAL_FFMPEG=$(command -v ffmpeg)
+  REAL_FFPROBE=$(command -v ffprobe)
+  stop_server
+  cat > "$TMP/config.json" <<CFG
+{
+  "listen": "127.0.0.1:$PORT",
+  "data_dir": "$TMP/data",
+  "tokens": {"read": "$READ", "admin": "$ADMIN"},
+  "libraries": [
+    {"id": "lib", "name": "API", "roots": ["$TMP/media"]},
+    {"id": "empty", "name": "Empty", "roots": ["$TMP/empty"]}
+  ],
+  "sidecar": {"primary": "nfo", "emit": ["nfo"]},
+  "scan": {"workers": 2},
+  "analysis": {
+    "auto_new": false,
+    "backfill_on_start": false,
+    "workers": 1,
+    "ffmpeg": "$REAL_FFMPEG",
+    "ffprobe": "$REAL_FFPROBE"
+  }
+}
+CFG
+  start_server
+
+  PB_ROOT="$TMP/pb-media"
+  mkdir -p "$PB_ROOT/PB-REAL"
+  cat > "$PB_ROOT/PB-REAL/PB-REAL.nfo" <<'NFO'
+<movie><title>PB-REAL 实测影片</title><year>2026</year><genre>Action</genre></movie>
+NFO
+  cat > "$PB_ROOT/PB-REAL/PB-REAL.zh.srt" <<'SRT'
+1
+00:00:00,400 --> 00:00:02,000
+Real Subtitle Line
+SRT
+  cat > "$TMP/embedded.srt" <<'SRT'
+1
+00:00:00,300 --> 00:00:02,100
+Embedded Subtitle Line
+SRT
+  printf '\120\107\000\001\137\220\000\001\137\220\200\000\000' > "$TMP/embedded.sup"
+  "$REAL_FFMPEG" -y -v error \
+    -f lavfi -i testsrc=size=320x180:rate=24:duration=2.5 \
+    -f lavfi -i sine=frequency=440:sample_rate=44100:duration=2.5 \
+    -f lavfi -i sine=frequency=880:sample_rate=44100:duration=2.5 \
+    -i "$TMP/embedded.srt" -f sup -i "$TMP/embedded.sup" -map 0:v -map 1:a -map 2:a -map 3:s -map 4:s \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac -ac:a:1 2 -c:s:0 srt -c:s:1 copy \
+    "$PB_ROOT/PB-REAL/PB-REAL.mkv"
+  "$REAL_FFMPEG" -y -v error -f lavfi -i color=c=red:size=320x180 -frames:v 1 \
+    "$PB_ROOT/PB-REAL/poster.png"
+
+  request PUT /api/v1/library-settings/pb-real "$ADMIN" \
+    "{\"name\":\"PB Real\",\"enabled\":true,\"roots\":[\"$PB_ROOT\"]}"
+  expect_status 200 "pb-real library create"
+  start_scan '{"library":"pb-real"}'
+  wait_scan
+
+  request GET "/api/v1/items?library=pb-real" "$READ"
+  expect_status 200 "pb-real items"
+  expect_contains '"codec":"h264"' "pb-real ffprobe video codec"
+  expect_contains '"is_external":true' "pb-real external subtitle"
+  PB_ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+  [ -n "$PB_ITEM_ID" ] || fail "pb-real item id missing: $BODY"
+
+  TRICKPLAY_PATH="/api/v1/items/$PB_ITEM_ID/trickplay"
+  request GET "$TRICKPLAY_PATH" ""
+  expect_status 401 "trickplay requires credentials"
+  expect_code 1100 "trickplay requires credentials"
+  request GET /api/v1/items/missing/trickplay "$READ"
+  expect_status 404 "trickplay missing item"
+  expect_code 1200 "trickplay missing item"
+  request GET "$TRICKPLAY_PATH" "$READ"
+  expect_status 200 "trickplay WebVTT"
+  expect_contains 'WEBVTT' "trickplay WebVTT header"
+  expect_contains '#xywh=' "trickplay sprite coordinates"
+  SPRITE_NAME=$(printf '%s\n' "$BODY" | awk -F '[/#]' '/^trickplay\// {print $2; exit}')
+  [ -n "$SPRITE_NAME" ] || fail "trickplay sprite reference missing"
+  request GET "$TRICKPLAY_PATH/missing.jpg" "$READ"
+  expect_status 404 "trickplay missing JPEG"
+  expect_code 1200 "trickplay missing JPEG"
+  SPRITE_STATUS=$(curl -sS -H "Authorization: Bearer $READ" -o "$TMP/trickplay.jpg" \
+    -w '%{http_code}' "$BASE$TRICKPLAY_PATH/$SPRITE_NAME")
+  [ "$SPRITE_STATUS" = 200 ] || fail "trickplay JPEG HTTP $SPRITE_STATUS"
+  SPRITE_FORMAT=$("$REAL_FFPROBE" -v error -select_streams v:0 \
+    -show_entries stream=codec_name -of csv=p=0 "$TMP/trickplay.jpg")
+  [ "$SPRITE_FORMAT" = mjpeg ] || fail "trickplay image codec = $SPRITE_FORMAT"
+
+  THUMB_URL="$BASE/api/v1/items/$PB_ITEM_ID/images/Primary?maxWidth=64&api_key=$READ"
+  THUMB_STATUS=$(curl -sS -D "$TMP/thumb.headers" -o "$TMP/thumb.jpg" -w '%{http_code}' "$THUMB_URL")
+  [ "$THUMB_STATUS" = 200 ] || fail "thumbnail HTTP $THUMB_STATUS"
+  THUMB_CT=$(tr -d '\r' < "$TMP/thumb.headers" | awk 'tolower($1)=="content-type:"{print $2}')
+  case "$THUMB_CT" in
+    image/jpeg*) ;;
+    *) fail "thumbnail content type: $THUMB_CT" ;;
+  esac
+  THUMB_WIDTH=$("$REAL_FFPROBE" -v error -select_streams v:0 -show_entries stream=width \
+    -of csv=p=0 "$TMP/thumb.jpg")
+  [ "$THUMB_WIDTH" = 64 ] || fail "thumbnail width = $THUMB_WIDTH, want 64"
+  THUMB_ETAG=$(tr -d '\r' < "$TMP/thumb.headers" | awk 'tolower($1)=="etag:"{print $2}')
+  [ -n "$THUMB_ETAG" ] || fail "thumbnail etag missing"
+  THUMB_304=$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: $THUMB_ETAG" "$THUMB_URL")
+  [ "$THUMB_304" = 304 ] || fail "thumbnail conditional HTTP $THUMB_304"
+  request GET "/api/v1/items/$PB_ITEM_ID/images/Primary?maxWidth=x" "$READ"
+  expect_status 400 "thumbnail bad width"
+  expect_code 1001 "thumbnail bad width"
+  request GET "/api/v1/items/$PB_ITEM_ID/images/Primary?maxHeight=9000" "$READ"
+  expect_status 400 "thumbnail out of range"
+  expect_code 1002 "thumbnail out of range"
+
+  request GET /api/v1/playback/status "$READ"
+  expect_status 200 "pb-real playback status"
+  expect_contains '"available":true' "pb-real ffmpeg available"
+
+  request POST "/api/v1/items/$PB_ITEM_ID/playback" "$READ" \
+    '{"direct_play_containers":["mp4"],"video_codecs":["h264"],"audio_codecs":["aac"],"audio_stream_index":2}'
+  expect_status 200 "pb-real native playback remux"
+  expect_contains '"mode":"remux"' "pb-real remux mode"
+  expect_contains 'audio_stream_index=2' "native playback carries selected track into HLS"
+  PB_SUB_URL=$(printf '%s' "$BODY" | grep -o "/api/v1/items/$PB_ITEM_ID/subtitles/5[^\" ]*" | head -1 | sed 's/\\u0026/\&/g')
+  [ -n "$PB_SUB_URL" ] || fail "pb-real native subtitle url missing: $BODY"
+  SUB_STATUS=$(curl -sS -H "Authorization: Bearer $READ" -o "$TMP/native.vtt" -w '%{http_code}' "$BASE$PB_SUB_URL")
+  [ "$SUB_STATUS" = 200 ] || fail "native vtt HTTP $SUB_STATUS"
+  grep -q 'WEBVTT' "$TMP/native.vtt" || fail "native vtt missing WEBVTT header"
+  grep -q 'Real Subtitle Line' "$TMP/native.vtt" || fail "native vtt missing text"
+  request GET "/api/v1/items/$PB_ITEM_ID/subtitles/3" "$READ"
+  expect_status 200 "native embedded subtitle extraction"
+  expect_contains 'WEBVTT' "native embedded subtitle header"
+  expect_contains 'Embedded Subtitle Line' "native embedded subtitle text"
+  NATIVE_SUP_STATUS=$(curl -sS -H "Authorization: Bearer $READ" -o "$TMP/native.sup" \
+    -w '%{http_code}' "$BASE/api/v1/items/$PB_ITEM_ID/subtitles/4.sup")
+  [ "$NATIVE_SUP_STATUS" = 200 ] || fail "native SUP HTTP $NATIVE_SUP_STATUS"
+  [ "$(head -c 2 "$TMP/native.sup")" = PG ] || fail "native SUP signature missing"
+  request GET "/api/v1/items/$PB_ITEM_ID/subtitles/2" "$READ"
+  expect_status 404 "audio index cannot be used as subtitle"
+  expect_code 1610 "audio index cannot be used as subtitle"
+  request GET "/api/v1/items/$PB_ITEM_ID/master.m3u8?audio_stream_index=3" "$READ"
+  expect_status 400 "subtitle index cannot be used as audio"
+  expect_code 1001 "subtitle index cannot be used as audio"
+
+  request POST "/Items/$PB_ITEM_ID/PlaybackInfo?api_key=$USER_TOKEN" "" \
+    '{"EnableDirectPlay":false,"EnableDirectStream":true,"EnableTranscoding":true,"AudioStreamIndex":2,"DeviceProfile":{"DirectPlayProfiles":[{"Container":"mp4","Type":"Video","VideoCodec":"h264","AudioCodec":"aac"}]}}'
+  expect_status 200 "pb-real jellyfin playbackinfo"
+  expect_contains '"TranscodingUrl"' "pb-real transcoding url"
+  PB_SESSION=$(printf '%s' "$BODY" | sed -n 's/.*"PlaySessionId":"\([^"]*\)".*/\1/p')
+  PB_MASTER=$(printf '%s' "$BODY" | sed -n 's/.*"TranscodingUrl":"\([^"]*\)".*/\1/p' | sed 's/\\u0026/\&/g')
+  [ -n "$PB_SESSION" ] && [ -n "$PB_MASTER" ] || fail "pb-real playbackinfo fields missing: $BODY"
+  MASTER_STATUS=$(curl -sS -o "$TMP/master.m3u8" -w '%{http_code}' "$BASE$PB_MASTER&api_key=$READ")
+  [ "$MASTER_STATUS" = 200 ] || fail "jellyfin master.m3u8 HTTP $MASTER_STATUS"
+  PB_MAIN=$(grep '/main.m3u8' "$TMP/master.m3u8" | head -1 | tr -d '\r')
+  [ -n "$PB_MAIN" ] || fail "master.m3u8 missing main.m3u8: $(cat "$TMP/master.m3u8")"
+  MAIN_STATUS=$(curl -sS -o "$TMP/main.m3u8" -w '%{http_code}' "$BASE$PB_MAIN")
+  [ "$MAIN_STATUS" = 200 ] || fail "jellyfin main.m3u8 HTTP $MAIN_STATUS"
+  grep -q 'seg_00000.ts' "$TMP/main.m3u8" || fail "main.m3u8 missing seg_00000.ts"
+  PB_SEG_URL=$(printf '%s' "$PB_MAIN" | sed 's/main\.m3u8/seg_00000.ts/')
+  SEG_STATUS=$(curl -sS -o "$TMP/seg0.ts" -w '%{http_code}' "$BASE$PB_SEG_URL")
+  [ "$SEG_STATUS" = 200 ] || fail "jellyfin seg_00000.ts HTTP $SEG_STATUS"
+  [ -s "$TMP/seg0.ts" ] || fail "jellyfin seg_00000.ts is empty"
+  PB_CHANNELS=$("$REAL_FFPROBE" -v error -select_streams a:0 -show_entries stream=channels \
+    -of csv=p=0 "$TMP/seg0.ts" | awk '/^[0-9]+/{print $1; exit}')
+  [ "$PB_CHANNELS" = 2 ] || fail "selected audio track has $PB_CHANNELS channels, expected stereo"
+
+  PB_SUB_VTT=$(printf '%s' "$BODY" | grep -o "/Videos/$PB_ITEM_ID/[^\" ]*/Subtitles/3/Stream.vtt" | head -1)
+  [ -n "$PB_SUB_VTT" ] || fail "pb-real jellyfin subtitle url missing: $BODY"
+  JF_VTT_STATUS=$(curl -sS -o "$TMP/jf.vtt" -w '%{http_code}' "$BASE$PB_SUB_VTT?api_key=$READ")
+  [ "$JF_VTT_STATUS" = 200 ] || fail "jellyfin Stream.vtt HTTP $JF_VTT_STATUS"
+  grep -q 'Embedded Subtitle Line' "$TMP/jf.vtt" || fail "jellyfin vtt missing embedded text"
+  PB_SUP_URL=$(printf '%s' "$PB_SUB_VTT" | sed 's@/3/Stream.vtt@/4/Stream.sup@')
+  JF_SUP_STATUS=$(curl -sS -o "$TMP/jf.sup" -w '%{http_code}' "$BASE$PB_SUP_URL?api_key=$READ")
+  [ "$JF_SUP_STATUS" = 200 ] || fail "jellyfin Stream.sup HTTP $JF_SUP_STATUS"
+  cmp -s "$TMP/native.sup" "$TMP/jf.sup" || fail "jellyfin SUP differs from native extraction"
+  request GET "${PB_SUB_VTT%.vtt}.sup?api_key=$READ" ""
+  expect_status 404 "jellyfin SUP requires PGS track"
+
+  request GET /api/v1/overview "$READ"
+  expect_code 0 "playback metrics"
+  expect_contains '"remux":{"count":2,"average_ms":' "two successful remux negotiations"
+  request DELETE /api/v1/playback/cache "$READ"
+  expect_status 403 "read token cannot clear cache"
+  expect_code 1103 "read token cannot clear cache"
+  STALE_DIR="$TMP/data/transcode/stale-aaaaaaaa"
+  mkdir -p "$STALE_DIR"
+  cp "$TMP/seg0.ts" "$STALE_DIR/seg_00000.ts"
+  request GET /api/v1/playback/cache "$READ"
+  expect_status 200 "playback cache usage"
+  expect_not_contains '"thumbnail_bytes":0' "thumbnail disk usage"
+  expect_not_contains '"transcode_bytes":0' "transcode disk usage"
+  expect_contains '"trickplay_bytes":' "trickplay disk usage field"
+  request DELETE /api/v1/playback/cache "$ADMIN"
+  expect_status 200 "playback cache cleanup"
+  expect_contains '"thumbnail_bytes":0' "thumbnail cache cleared"
+  expect_contains '"trickplay_bytes":0' "trickplay cache cleared"
+  expect_not_contains '"transcode_bytes":0' "active transcode cache retained"
+  [ ! -e "$STALE_DIR" ] || fail "inactive transcode cache was retained"
+  SEG_AFTER_CLEAN=$(curl -sS -o "$TMP/seg-after-clean.ts" -w '%{http_code}' "$BASE$PB_SEG_URL")
+  [ "$SEG_AFTER_CLEAN" = 200 ] || fail "active segment after cache cleanup HTTP $SEG_AFTER_CLEAN"
+  cmp -s "$TMP/seg0.ts" "$TMP/seg-after-clean.ts" || fail "active segment changed during cache cleanup"
+
+  PB_SWITCH=$(printf '%s' "$PB_MASTER" | sed 's/AudioStreamIndex=2/AudioStreamIndex=1/')
+  [ "$PB_SWITCH" != "$PB_MASTER" ] || fail "jellyfin master audio selection param missing"
+  request GET "$PB_SWITCH&api_key=$READ" ""
+  expect_status 200 "switch audio on existing play session"
+  PB_SWITCH_MAIN=$(printf '%s\n' "$BODY" | awk '/\/main\.m3u8/ {print; exit}')
+  [ -n "$PB_SWITCH_MAIN" ] && [ "$PB_SWITCH_MAIN" != "$PB_MAIN" ] || fail "audio switch reused the old media playlist"
+  request GET "$PB_SEG_URL" ""
+  expect_status 404 "old audio generation expired"
+  PB_SWITCH_SEG=$(printf '%s' "$PB_SWITCH_MAIN" | sed 's/main\.m3u8/seg_00000.ts/')
+  SWITCH_STATUS=$(curl -sS -o "$TMP/seg-mono.ts" -w '%{http_code}' "$BASE$PB_SWITCH_SEG")
+  [ "$SWITCH_STATUS" = 200 ] || fail "switched segment HTTP $SWITCH_STATUS"
+  SWITCH_CHANNELS=$("$REAL_FFPROBE" -v error -select_streams a:0 -show_entries stream=channels \
+    -of csv=p=0 "$TMP/seg-mono.ts" | awk '/^[0-9]+/{print $1; exit}')
+  [ "$SWITCH_CHANNELS" = 1 ] || fail "switched track has $SWITCH_CHANNELS channels, expected mono"
+
+  request GET /api/v1/playback/status "$READ"
+  expect_status 200 "pb-real active status"
+  expect_contains "$PB_SESSION" "pb-real active session listed"
+  request DELETE "/api/v1/playback/transcodes/$PB_SESSION" "$ADMIN"
+  expect_status 200 "pb-real stop transcode"
+  expect_contains '"stopped":true' "pb-real stop transcode flag"
+  request DELETE "/api/v1/playback/transcodes/$PB_SESSION" "$ADMIN"
+  expect_status 404 "pb-real stop stopped transcode"
+  expect_code 1604 "pb-real stop stopped transcode"
+
+  request DELETE /api/v1/library-settings/pb-real "$ADMIN" ""
+  expect_status 200 "pb-real library cleanup"
+fi
 
 request DELETE "/api/v1/tokens/$WRITE_TOKEN_ID" "$ADMIN"
 expect_status 200 "revoke write token"

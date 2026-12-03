@@ -22,6 +22,9 @@ type Query struct {
 	LibraryIDs []string `json:"library_ids,omitempty"`
 	// Type 限定条目类型（Movie / Series / Episode）；为空表示不限。
 	Type string `json:"type,omitempty"`
+	// Types 限定多个条目类型，多个取值取并集；为空表示不限。
+	// 与 Type 同时设置时两者取并集，保持旧字段兼容。
+	Types []string `json:"types,omitempty"`
 	// Years 限定年份，多个年份取并集；为空表示不限。
 	Years []int `json:"years,omitempty"`
 	// Genres 限定类型标签，多个取并集（任一命中）。
@@ -130,9 +133,9 @@ func (ix *Index) Items(q Query) (Page, error) {
 	page := Page{}
 	if q.WithTotal {
 		if set == nil {
-			page.Total = len(ix.items)
+			page.Total = ix.stats.Items
 		} else {
-			page.Total = len(set)
+			page.Total = set.count()
 		}
 	}
 	if minRank > maxRank {
@@ -141,11 +144,12 @@ func (ix *Index) Items(q Query) (Page, error) {
 
 	ordered := ix.orderedMatches(entries, ranks, set, minRank, maxRank, descending, limit)
 	if len(ordered) > limit {
-		last := ordered[limit-1]
+		lastOrdinal := ordered[limit-1]
+		lastRank := ranks[lastOrdinal]
 		next, err := encodeCursor(cursorPayload{
 			Sort:    kind,
-			Key:     ix.entryKey(kind, last),
-			ID:      last,
+			Key:     entries[lastRank].key,
+			ID:      entries[lastRank].id,
 			Version: ix.version,
 		})
 		if err != nil {
@@ -155,10 +159,8 @@ func (ix *Index) Items(q Query) (Page, error) {
 		ordered = ordered[:limit]
 	}
 	page.Items = make([]model.Item, 0, len(ordered))
-	for _, id := range ordered {
-		if position, ok := ix.itemIndex[id]; ok {
-			page.Items = append(page.Items, ix.items[position])
-		}
+	for _, ordinal := range ordered {
+		page.Items = append(page.Items, ix.items[ordinal])
 	}
 	return page, nil
 }
@@ -168,7 +170,14 @@ func (ix *Index) AllItems() []model.Item {
 	if ix == nil {
 		return nil
 	}
-	return append([]model.Item(nil), ix.items...)
+	out := make([]model.Item, 0, ix.stats.Items)
+	for position := range ix.items {
+		if ix.removed.contains(position) {
+			continue
+		}
+		out = append(out, ix.items[position])
+	}
+	return out
 }
 
 // AllPeople returns a copy of all indexed people in stable ID order.
@@ -179,55 +188,104 @@ func (ix *Index) AllPeople() []model.Person {
 	return append([]model.Person(nil), ix.people...)
 }
 
-// orderedMatches 返回名次区间内命中的条目 ID，按名次排序。
+// ForEachItem 只读遍历内存索引中的条目，避免不必要的整库切片拷贝；回调返回 false 时提前终止。
+func (ix *Index) ForEachItem(fn func(*model.Item) bool) {
+	if ix == nil || fn == nil {
+		return
+	}
+	for position := range ix.items {
+		if ix.removed.contains(position) {
+			continue
+		}
+		if !fn(&ix.items[position]) {
+			return
+		}
+	}
+}
+
+// ForEachMatch 只读遍历满足查询条件的条目，按条目 ID 升序访问。
 //
-// 命中集合较小时按集合遍历再按名次排序；命中集合较大时直接扫描
-// 预排序序列，避免为整库查询付出额外排序成本。
-func (ix *Index) orderedMatches(entries []sortEntry, ranks map[string]int, set map[string]struct{}, minRank, maxRank int, descending bool, limit int) []string {
+// 过滤条件直接编译成位图，命中的条目从位图展开；只有完全不加过滤时
+// 才退化为遍历全部条目，不会先复制整库切片。回调返回 false 时提前终止。
+func (ix *Index) ForEachMatch(q Query, fn func(*model.Item) bool) {
+	if ix == nil || fn == nil {
+		return
+	}
+	set := ix.matchItems(q)
+	if set == nil {
+		ix.ForEachItem(fn)
+		return
+	}
+	stopped := false
+	set.forEach(func(ordinal int) {
+		if stopped || ordinal < 0 || ordinal >= len(ix.items) {
+			return
+		}
+		if ix.removed.contains(ordinal) {
+			return
+		}
+		if !fn(&ix.items[ordinal]) {
+			stopped = true
+		}
+	})
+}
+
+// ForEachPerson 只读遍历内存索引中的人物，避免整切片拷贝。
+func (ix *Index) ForEachPerson(fn func(*model.Person) bool) {
+	if ix == nil || fn == nil {
+		return
+	}
+	for position := range ix.people {
+		if !fn(&ix.people[position]) {
+			return
+		}
+	}
+}
+
+// orderedMatches 返回名次区间内命中的条目 ordinal，按名次排序。
+//
+// 命中集合较小时遍历打开的位，再按紧凑名次表排序；命中集合较大时
+// 直接扫描预排序序列并用 ordinal 做位测试，避免为整库查询排序。
+func (ix *Index) orderedMatches(entries []sortEntry, ranks []int, set bitset, minRank, maxRank int, descending bool, limit int) []int {
 	// 多取一条用于判断是否还有下一页，避免把整个剩余序列都扫一遍。
 	want := limit + 1
-	var ordered []string
-	if set == nil || len(set)*2 > len(ix.items) {
-		ordered = make([]string, 0, want)
+	var ordered []int
+	if set == nil || set.count()*2 > len(ix.items) {
+		ordered = make([]int, 0, want)
 		if descending {
 			for position := maxRank; position >= minRank && len(ordered) < want; position-- {
-				id := entries[position].id
-				if set != nil {
-					if _, ok := set[id]; !ok {
-						continue
-					}
+				ordinal := entries[position].ordinal
+				if set != nil && !set.contains(ordinal) {
+					continue
 				}
-				ordered = append(ordered, id)
+				ordered = append(ordered, ordinal)
 			}
 			return ordered
 		}
 		for position := minRank; position <= maxRank && len(ordered) < want; position++ {
-			id := entries[position].id
-			if set != nil {
-				if _, ok := set[id]; !ok {
-					continue
-				}
+			ordinal := entries[position].ordinal
+			if set != nil && !set.contains(ordinal) {
+				continue
 			}
-			ordered = append(ordered, id)
+			ordered = append(ordered, ordinal)
 		}
 		return ordered
 	} else {
-		ordered = make([]string, 0, min(len(set), want))
-		for id := range set {
-			rank, ok := ranks[id]
-			if !ok || rank < minRank || rank > maxRank {
-				continue
+		ordered = make([]int, 0, min(set.count(), want))
+		set.forEach(func(ordinal int) {
+			rank := ranks[ordinal]
+			if rank < minRank || rank > maxRank {
+				return
 			}
-			ordered = append(ordered, id)
-		}
-		sort.Slice(ordered, func(i, j int) bool {
-			return ranks[ordered[i]] < ranks[ordered[j]]
+			ordered = append(ordered, ordinal)
 		})
-	}
-	if descending {
-		for left, right := 0, len(ordered)-1; left < right; left, right = left+1, right-1 {
-			ordered[left], ordered[right] = ordered[right], ordered[left]
-		}
+		sort.Slice(ordered, func(i, j int) bool {
+			left, right := ranks[ordered[i]], ranks[ordered[j]]
+			if descending {
+				return left > right
+			}
+			return left < right
+		})
 	}
 	if len(ordered) > want {
 		ordered = ordered[:want]
@@ -235,75 +293,100 @@ func (ix *Index) orderedMatches(entries []sortEntry, ranks map[string]int, set m
 	return ordered
 }
 
-// matchItems 把过滤条件编译成条目 ID 集合；nil 表示不加过滤。
-func (ix *Index) matchItems(q Query) map[string]struct{} {
-	var result map[string]struct{}
-	apply := func(ids []string) {
+// matchItems 把过滤条件编译成条目 ordinal 位图；nil 表示不加过滤。
+//
+// 同一维度的多个取值先取并集，不同维度之间取交集；关键词扫描也只写入
+// 位图，不创建中间 ID map。
+func (ix *Index) matchItems(q Query) bitset {
+	words := ix.bitWords
+	var result bitset
+	var scratch bitset
+
+	applySet := func(set bitset) {
 		if result == nil {
-			result = make(map[string]struct{}, len(ids))
-			for _, id := range ids {
-				result[id] = struct{}{}
+			result = make(bitset, words)
+			if set != nil {
+				copy(result, set)
 			}
 			return
 		}
-		next := make(map[string]struct{}, len(result))
-		for _, id := range ids {
-			if _, ok := result[id]; ok {
-				next[id] = struct{}{}
-			}
+		if set == nil {
+			clear(result)
+			return
 		}
-		result = next
+		result.intersect(set)
+	}
+	applyUnion := func(fill func(bitset)) {
+		if scratch == nil {
+			scratch = make(bitset, words)
+		} else {
+			clear(scratch)
+		}
+		fill(scratch)
+		applySet(scratch)
 	}
 
 	if len(q.LibraryIDs) > 0 {
-		ids := make([]string, 0)
-		for _, library := range q.LibraryIDs {
-			ids = append(ids, ix.byLibrary[library]...)
-		}
-		apply(ids)
+		applyUnion(func(set bitset) {
+			for _, library := range q.LibraryIDs {
+				set.union(ix.libraryBits[library])
+			}
+		})
 	}
-	if q.Type != "" {
-		apply(ix.byType[normalizeValue(q.Type)])
+	if q.Type != "" || len(q.Types) > 0 {
+		applyUnion(func(set bitset) {
+			if q.Type != "" {
+				set.union(ix.typeBits[normalizeValue(q.Type)])
+			}
+			for _, itemType := range q.Types {
+				set.union(ix.typeBits[normalizeValue(itemType)])
+			}
+		})
 	}
 	if len(q.Years) > 0 {
-		ids := make([]string, 0)
-		for _, year := range q.Years {
-			ids = append(ids, ix.byYear[year]...)
-		}
-		apply(ids)
+		applyUnion(func(set bitset) {
+			for _, year := range q.Years {
+				set.union(ix.yearBits[year])
+			}
+		})
 	}
 	if len(q.Genres) > 0 {
-		ids := make([]string, 0)
-		for _, genre := range q.Genres {
-			ids = append(ids, ix.byGenre[normalizeValue(genre)]...)
-		}
-		apply(ids)
+		applyUnion(func(set bitset) {
+			for _, genre := range q.Genres {
+				set.union(ix.genreBits[normalizeValue(genre)])
+			}
+		})
 	}
 	if len(q.Tags) > 0 {
-		ids := make([]string, 0)
-		for _, tag := range q.Tags {
-			ids = append(ids, ix.byTag[normalizeValue(tag)]...)
-		}
-		apply(ids)
+		applyUnion(func(set bitset) {
+			for _, tag := range q.Tags {
+				ix.tagBits[normalizeValue(tag)].unionInto(set)
+			}
+		})
 	}
 	if len(q.Studios) > 0 {
-		ids := make([]string, 0)
-		for _, studio := range q.Studios {
-			ids = append(ids, ix.byStudio[normalizeValue(studio)]...)
-		}
-		apply(ids)
+		applyUnion(func(set bitset) {
+			for _, studio := range q.Studios {
+				ix.studioBits[normalizeValue(studio)].unionInto(set)
+			}
+		})
 	}
 	if q.PersonID != "" {
-		apply(ix.personItems[q.PersonID])
+		applyUnion(func(set bitset) {
+			ix.personBits[q.PersonID].unionInto(set)
+		})
 	}
 	if terms := searchTerms(q.Query); len(terms) > 0 {
-		ids := make([]string, 0)
-		for position := range ix.items {
-			if containsAll(ix.haystack[ix.items[position].ID], terms) {
-				ids = append(ids, ix.items[position].ID)
+		applyUnion(func(set bitset) {
+			for position := range ix.items {
+				if ix.removed.contains(position) {
+					continue
+				}
+				if containsAll(ix.haystack[ix.items[position].ID], terms) {
+					set.set(position)
+				}
 			}
-		}
-		apply(ids)
+		})
 	}
 	return result
 }

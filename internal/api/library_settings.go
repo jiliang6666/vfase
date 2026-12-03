@@ -190,12 +190,22 @@ func respondLibrarySettings(w http.ResponseWriter, libraries []config.Library) {
 
 func (s *Server) handleLibrarySettingsGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	s.tasks.mu.Lock()
 	value := s.librarySettings.Load()
 	if value.loadErr != nil {
+		s.tasks.mu.Unlock()
 		respondCode(w, CodeInternal, map[string]string{"error": librarySettingsLoadMessage})
 		return
 	}
-	respondLibrarySettings(w, value.effective)
+	progress := make(map[string]LibraryScanProgress, len(value.effective))
+	for _, library := range value.effective {
+		if snapshot, ok := s.tasks.libraryProgress[library.ID]; ok {
+			progress[library.ID] = snapshot
+		}
+	}
+	libraries := libraryViews(value.effective)
+	s.tasks.mu.Unlock()
+	respondOK(w, map[string]any{"libraries": libraries, "scan_progress": progress})
 }
 
 func (s *Server) handleLibrarySettingsPut(w http.ResponseWriter, r *http.Request) {
@@ -265,10 +275,9 @@ func (s *Server) updateLibrarySettings(library config.Library) ([]config.Library
 	if current.loadErr != nil {
 		return nil, CodeInternal, librarySettingsLoadMessage
 	}
-	if library.Enabled == nil {
-		if existing, ok := s.libraryByID(library.ID); ok {
-			library.Enabled = existing.Enabled
-		}
+	existing, exists := s.libraryByID(library.ID)
+	if library.Enabled == nil && exists {
+		library.Enabled = existing.Enabled
 	}
 	overrides := upsertLibrary(slices.Clone(current.overrides), library)
 	deleted := cloneDeletedLibraries(current.deleted)
@@ -280,6 +289,9 @@ func (s *Server) updateLibrarySettings(library config.Library) ([]config.Library
 	if err := saveLibrarySettings(s.cfg.DataDir, overrides, deleted); err != nil {
 		s.log.Warn("save library settings failed", "error", err)
 		return nil, CodeInternal, "无法写入媒体库设置，请检查数据目录权限、磁盘空间或只读挂载。"
+	}
+	if !exists || existing.IsEnabled() != library.IsEnabled() || !slices.Equal(existing.Roots, library.Roots) {
+		delete(s.tasks.libraryProgress, library.ID)
 	}
 	s.librarySettings.Store(&librarySettings{overrides: overrides, deleted: deleted, effective: merged})
 	return merged, CodeOK, ""
@@ -323,12 +335,14 @@ func (s *Server) deleteLibrarySettings(ctx context.Context, id string) ([]config
 	}
 	effective := mergeLibraries(s.cfg.Libraries, overrides, deleted)
 	s.librarySettings.Store(&librarySettings{overrides: overrides, deleted: deleted, effective: effective})
+	delete(s.tasks.libraryProgress, id)
 
 	if s.analysis != nil && len(itemIDs) > 0 {
 		if err := s.analysis.Delete(operationCtx, itemIDs); err != nil {
 			s.log.Warn("delete removed library features failed", "library", id, "error", err)
 		}
 	}
+	s.evictItemCaches(itemIDs)
 	if err := s.ReloadIndex(operationCtx); err != nil {
 		s.log.Warn("reload index after library delete failed", "library", id, "error", err)
 		return nil, len(itemIDs), CodeInternal, ""

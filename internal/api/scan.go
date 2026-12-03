@@ -31,16 +31,27 @@ type ScanTask struct {
 	Error      string             `json:"error,omitempty"`
 }
 
+type LibraryScanProgress struct {
+	TaskID    string `json:"task_id"`
+	Status    string `json:"status"`
+	Phase     string `json:"phase"`
+	Processed int    `json:"processed"`
+	Total     int    `json:"total"`
+	Error     string `json:"error,omitempty"`
+}
+
 type taskRegistry struct {
 	mu    sync.Mutex
 	tasks map[string]*ScanTask
 	// running 记录正在执行的扫描：library_id -> task_id，空串代表全库扫描。
-	running map[string]string
+	running         map[string]string
+	libraryProgress map[string]LibraryScanProgress
 }
 
 // newTaskRegistry 创建空的扫描任务注册表。
 func newTaskRegistry() *taskRegistry {
-	return &taskRegistry{tasks: make(map[string]*ScanTask), running: make(map[string]string)}
+	return &taskRegistry{tasks: make(map[string]*ScanTask), running: make(map[string]string),
+		libraryProgress: make(map[string]LibraryScanProgress)}
 }
 
 // randomID 生成 32 位十六进制任务 ID；随机源失败时退回时间派生值。
@@ -88,9 +99,15 @@ func (s *Server) startScan(libraryID string) (*ScanTask, int) {
 	}
 	s.tasks.tasks[task.ID] = task
 	s.tasks.running[libraryID] = task.ID
-	s.events.Publish("scan.progress", task)
+	libraries := s.scanLibraries(libraryID)
+	for _, library := range libraries {
+		s.tasks.libraryProgress[library.ID] = LibraryScanProgress{
+			TaskID: task.ID, Status: "pending", Phase: "discover",
+		}
+	}
+	s.events.Publish("scan.progress", cloneTask(task))
 
-	s.scanWG.Go(func() { s.runScan(s.scanCtx, libraryID, task.ID) })
+	s.scanWG.Go(func() { s.runScan(s.scanCtx, libraryID, task.ID, libraries) })
 	return cloneTask(task), CodeOK
 }
 
@@ -98,18 +115,27 @@ func (s *Server) startScan(libraryID string) (*ScanTask, int) {
 //
 // 全库扫描会顺序遍历启用库；单库扫描只处理目标库。扫描完成后按
 // Analysis.AutoNew 配置把新增或变化的条目加入分析队列。
-func (s *Server) runScan(ctx context.Context, libraryID, taskID string) {
+func (s *Server) runScan(ctx context.Context, libraryID, taskID string, libraries []scanner.Library) {
 	lastPublish := time.Now()
 	report := func(libID string, progress scanner.Progress) {
 		s.tasks.mu.Lock()
 		task, ok := s.tasks.tasks[taskID]
-		if ok {
+		value := s.tasks.libraryProgress[libID]
+		if ok && value.TaskID == taskID {
 			task.Phase = progress.Phase
 			task.Processed = progress.Processed
 			task.Total = progress.Total
 			if task.LibraryID == "" {
 				task.LibraryID = libID
 			}
+			value.Status = "running"
+			value.Phase = progress.Phase
+			if value.Phase == "done" {
+				value.Phase = "index"
+			}
+			value.Processed = max(value.Processed, progress.Processed)
+			value.Total = progress.Total
+			s.tasks.libraryProgress[libID] = value
 			if time.Since(lastPublish) >= 200*time.Millisecond || progress.Processed == progress.Total {
 				s.events.Publish("scan.progress", cloneTask(task))
 				lastPublish = time.Now()
@@ -125,7 +151,6 @@ func (s *Server) runScan(ctx context.Context, libraryID, taskID string) {
 		removedIDs []string
 		scanErr    error
 	)
-	libraries := s.scanLibraries(libraryID)
 	for _, lib := range libraries {
 		if err := ctx.Err(); err != nil {
 			scanErr = err
@@ -153,15 +178,31 @@ func (s *Server) runScan(ctx context.Context, libraryID, taskID string) {
 			s.log.Warn("delete removed item features failed", "error", err)
 		}
 	}
+	s.evictItemCaches(removedIDs)
+	indexFailed := false
 	if scanErr == nil {
-		if err := s.ReloadIndex(ctx); err != nil {
-			scanErr = err
-		}
+		scanErr = s.ReloadIndex(ctx)
+		indexFailed = scanErr != nil
 	}
 
 	s.tasks.mu.Lock()
 	task := s.tasks.tasks[taskID]
 	delete(s.tasks.running, libraryID)
+	for _, library := range libraries {
+		progress := s.tasks.libraryProgress[library.ID]
+		switch {
+		case scanErr == nil || (!indexFailed && progress.Phase == "index"):
+			progress.Status = "succeeded"
+		case progress.Status == "pending":
+			progress.Status = "skipped"
+			progress.Error = "扫描任务中断，本库未执行。"
+		default:
+			progress.Status = "failed"
+			progress.Error = scanErr.Error()
+		}
+		progress.Phase = "done"
+		s.tasks.libraryProgress[library.ID] = progress
+	}
 	if scanErr != nil {
 		task.Status = "failed"
 		task.Code = CodeScanFailed

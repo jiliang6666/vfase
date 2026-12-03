@@ -31,8 +31,21 @@ const (
 	CodeScanRunning     = 1301
 	CodeScanFailed      = 1303
 	CodePathUnavailable = 1304
+	// 1600 段：播放与转码错误。
+	CodeMediaNotFound         = 1600
+	CodeMediaSourceMissing    = 1601
+	CodeNoPlayableSource      = 1602
+	CodeTranscoderUnavailable = 1603
+	CodeTranscodeNotFound     = 1604
+	CodeTranscodeQuota        = 1605
+	CodeTranscodeFailed       = 1606
+	CodeDirectPlayUnsupported = 1608
+	CodeSubtitleNotFound      = 1610
+	CodeSubtitleFailed        = 1611
+	CodePlaybackEnded         = 1613
 	// 1700 段：媒体库错误。
 	CodeLibraryNotFound = 1700
+	CodeJellyfinSource  = 1810
 	// 1900 段：内部与未实现错误。
 	CodeNotImplemented = 1904
 	CodeInternal       = 1900
@@ -40,54 +53,78 @@ const (
 
 // codeMessages 是错误码的稳定中文描述；message 只供人阅读，不参与逻辑判断。
 var codeMessages = map[int]string{
-	CodeOK:               "ok",
-	CodeMissingParam:     "缺少必填参数",
-	CodeInvalidParam:     "参数格式非法",
-	CodeOutOfRange:       "参数超出允许范围",
-	CodeInvalidBody:      "请求体不是合法 JSON",
-	CodeUnsupportedMedia: "不支持的 Content-Type",
-	CodeBodyTooLarge:     "请求体过大",
-	CodeInvalidCursor:    "游标无效",
-	CodeMethodNotAllowed: "方法不被允许",
-	CodeUnauthorized:     "未提供认证凭据",
-	CodeInvalidToken:     "凭据无效",
-	CodeForbidden:        "权限不足",
-	CodeNotFound:         "资源不存在",
-	CodeConflict:         "当前状态不允许该操作",
-	CodeQuota:            "超出配额",
-	CodeScanNotFound:     "扫描任务不存在",
-	CodeScanRunning:      "扫描已在进行中",
-	CodeScanFailed:       "扫描失败",
-	CodePathUnavailable:  "目录路径不可访问",
-	CodeLibraryNotFound:  "媒体库不存在",
-	CodeNotImplemented:   "功能尚未实现",
-	CodeInternal:         "内部错误",
+	CodeOK:                    "ok",
+	CodeMissingParam:          "缺少必填参数",
+	CodeInvalidParam:          "参数格式非法",
+	CodeOutOfRange:            "参数超出允许范围",
+	CodeInvalidBody:           "请求体不是合法 JSON",
+	CodeUnsupportedMedia:      "不支持的 Content-Type",
+	CodeBodyTooLarge:          "请求体过大",
+	CodeInvalidCursor:         "游标无效",
+	CodeMethodNotAllowed:      "方法不被允许",
+	CodeUnauthorized:          "未提供认证凭据",
+	CodeInvalidToken:          "凭据无效",
+	CodeForbidden:             "权限不足",
+	CodeNotFound:              "资源不存在",
+	CodeConflict:              "当前状态不允许该操作",
+	CodeQuota:                 "超出配额",
+	CodeScanNotFound:          "扫描任务不存在",
+	CodeScanRunning:           "扫描已在进行中",
+	CodeScanFailed:            "扫描失败",
+	CodePathUnavailable:       "目录路径不可访问",
+	CodeMediaNotFound:         "媒体不存在",
+	CodeMediaSourceMissing:    "媒体源不存在",
+	CodeNoPlayableSource:      "没有可播放的媒体源",
+	CodeTranscoderUnavailable: "转码器不可用",
+	CodeTranscodeNotFound:     "转码会话不存在",
+	CodeTranscodeQuota:        "转码并发已达上限",
+	CodeTranscodeFailed:       "转码失败",
+	CodeDirectPlayUnsupported: "客户端能力不足且不允许转码",
+	CodeSubtitleNotFound:      "字幕轨不存在",
+	CodeSubtitleFailed:        "字幕转换失败",
+	CodePlaybackEnded:         "播放会话已结束",
+	CodeLibraryNotFound:       "媒体库不存在",
+	CodeJellyfinSource:        "读取 Jellyfin 历史失败",
+	CodeNotImplemented:        "功能尚未实现",
+	CodeInternal:              "内部错误",
 }
 
 // codeStatus 把业务错误码映射到对应的 HTTP 状态码。
 var codeStatus = map[int]int{
-	CodeOK:               http.StatusOK,
-	CodeMissingParam:     http.StatusBadRequest,
-	CodeInvalidParam:     http.StatusBadRequest,
-	CodeOutOfRange:       http.StatusBadRequest,
-	CodeInvalidBody:      http.StatusBadRequest,
-	CodeUnsupportedMedia: http.StatusUnsupportedMediaType,
-	CodeBodyTooLarge:     http.StatusRequestEntityTooLarge,
-	CodeInvalidCursor:    http.StatusBadRequest,
-	CodeMethodNotAllowed: http.StatusMethodNotAllowed,
-	CodeUnauthorized:     http.StatusUnauthorized,
-	CodeInvalidToken:     http.StatusUnauthorized,
-	CodeForbidden:        http.StatusForbidden,
-	CodeNotFound:         http.StatusNotFound,
-	CodeConflict:         http.StatusConflict,
-	CodeQuota:            http.StatusTooManyRequests,
-	CodeScanNotFound:     http.StatusNotFound,
-	CodeScanRunning:      http.StatusConflict,
-	CodeScanFailed:       http.StatusInternalServerError,
-	CodePathUnavailable:  http.StatusBadRequest,
-	CodeLibraryNotFound:  http.StatusNotFound,
-	CodeNotImplemented:   http.StatusNotImplemented,
-	CodeInternal:         http.StatusInternalServerError,
+	CodeOK:                    http.StatusOK,
+	CodeMissingParam:          http.StatusBadRequest,
+	CodeInvalidParam:          http.StatusBadRequest,
+	CodeOutOfRange:            http.StatusBadRequest,
+	CodeInvalidBody:           http.StatusBadRequest,
+	CodeUnsupportedMedia:      http.StatusUnsupportedMediaType,
+	CodeBodyTooLarge:          http.StatusRequestEntityTooLarge,
+	CodeInvalidCursor:         http.StatusBadRequest,
+	CodeMethodNotAllowed:      http.StatusMethodNotAllowed,
+	CodeUnauthorized:          http.StatusUnauthorized,
+	CodeInvalidToken:          http.StatusUnauthorized,
+	CodeForbidden:             http.StatusForbidden,
+	CodeNotFound:              http.StatusNotFound,
+	CodeConflict:              http.StatusConflict,
+	CodeQuota:                 http.StatusTooManyRequests,
+	CodeScanNotFound:          http.StatusNotFound,
+	CodeScanRunning:           http.StatusConflict,
+	CodeScanFailed:            http.StatusInternalServerError,
+	CodePathUnavailable:       http.StatusBadRequest,
+	CodeMediaNotFound:         http.StatusNotFound,
+	CodeMediaSourceMissing:    http.StatusNotFound,
+	CodeNoPlayableSource:      http.StatusConflict,
+	CodeTranscoderUnavailable: http.StatusServiceUnavailable,
+	CodeTranscodeNotFound:     http.StatusNotFound,
+	CodeTranscodeQuota:        http.StatusTooManyRequests,
+	CodeTranscodeFailed:       http.StatusInternalServerError,
+	CodeDirectPlayUnsupported: http.StatusNotAcceptable,
+	CodeSubtitleNotFound:      http.StatusNotFound,
+	CodeSubtitleFailed:        http.StatusInternalServerError,
+	CodePlaybackEnded:         http.StatusNotFound,
+	CodeLibraryNotFound:       http.StatusNotFound,
+	CodeJellyfinSource:        http.StatusBadGateway,
+	CodeNotImplemented:        http.StatusNotImplemented,
+	CodeInternal:              http.StatusInternalServerError,
 }
 
 // envelope 是所有接口的统一响应。

@@ -64,6 +64,7 @@ type Scanner struct {
 	store   *catalog.Store
 	workers int
 	primary string
+	ffprobe string
 	log     *slog.Logger
 }
 
@@ -79,6 +80,11 @@ func New(store *catalog.Store, primary string, workers int, log *slog.Logger) *S
 		log = slog.Default()
 	}
 	return &Scanner{store: store, workers: workers, primary: primary, log: log}
+}
+
+// SetFFprobe 配置用于媒体流探测的 ffprobe 可执行文件路径。
+func (s *Scanner) SetFFprobe(path string) {
+	s.ffprobe = strings.TrimSpace(path)
 }
 
 // DeleteLibrary 删除媒体库及其派生索引；磁盘媒体文件保持不变。
@@ -157,11 +163,12 @@ func (s *Scanner) sidecarPath(item model.Item) string {
 }
 
 type candidate struct {
-	root   string
-	folder string
-	video  dirEntry
-	docs   []dirEntry
-	images []dirEntry
+	root      string
+	folder    string
+	video     dirEntry
+	docs      []dirEntry
+	images    []dirEntry
+	subtitles []dirEntry
 }
 
 type scanOutcome struct {
@@ -191,18 +198,19 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	var candidates []candidate
 	for _, root := range lib.Roots {
 		root = normalizePath(root)
-		result, err := walkRoot(root)
+		result, err := walkRoot(ctx, root, s.workers)
 		if err != nil {
 			return Result{}, fmt.Errorf("walk %s: %w", root, err)
 		}
 		for folder, videos := range result.media {
 			for _, video := range videos {
 				candidates = append(candidates, candidate{
-					root:   root,
-					folder: folder,
-					video:  video,
-					docs:   result.documents[folder],
-					images: result.images[folder],
+					root:      root,
+					folder:    folder,
+					video:     video,
+					docs:      result.documents[folder],
+					images:    result.images[folder],
+					subtitles: result.subtitles[folder],
 				})
 			}
 		}
@@ -307,8 +315,16 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	if err := s.store.UpsertItems(ctx, changed); err != nil {
-		return Result{}, err
+	const scanUpsertBatch = 100
+	sort.Slice(changed, func(i, j int) bool { return changed[i].ID < changed[j].ID })
+	for start := 0; start < len(changed); start += scanUpsertBatch {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		end := min(start+scanUpsertBatch, len(changed))
+		if err := s.store.UpsertItems(ctx, changed[start:end]); err != nil {
+			return Result{}, err
+		}
 	}
 	if err := s.store.DeleteItems(ctx, stale); err != nil {
 		return Result{}, err
@@ -348,8 +364,38 @@ func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerpri
 
 	images := buildImages(c)
 	item := buildItem(lib, c, meta, stem, images, now)
+	s.populateStreams(ctx, &item, c, stem)
 	item.Fingerprint = fingerprint
 	return scanOutcome{item: item, changed: true, added: !exists, warning: warning}
+}
+
+func (s *Scanner) populateStreams(ctx context.Context, item *model.Item, c candidate, stem string) {
+	if len(item.Sources) == 0 {
+		return
+	}
+	nextIndex := 0
+	if s.ffprobe != "" {
+		if probed, err := ProbeMedia(ctx, s.ffprobe, item.Path); err == nil {
+			if item.RuntimeTicks == 0 && probed.RuntimeTicks > 0 {
+				item.RuntimeTicks = probed.RuntimeTicks
+			}
+			item.Sources[0].Bitrate = probed.Bitrate
+			for _, stream := range probed.Streams {
+				stream.ItemID = item.ID
+				stream.SourceID = item.Sources[0].ID
+				item.Sources[0].Streams = append(item.Sources[0].Streams, stream)
+				if stream.Index >= nextIndex {
+					nextIndex = stream.Index + 1
+				}
+			}
+		}
+	}
+	extSubs := DiscoverExternalSubtitles(stem, c.subtitles, nextIndex)
+	for _, sub := range extSubs {
+		sub.ItemID = item.ID
+		sub.SourceID = item.Sources[0].ID
+		item.Sources[0].Streams = append(item.Sources[0].Streams, sub)
+	}
 }
 
 // readMetadata 按权威格式读取 sidecar，权威格式缺失时回退到另一种格式。
@@ -571,10 +617,11 @@ func newImage(entry dirEntry, kind string, index int, source string) model.Image
 // 不读取文件内容，代价恒定。sidecar 写出采用原子替换，mtime 变化本身
 // 就足以触发重新解析。
 func fingerprint(c candidate) string {
-	entries := make([]dirEntry, 0, 1+len(c.docs)+len(c.images))
+	entries := make([]dirEntry, 0, 1+len(c.docs)+len(c.images)+len(c.subtitles))
 	entries = append(entries, c.video)
 	entries = append(entries, c.docs...)
 	entries = append(entries, c.images...)
+	entries = append(entries, c.subtitles...)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 
 	hash := sha1.New()

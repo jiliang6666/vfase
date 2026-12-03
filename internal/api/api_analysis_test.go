@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
+	"vfast/internal/config"
 	"vfast/internal/feature"
 	"vfast/internal/featurestore"
+	"vfast/internal/index"
+	"vfast/internal/model"
 )
 
 func TestItemSimilarAndAnalysisStatus(t *testing.T) {
@@ -113,5 +117,63 @@ func TestItemSimilarAndAnalysisStatus(t *testing.T) {
 		env.server.URL+"/api/v1/items/missing/similar", "read-token", "")
 	if body.Code != CodeNotFound {
 		t.Fatalf("missing item = %d", body.Code)
+	}
+}
+
+func TestItemSimilarLibraryFilter(t *testing.T) {
+	items := []model.Item{
+		{ID: "query", LibraryID: "source", Tags: []string{"shared"}},
+		{ID: "global-best", LibraryID: "source", Tags: []string{"shared"}},
+		{ID: "target-item", LibraryID: "target"},
+	}
+	srv := newBareServer(nil, nil, index.Build(items, nil), 4)
+	srv.cfg.Tokens.Read = "read-token"
+	srv.librarySettings.Store(&librarySettings{effective: []config.Library{
+		{ID: "source"}, {ID: "target"}, {ID: "empty"},
+	}})
+	server := httptest.NewServer(srv.Handler())
+	t.Cleanup(server.Close)
+
+	cases := []struct {
+		name      string
+		query     string
+		candidate string
+	}{
+		{name: "unfiltered", candidate: "global-best"},
+		{name: "empty parameter", query: "&library_id=", candidate: "global-best"},
+		{name: "same library", query: "&library_id=source", candidate: "global-best"},
+		{name: "different library", query: "&library_id=target", candidate: "target-item"},
+		{name: "empty library", query: "&library_id=empty"},
+	}
+	path := server.URL + "/api/v1/items/query/similar?limit=1"
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			resp, body := doRequest(t, http.MethodGet, path+testCase.query, "read-token", "")
+			if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
+				t.Fatalf("status = %d, body = %+v", resp.StatusCode, body)
+			}
+			var payload struct {
+				Item  itemView          `json:"item"`
+				Items []similarItemView `json:"items"`
+			}
+			if err := json.Unmarshal(body.Data, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Item.ID != "query" || payload.Item.LibraryID != "source" {
+				t.Fatalf("unexpected query item: %+v", payload.Item)
+			}
+			if testCase.candidate == "" {
+				if payload.Items == nil || len(payload.Items) != 0 {
+					t.Fatalf("expected empty array, got %s", body.Data)
+				}
+			} else if len(payload.Items) != 1 || payload.Items[0].Item.ID != testCase.candidate {
+				t.Fatalf("expected candidate %q, got %s", testCase.candidate, body.Data)
+			}
+		})
+	}
+
+	resp, body := doRequest(t, http.MethodGet, path+"&library_id=unknown", "read-token", "")
+	if resp.StatusCode != http.StatusNotFound || body.Code != CodeLibraryNotFound {
+		t.Fatalf("unknown library status = %d, code = %d", resp.StatusCode, body.Code)
 	}
 }

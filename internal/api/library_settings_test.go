@@ -165,6 +165,7 @@ func TestLibrarySettingsDelete(t *testing.T) {
 	if err := env.srv.ReloadIndex(ctx); err != nil {
 		t.Fatal(err)
 	}
+	thumbPath, trickplayPaths := seedItemCaches(t, env, "lib-item")
 	extraRoot := filepath.Join(t.TempDir(), "extra")
 	extra, err := json.Marshal(map[string]any{"name": "Extra", "roots": []string{extraRoot}})
 	if err != nil {
@@ -203,6 +204,11 @@ func TestLibrarySettingsDelete(t *testing.T) {
 	}
 	if _, ok := env.srv.libraryByID("extra"); !ok {
 		t.Fatal("unrelated library disappeared")
+	}
+	for _, path := range append([]string{thumbPath}, trickplayPaths...) {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("cache remains after library delete: %s: %v", path, err)
+		}
 	}
 	restored, err := json.Marshal(map[string]any{"name": "Restored", "roots": []string{env.root}})
 	if err != nil {

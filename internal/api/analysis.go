@@ -2,19 +2,24 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"vfast/internal/feature"
 	"vfast/internal/featurestore"
+	"vfast/internal/index"
+	"vfast/internal/model"
 )
 
 type similarItemView struct {
 	// Item 是候选条目及其元数据完整度。
-	Item itemView `json:"item"`
+	Item           itemView             `json:"item"`
+	Recommendation model.Recommendation `json:"recommendation"`
 	// Score 是候选集内归一化后的综合相似度。
 	Score float64 `json:"score"`
 	// VisualScore/RhythmScore/AudioScore 是零模型内容通道得分。
@@ -25,6 +30,10 @@ type similarItemView struct {
 	TagScore   float64 `json:"tag_score"`
 	GenreScore float64 `json:"genre_score"`
 	CastScore  float64 `json:"cast_score"`
+	// RatingScore 是当前用户个人星级通道得分，未评分时为中性 0.5。
+	RatingScore float64 `json:"rating_score"`
+	// FeedbackScore 是推荐归因离线统计的接受率通道得分。
+	FeedbackScore float64 `json:"feedback_score"`
 	// Duplicate 表示采样帧 pHash 判定为近重复。
 	Duplicate bool `json:"duplicate,omitempty"`
 	// PhashDistance 是最近采样帧的汉明距离，仅在有有效 pHash 时返回。
@@ -37,7 +46,9 @@ type similarItemView struct {
 //
 // 权限：read。优先使用零模型视觉、节奏、音频特征；缺少特征时回退到
 // 标签、题材、演员、系列与工作室。limit 默认 20，最大 200。
-// 条目不存在返回 1200，limit 非法返回 1001，索引未建立返回 1900。
+// library_id 可限制候选库；user_id 决定个人星级通道与星级筛选的数据来源。
+// rating_weight/feedback_weight 可单次覆盖通道权重。条目不存在返回 1200，
+// 媒体库或用户不存在返回 1001，limit 非法返回 1001，索引未建立返回 1900。
 func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
@@ -49,8 +60,9 @@ func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
+	query := r.URL.Query()
 	limit := 20
-	if raw := r.URL.Query().Get("limit"); raw != "" {
+	if raw := query.Get("limit"); raw != "" {
 		value, err := strconv.Atoi(raw)
 		if err != nil {
 			respondError(w, CodeInvalidParam)
@@ -58,11 +70,78 @@ func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = value
 	}
-	results := ix.WithSimilarityWeights(s.currentSettings().Similarity).Similar(item.ID, limit)
+	libraryID := query.Get("library_id")
+	if libraryID != "" {
+		if _, ok := s.libraryByID(libraryID); !ok {
+			respondError(w, CodeLibraryNotFound)
+			return
+		}
+	}
+	weights := s.currentSettings().Similarity
+	for raw, target := range map[string]*float64{
+		query.Get("rating_weight"): &weights.Rating, query.Get("feedback_weight"): &weights.Feedback,
+	} {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		value, code := parseWeightOverride(raw)
+		if code != CodeOK {
+			respondError(w, code)
+			return
+		}
+		*target = value
+	}
+	ratingFilter, code := parseRatingFilter(query)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	userID := defaultRecommendationUser(query.Get("user_id"))
+	if s.users != nil && !s.dashboardUserExists(r, userID) {
+		respondCode(w, CodeInvalidParam, map[string]string{"error": "用户不存在。"})
+		return
+	}
+	if s.users == nil && ratingFilter.active() {
+		respondError(w, CodeInternal)
+		return
+	}
+	var feedback index.SimilarFeedback
+	if s.users != nil && (weights.Rating > 0 || ratingFilter.active()) {
+		ratings, err := s.personalRatings(r, userID)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		feedback.Ratings = ratings
+	}
+	if s.users != nil && weights.Feedback > 0 {
+		acceptance, err := s.users.RecommendationAcceptance(r.Context())
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		feedback.Acceptance = acceptance
+	}
+	var allowed map[string]struct{}
+	if ratingFilter.active() {
+		allowed = make(map[string]struct{}, len(feedback.Ratings))
+		for itemID, rating := range feedback.Ratings {
+			value := rating
+			if ratingFilter.matches(&value) {
+				allowed[itemID] = struct{}{}
+			}
+		}
+	}
+	results := ix.WithSimilarityWeights(weights).
+		SimilarInLibraryFiltered(item.ID, limit, libraryID, feedback, allowed)
 	items := make([]similarItemView, 0, len(results))
-	for _, result := range results {
+	recommendationID := rand.Text()
+	for rank, result := range results {
 		items = append(items, similarItemView{
-			Item:          viewItem(result.Item),
+			Item: viewItem(result.Item),
+			Recommendation: model.Recommendation{
+				ID: recommendationID, SourceItemID: item.ID, ItemID: result.Item.ID, Rank: rank + 1,
+			},
 			Score:         result.Score,
 			VisualScore:   result.VisualScore,
 			RhythmScore:   result.RhythmScore,
@@ -70,10 +149,21 @@ func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 			TagScore:      result.TagScore,
 			GenreScore:    result.GenreScore,
 			CastScore:     result.CastScore,
+			RatingScore:   result.RatingScore,
+			FeedbackScore: result.FeedbackScore,
 			Duplicate:     result.Duplicate,
 			PhashDistance: result.PhashDistance,
 			Reasons:       result.Reasons,
 		})
+	}
+	if s.users != nil && len(results) > 0 && query.Get("track") != "false" {
+		ids := make([]string, 0, len(results))
+		for _, result := range results {
+			ids = append(ids, result.Item.ID)
+		}
+		if err := s.users.RecordImpressions(r.Context(), item.ID, ids); err != nil {
+			s.log.Warn("record recommendation impressions failed", "error", err)
+		}
 	}
 	respondOK(w, map[string]interface{}{
 		"item":  viewItem(item),
@@ -228,9 +318,9 @@ func (s *Server) analysisDispatcher(ctx context.Context) {
 			return
 		case <-reloadTicker.C:
 			if s.analysisDirty.Swap(false) {
-				if err := s.ReloadIndex(ctx); err != nil {
+				if err := s.reloadFeatures(ctx); err != nil {
 					s.analysisDirty.Store(true)
-					s.log.Warn("reload index after analysis failed", "error", err)
+					s.log.Warn("reload features after analysis failed", "error", err)
 				}
 			}
 		case <-dueTicker.C:
@@ -344,7 +434,16 @@ func (s *Server) analyzeItem(ctx context.Context, itemID string) {
 	}
 
 	started := time.Now().Unix()
-	value, err := s.currentExtractor().Extract(ctx, item.Path)
+	extractor := s.currentExtractor()
+	entry, entryErr := s.itemTrickplayEntry(extractor, item)
+	var value feature.Feature
+	var preview feature.Trickplay
+	var err error
+	if entryErr == nil {
+		value, preview, err = extractor.ExtractWithTrickplay(ctx, item.Path)
+	} else {
+		value, err = extractor.Extract(ctx, item.Path)
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			if saveErr := s.analysis.SaveFailed(ctx, itemID, item.Fingerprint, started, err); saveErr != nil {
@@ -370,6 +469,11 @@ func (s *Server) analyzeItem(ctx context.Context, itemID string) {
 	if err := s.analysis.Save(ctx, value); err != nil {
 		s.log.Warn("save video feature failed", "item_id", itemID, "error", err)
 		return
+	}
+	if entryErr == nil {
+		if err := entry.Save(ctx, preview); err != nil && ctx.Err() == nil {
+			s.log.Warn("cache trickplay failed", "item_id", itemID, "error", err)
+		}
 	}
 	if err := s.analysis.DeleteJob(ctx, itemID); err != nil {
 		s.log.Warn("delete completed analysis job failed", "item_id", itemID, "error", err)

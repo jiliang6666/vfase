@@ -1,0 +1,492 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func nativeDocError(code int, description string) apiDocResponse {
+	return apiDocResponse{
+		Status: codeStatus[code], ContentType: "application/json",
+		Description: description,
+		Example:     fmt.Sprintf(`{"code":%d,"data":null,"message":%q}`, code, codeMessages[code]),
+	}
+}
+
+func nativeAPIDetails() map[string]apiDocDetail {
+	details := make(map[string]apiDocDetail)
+	set := func(method, path, description, example string, parameters ...apiDocParameter) {
+		details[method+" "+path] = apiDocDetail{
+			Parameters: parameters,
+			Responses: []apiDocResponse{{
+				Status: http.StatusOK, ContentType: "application/json",
+				Description: description, Example: `{"code":0,"data":` + example + `,"message":"ok"}`,
+			}},
+		}
+	}
+	setBody := func(method, path, description, example, body string, requiredContentType bool, parameters ...apiDocParameter) {
+		set(method, path, description, example, parameters...)
+		key := method + " " + path
+		detail := details[key]
+		detail.RequestContentType = "application/json"
+		detail.RequestExample = body
+		detail.RequestHeaders = append(detail.RequestHeaders, apiDocHeader{
+			Name: "Content-Type", Required: requiredContentType,
+			Description: "请求体使用 JSON 编码。", Example: "application/json",
+		})
+		detail.Responses = append(detail.Responses,
+			nativeDocError(CodeInvalidParam, "参数格式或取值不合法，实际错误信息可能包含 data.error。"),
+			nativeDocError(CodeInvalidBody, "请求体不是合法 JSON 或包含不支持的字段。"),
+			nativeDocError(CodeBodyTooLarge, "请求体超过接口限制。"))
+		if requiredContentType {
+			detail.Responses = append(detail.Responses, nativeDocError(CodeUnsupportedMedia, "请求头 Content-Type 不是 application/json。"))
+		}
+		details[key] = detail
+	}
+	addErrors := func(method, path string, errors ...apiDocResponse) {
+		key := method + " " + path
+		detail := details[key]
+		detail.Responses = append(detail.Responses, errors...)
+		details[key] = detail
+	}
+	query := func(name, kind, description string) apiDocParameter {
+		return apiDocParameter{name, "query", kind, false, description}
+	}
+	path := func(name, description string) apiDocParameter {
+		return apiDocParameter{name, "path", "string", true, description}
+	}
+	body := func(name, kind, description string, required bool) apiDocParameter {
+		return apiDocParameter{name, "body", kind, required, description}
+	}
+	id := path("id", "目标资源 ID。")
+	userID := query("user_id", "string", "用户 ID；省略时使用默认用户。UserId 是兼容别名。")
+	limit := query("limit", "integer", "返回数量；默认 50，最大 500，非正数使用默认值。")
+	cursor := query("cursor", "string", "上一页返回的 next_cursor；原样传回并进行 URL 编码。")
+	relationLimit := query("limit", "integer", "返回数量；默认 20。")
+	notFound := nativeDocError(CodeNotFound, "目标资源不存在。")
+	personalRating := body("rating", "number|null", "个人评分，1 至 5 星，每半星一档。null 清除评分，省略时保留原值。", false)
+
+	set("GET", "/health", "服务健康状态和索引概况；last_scan_at 为 Unix 秒。", `{"status":"ok","items":0,"people":0,"analyzed":0,"last_scan_at":0}`)
+	details["GET /admin"] = apiDocDetail{Responses: []apiDocResponse{{
+		Status: http.StatusOK, ContentType: "text/html; charset=utf-8", Description: "返回内嵌管理页面 HTML；页面本身无需认证，页面操作 API 时需要令牌。",
+	}}}
+	set("GET", "/api/v1/status", "运行时间、索引规模、各条目类型数和版本；时间戳为 Unix 秒。",
+		`{"version":"0.1.0-dev","uptime_seconds":12,"items":0,"people":0,"libraries":0,"types":{},"analyzed":0,"index_version":1,"last_scan_at":0}`)
+	set("GET", "/api/v1/overview", "全库条目、影片和观看行为统计。watched_milliseconds 为所选用户的影片累计观看毫秒数。playback_metrics 为服务启动以来直放、Remux、转码的协商次数和平均协商毫秒数。",
+		`{"items":0,"movies":0,"series":0,"episodes":0,"people":0,"actors":0,"tags":0,"studios":0,"genres":0,"favorites":0,"played":0,"resume":0,"plays":0,"watched_milliseconds":0,"sessions":0,"recent_7d":0,"recent_30d":0,"with_overview":0,"with_images":0,"total_hours":0,"average_rating":0,"user_id":"<user-id>","libraries":[],"years":[],"decades":[],"top_genres":[],"top_tags":[],"top_studios":[],"top_actors":[],"ratings":[],"runtimes":[]}`, userID)
+	set("GET", "/api/v1/users", "可记录观看数据的本地用户和导入用户；source 为 local 或 jellyfin。",
+		`{"items":[{"id":"<user-id>","name":"vfast","source":"local"}]}`)
+	set("GET", "/api/v1/movies", "影片与所选用户的数据，含总数、偏移、每条进度和筛选结果的 summary。user_data.watched_milliseconds 为该影片累计观看毫秒数；user_data.rating 为个人星级，未评分时省略。",
+		`{"items":[],"total":0,"offset":0,"limit":50,"user_id":"<user-id>","summary":{"total":0}}`,
+		userID, query("library", "string", "媒体库 ID；精确匹配。"),
+		query("q", "string", "搜索名称、原名、类型、工作室和标签；search 是兼容别名。"),
+		query("year", "integer", "影片发行年份；0 或无效值不筛选。"),
+		query("genre", "string", "按类型名称筛选。"), query("studio", "string", "按工作室名称筛选。"),
+		query("tag", "string", "按标签筛选。"),
+		query("watched", "boolean", "已看状态；支持 true/false、1/0、yes/no、on/off。"),
+		query("favorite", "boolean", "收藏状态；支持 true/false、1/0、yes/no、on/off。"),
+		query("resume", "boolean", "传入任意有效布尔值即筛选有播放进度且未看完的影片。"),
+		query("rating", "number", "个人星级精确筛选，多个值用逗号分隔，支持半星。"),
+		query("min_rating", "number", "个人星级下限，包含边界。"),
+		query("max_rating", "number", "个人星级上限，包含边界。"),
+		query("sort", "string", "name、year、added、progress、play_count、rating 或 recently_played；默认 recently_played。"),
+		query("order", "string", "asc 或 desc；默认名称升序，其他倒序。"),
+		query("limit", "integer", "每页数量，1–200；默认 50。"), query("offset", "integer", "起始偏移，默认 0。"))
+	setBody("PUT", "/api/v1/movies/{id}", "返回更新后的影片、user_data、progress_pct 和 remaining_seconds；未提交字段保持原值。",
+		`{"id":"<item-id>","name":"Example","year":2025,"library_id":"library","sort_name":"","original_title":"","community_rating":0,"overview":"","runtime_ticks":0,"genres":null,"studios":null,"tags":null,"image_type":"","progress_pct":100,"remaining_seconds":0,"user_data":{"user_id":"<user-id>","item_id":"<item-id>","played":true,"updated_at":1760000000}}`,
+		`{"user_id":"<user-id>","played":true,"rating":4.5}`, true, id,
+		body("user_id", "string", "用户 ID；省略时使用默认用户。", false),
+		body("playback_position_ticks", "integer", "播放位置，100ns 单位；0 至 7 天。", false),
+		body("played", "boolean", "已看状态；true 会清零播放位置。", false),
+		body("is_favorite", "boolean", "收藏状态。", false),
+		body("play_count", "integer", "播放次数，0–1000000。", false),
+		body("last_played_date", "string", "最近观看时间，RFC3339；空字符串清除。", false), personalRating)
+	addErrors("PUT", "/api/v1/movies/{id}", notFound, nativeDocError(CodeInvalidParam, "没有有效的更新字段或字段取值非法。"))
+	set("GET", "/api/v1/schedules", "每个任务的配置、运行状态和最近 20 条执行记录，server_time 为 Unix 秒。",
+		`{"items":[{"name":"scan","config":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"03:00"},"status":{"running":false},"history":[]}],"server_time":1760000000}`)
+	set("POST", "/api/v1/schedules/{name}/run", "手动启动扫描或分析入队；run_id、task_id 仅在可用时返回，分析入队不代表提取完成。",
+		`{"run_id":1,"task_id":"<task-id>","message":"扫描已启动","code":0}`, path("name", "任务名：scan 或 analysis。"))
+	addErrors("POST", "/api/v1/schedules/{name}/run", notFound,
+		nativeDocError(CodeConflict, "任务正在运行或当前状态不允许启动。"))
+	settingsResult := `{"settings":{"analysis":{"auto_new":true,"backfill_on_start":false,"workers":1,"frames":8,"width":96,"height":96,"timeout_seconds":120},"similarity":{"visual":0.5,"rhythm":0.1,"audio":0.1,"tag":0.15,"genre":0.1,"cast":0.05,"series_studio":0.05,"quality":0.05},"schedules":{"scan":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"03:00"},"analysis":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"04:00"}},"playback":{"hw_accel":"auto","hardware_device":"","segment_seconds":2,"idle_timeout_seconds":120,"max_4k":1,"max_1080p":2,"max_720p":4,"max_remux":8,"allow_av1_transcode":false}},"runtime":{"analysis_available":false,"items":0,"people":0,"libraries":0,"analyzed":0,"types":{},"index_version":1,"last_scan_at":0,"playback":{"capabilities":{"available":true,"preferred_backend":"software","encoders":["libx264","libx265"]},"active":[]}},"schedules":{},"default_similarity":{"visual":0.5,"rhythm":0.1,"audio":0.1,"tag":0.15,"genre":0.1,"cast":0.05,"series_studio":0.05,"quality":0.05},"timezone":"UTC (UTC+00:00)","can_manage_tokens":true}`
+	set("GET", "/api/v1/settings", "返回完整 settings、当前 runtime（含 playback 硬件转码能力与活动会话）、调度状态、默认权重、时区及是否可管理令牌。", settingsResult)
+	setBody("PUT", "/api/v1/settings", "保存完整设置并返回与 GET 相同的视图；workers 完全生效需要重启，playback 策略立即生效。",
+		settingsResult, `{"analysis":{"auto_new":true,"backfill_on_start":false,"workers":1,"frames":8,"width":96,"height":96,"timeout_seconds":120},"similarity":{"visual":0.5,"rhythm":0.1,"audio":0.1,"tag":0.15,"genre":0.1,"cast":0.05,"series_studio":0.05,"quality":0.05},"schedules":{"scan":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"03:00"},"analysis":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"04:00"}},"playback":{"hw_accel":"auto","hardware_device":"","segment_seconds":2,"idle_timeout_seconds":120,"max_4k":1,"max_1080p":2,"max_720p":4,"max_remux":8,"allow_av1_transcode":false}}`, false,
+		body("analysis", "object", "完整分析设置；workers 1–16、frames 2–64、width/height 32–512、timeout_seconds 1–3600。", true),
+		body("similarity", "object", "八项 0–1 权重，至少一项大于 0。", true),
+		body("schedules", "object", "scan 和 analysis 两项完整配置；mode 为 interval 或 daily，间隔 5–10080 分钟，daily_time 为 HH:MM。", true),
+		body("playback", "object", "可选播放与转码策略；省略时保留当前默认或已有配置。", false))
+	details["GET /api/v1/events"] = apiDocDetail{
+		RequestHeaders: []apiDocHeader{{Name: "Last-Event-ID", Description: "上次收到的事件 ID；服务尝试从缓存中重放之后的事件。", Example: "42"}},
+		Responses: []apiDocResponse{{Status: 200, ContentType: "text/event-stream",
+			Description: "持续事件流；约每 15 秒发送心跳。事件含 id、event、JSON data。",
+			Example:     "id: 42\nevent: scan.progress\ndata: {\"id\":\"<task-id>\",\"status\":\"running\"}\n\n"}},
+	}
+	tokenItem := `{"id":"<token-id>","name":"NAS 播放器","role":"read","token_prefix":"vfast_...","can_copy":true,"created_at":1760000000}`
+	set("GET", "/api/v1/tokens", "已签发令牌元数据；不返回完整令牌。revoked_at 仅吊销后出现。", `{"items":[`+tokenItem+`]}`)
+	setBody("POST", "/api/v1/tokens", "返回令牌信息和生成的完整 token；明文可通过专用接口再次读取。", `{"item":`+tokenItem+`,"token":"vfast_<secret>"}`,
+		`{"name":"NAS 播放器","role":"read"}`, true, body("name", "string", "令牌名称，1–64 字符。", true), body("role", "string", "read、write 或 admin。", true))
+	set("GET", "/api/v1/tokens/{id}/secret", "返回可复制令牌的完整明文。", `{"token":"vfast_<secret>"}`, id)
+	addErrors("GET", "/api/v1/tokens/{id}/secret", notFound,
+		nativeDocError(CodeConflict, "令牌已吊销，或旧令牌没有保存可恢复的明文。"))
+	set("DELETE", "/api/v1/tokens/{id}", "吊销令牌并返回更新后的 item；重复吊销保持成功。", `{"item":{"id":"<token-id>","name":"NAS 播放器","role":"read","token_prefix":"vfast_...","can_copy":true,"created_at":1760000000,"revoked_at":1760000100}}`, id)
+	addErrors("DELETE", "/api/v1/tokens/{id}", notFound)
+	setBody("POST", "/api/v1/jellyfin/history-sync", "已启用源用户及匹配媒体的同步统计；written 和 preserved 可同时计数同一条目。",
+		`{"users":1,"matched":1,"written":1,"unchanged":0,"preserved":0,"unmatched":0,"ambiguous":0}`,
+		`{"url":"http://nas:8096","api_key":"<jellyfin-api-key>","fields":["playback_progress","favorites"]}`, false,
+		body("url", "string", "Jellyfin HTTP(S) 服务地址，可带反向代理前缀。", true),
+		body("api_key", "string", "源 Jellyfin 管理 API Key，仅用于本次同步。", true),
+		body("fields", "string[]", "省略同步全部；显式指定时至少选一项：user_profiles、played、playback_progress、play_count、last_played、favorites。仅用户资料可在扫描前同步。媒体数据写入时会保留新用户的 ID 和名称；未选字段和本地修改保持原值。", false))
+	addErrors("POST", "/api/v1/jellyfin/history-sync",
+		nativeDocError(CodeConflict, "已有同步、尚未扫描媒体库，或同步期间索引发生变化。"),
+		nativeDocError(CodeJellyfinSource, "源服务连接、认证或源数据读取失败。"))
+
+	set("GET", "/api/v1/libraries", "已配置媒体库及每库条目数；空配置时 items 可能为 null。", `{"items":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"],"items":0}]}`)
+	set("GET", "/api/v1/libraries/{id}/stats", "单库全部条目和影片、剧集、单集数量。", `{"library_id":"library","items":0,"movies":0,"series":0,"episodes":0}`, id)
+	addErrors("GET", "/api/v1/libraries/{id}/stats", nativeDocError(CodeLibraryNotFound, "媒体库不存在。"))
+	libResult := `{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"]}]}`
+	set("GET", "/api/v1/library-settings", "当前媒体库配置和最近一次扫描的进程内快照。scan_progress 以媒体库 ID 为键，包含 task_id、status、phase、processed、total 和出错时的 error。status 可为 pending、running、succeeded、failed、skipped，phase 可为 discover、ingest、index、done。未扫描过的库不出现在快照中，重启会清空快照。",
+		`{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"]}],"scan_progress":{"library":{"task_id":"<task-id>","status":"running","phase":"ingest","processed":12,"total":30}}}`)
+	setBody("PUT", "/api/v1/library-settings/{id}", "保存后返回全部媒体库配置；条目索引需再次扫描更新。", libResult,
+		`{"name":"媒体库","enabled":true,"roots":["/media"]}`, false,
+		path("id", "媒体库 ID，只允许字母、数字、下划线和连字符。"),
+		body("name", "string", "非空媒体库名称。", true),
+		body("enabled", "boolean", "是否参与全库扫描；更新时省略则保持原值。", false),
+		body("roots", "string[]", "服务端绝对目录；至少一项，所有媒体库之间不能重复或互相嵌套。", true))
+	addErrors("PUT", "/api/v1/library-settings/{id}", nativeDocError(CodeConflict, "正在扫描时不能保存配置。"))
+	set("DELETE", "/api/v1/library-settings/{id}", "返回剩余媒体库配置及删除的索引条目数；不会删除磁盘媒体、NFO 和图片文件。",
+		`{"libraries":[],"deleted_items":10}`, id)
+	libraryDelete := details["DELETE /api/v1/library-settings/{id}"]
+	libraryDelete.RequestHeaders = []apiDocHeader{{
+		Name: "Authorization", Required: true, Example: "Bearer <vfast-token>",
+		Description: "使用 vfast 读写或管理员令牌；该接口只接受 Bearer 凭据。",
+	}}
+	details["DELETE /api/v1/library-settings/{id}"] = libraryDelete
+	addErrors("DELETE", "/api/v1/library-settings/{id}",
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"), nativeDocError(CodeConflict, "正在扫描时不能删除媒体库。"))
+	setBody("POST", "/api/v1/scan", "异步扫描任务，status 初始为 running；通过扫描任务状态接口查询进展。",
+		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"started_at":1760000000}`,
+		`{"library":"library"}`, false,
+		body("library", "string", "媒体库 ID；省略或空字符串扫描全部启用的库。", false),
+		body("library_id", "string", "library 的兼容别名；两者同时提供时优先 library。", false))
+	scanDetail := details["POST /api/v1/scan"]
+	scanDetail.RequestHeaders[0].Description = "请求体为空时可省略；有请求体时必须为 application/json。"
+	for index := range scanDetail.Parameters {
+		if scanDetail.Parameters[index].In == "body" {
+			scanDetail.Parameters = append(scanDetail.Parameters[:index], scanDetail.Parameters[index+1:]...)
+			break
+		}
+	}
+	scanDetail.Responses = append(scanDetail.Responses, nativeDocError(CodeUnsupportedMedia, "有请求体时 Content-Type 不是 application/json。"))
+	details["POST /api/v1/scan"] = scanDetail
+	addErrors("POST", "/api/v1/scan", nativeDocError(CodeLibraryNotFound, "媒体库不存在。"), nativeDocError(CodeScanRunning, "相关媒体库已有扫描在进行。"))
+	set("GET", "/api/v1/scan/{taskId}", "当前进程内的扫描状态、阶段、进度；完成时可能含 stats、warnings 或 error。",
+		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"started_at":1760000000}`, path("taskId", "启动扫描返回的任务 ID。"))
+	addErrors("GET", "/api/v1/scan/{taskId}", nativeDocError(CodeScanNotFound, "扫描任务不存在或服务已重启。"))
+	set("GET", "/api/v1/items", "条目视图数组；有下一页时返回 next_cursor，with_total=true 且总数非零时返回 total。",
+		`{"items":[]}`,
+		query("library", "string", "媒体库 ID，多个值用逗号分隔。"),
+		query("type", "string", "Movie、Series 或 Episode；不区分大小写。"),
+		query("year", "integer[]", "年份，多个值用逗号分隔，范围 0–9999。"),
+		query("genre", "string", "类型名称，多个值用逗号分隔。"),
+		query("tag", "string", "标签名称，多个值用逗号分隔。"),
+		query("studio", "string", "工作室名称，多个值用逗号分隔。"),
+		query("person", "string", "人物 ID；person_id 是兼容别名，person 优先。"),
+		query("q", "string", "搜索名称、原名或演员名称。"),
+		query("sort", "string", "name、added 或 year；默认 name。"),
+		query("order", "string", "asc 或 desc；默认 asc。"),
+		limit, cursor, query("with_total", "boolean", "设为 true 才计算总数；结果为零时 total 可能省略。"))
+	addErrors("GET", "/api/v1/items", nativeDocError(CodeInvalidParam, "类型、年份或 limit 格式不合法。"),
+		nativeDocError(CodeInvalidCursor, "分页游标无效。"))
+	set("GET", "/api/v1/items/{id}", "单个条目及 metadata_status；缺少元数据时附 missing_fields。",
+		`{"id":"<item-id>","library_id":"library","root_path":"/media","type":"Movie","name":"Example","path":"/media/Example.mkv","folder":"/media","fingerprint":"<fingerprint>","updated_at":1760000000,"metadata_status":"incomplete","missing_fields":["overview"]}`, id)
+	addErrors("GET", "/api/v1/items/{id}", notFound)
+	set("GET", "/api/v1/items/{id}/related", "返回 item、cast、similar_items 和 similar_people。", `{"item":{},"cast":[],"similar_items":[],"similar_people":[]}`, id, relationLimit)
+	addErrors("GET", "/api/v1/items/{id}/related", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+	set("GET", "/api/v1/items/{id}/similar", "item 为当前条目；items 包含候选 item、得分、播放归因对象 recommendation，以及可选重复标记和原因。",
+		`{"item":{},"items":[{"item":{},"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1},"score":0.9,"visual_score":0.9,"rhythm_score":0.8,"audio_score":0.7,"tag_score":1,"genre_score":1,"cast_score":1,"rating_score":0.875,"feedback_score":0.62}]}`,
+		id, query("library_id", "string", "只在指定媒体库内筛选和排序候选，当前条目可来自其他库；省略或为空时搜索整个索引。"),
+		query("user_id", "string", "个人星级与星级筛选使用的用户；省略时使用默认用户。"),
+		query("rating", "number", "按个人星级精确筛选候选，多个值用逗号分隔；启用后未评分候选会被排除。"),
+		query("min_rating", "number", "候选个人星级下限，包含边界。"),
+		query("max_rating", "number", "候选个人星级上限，包含边界。"),
+		query("rating_weight", "number", "本次请求的星级通道权重覆盖，0–1。"),
+		query("feedback_weight", "number", "本次请求的推荐反馈通道权重覆盖，0–1。"),
+		query("track", "boolean", "设为 false 时不记录本次候选曝光。"),
+		query("limit", "integer", "返回数量，默认 20，最大 200。"))
+	addErrors("GET", "/api/v1/items/{id}/similar", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"),
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+		nativeDocError(CodeOutOfRange, "权重超出 0–1。"))
+	imageResponses := []apiDocResponse{
+		{Status: 200, ContentType: "image/*", Description: "图片二进制，具体媒体类型取决于文件；响应包含 ETag 和缓存头。"},
+		{Status: 206, ContentType: "image/*", Description: "响应 Range 请求的部分图片字节。"},
+		{Status: 304, Description: "If-None-Match 与当前 ETag 一致，没有响应体。"},
+		notFound,
+	}
+	imageHeaders := []apiDocHeader{
+		{Name: "If-None-Match", Description: "与 ETag 匹配时返回 304。", Example: `"etag"`},
+		{Name: "Range", Description: "可选字节范围，满足时返回 206。", Example: "bytes=0-1023"},
+	}
+	details["GET /api/v1/items/{id}/images/{type}"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, path("type", "图片类型，例如 Primary、Backdrop；不区分大小写。"),
+			query("index", "integer", "同类型图片的非负序号；省略返回第一张。"),
+			query("maxWidth", "integer", "目标最大宽度 1–8192；省略或 0 返回原图。"),
+			query("maxHeight", "integer", "目标最大高度 1–8192；省略或 0 返回原图。")},
+		RequestHeaders: imageHeaders,
+		Responses: append(imageResponses[:len(imageResponses):len(imageResponses)],
+			nativeDocError(CodeInvalidParam, "图片序号或缩放尺寸不是整数。"),
+			nativeDocError(CodeOutOfRange, "图片序号或缩放尺寸为负数，或尺寸超过 8192。")),
+	}
+	details["POST /api/v1/items/{id}/images/{type}"] = apiDocDetail{
+		RequestContentType: "image/jpeg",
+		RequestExampleFile: "poster.jpg",
+		Parameters: []apiDocParameter{id, path("type", "图片类型，例如 Primary、Backdrop；不区分大小写。"),
+			query("index", "integer", "同类型图片的非负序号，默认 0。"),
+			body("原始请求体", "binary", "直接发送 JPEG、PNG 或 GIF 文件的原始字节，文件上限 20 MB。", true)},
+		RequestHeaders: []apiDocHeader{{
+			Name: "Content-Type", Required: true, Description: "image/jpeg、image/png 或 image/gif。", Example: "image/jpeg",
+		}},
+		Responses: []apiDocResponse{{
+			Status: 200, ContentType: "application/json", Description: "保存成功，返回图片路径、ETag、宽高和序号。",
+			Example: `{"code":0,"data":{"item_id":"<item-id>","type":"Primary","index":0,"path":"/media/poster.png","etag":"<etag>","width":320,"height":180},"message":"ok"}`,
+		}, nativeDocError(CodeUnsupportedMedia, "Content-Type 不是 JPEG、PNG 或 GIF。"),
+			nativeDocError(CodeInvalidParam, "图片二进制无法解码或图片序号非法。"),
+			nativeDocError(CodeBodyTooLarge, "图片超过 20MB。"),
+			nativeDocError(CodeForbidden, "目标路径不在媒体库根目录内。"),
+			notFound},
+	}
+	details["DELETE /api/v1/items/{id}/images/{type}"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, path("type", "图片类型，例如 Primary、Backdrop；不区分大小写。"),
+			query("index", "integer", "同类型图片的非负序号，默认 0。")},
+		Responses: []apiDocResponse{{
+			Status: 200, ContentType: "application/json", Description: "删除成功，返回条目、类型、序号和路径。",
+			Example: `{"code":0,"data":{"deleted":true,"item_id":"<item-id>","type":"Primary","index":0,"path":"/media/poster.png"},"message":"ok"}`,
+		}, nativeDocError(CodeInvalidParam, "图片序号非法。"),
+			nativeDocError(CodeForbidden, "图片路径不在媒体库根目录内。"),
+			notFound},
+	}
+	setBody("PUT", "/api/v1/items/{id}/metadata", "部分更新条目元数据，写回 sidecar 与 catalog 后返回更新后的条目；未提交字段保持原值。",
+		`{"id":"<item-id>","name":"Example","overview":"简介","production_year":2025,"metadata_status":"complete"}`,
+		`{"overview":"简介","production_year":2025,"genres":["Drama"],"provider_ids":{"tmdb":"1"}}`, true,
+		id,
+		body("name", "string", "标题。", false),
+		body("original_title", "string", "原始标题。", false),
+		body("sort_name", "string", "排序名。", false),
+		body("overview", "string", "简介。", false),
+		body("production_year", "integer", "发行年份 0–9999。", false),
+		body("premiere_date", "string", "首播日期。", false),
+		body("community_rating", "number", "评分 0–10。", false),
+		body("official_rating", "string", "官方分级。", false),
+		body("runtime_ticks", "integer", "片长，100ns 单位，不能为负。", false),
+		body("genres", "string[]", "类型标签；提交空数组表示清空。", false),
+		body("tags", "string[]", "用户标签；提交空数组表示清空。", false),
+		body("studios", "string[]", "工作室；提交空数组表示清空。", false),
+		body("provider_ids", "object", "外部 ID 映射；提交空对象表示清空。", false),
+		body("people", "object[]", "演职人员；每项支持 person_id、name、type、role、sort_order。", false))
+	addErrors("PUT", "/api/v1/items/{id}/metadata", notFound,
+		nativeDocError(CodeOutOfRange, "年份、评分或片长超出范围。"))
+	set("GET", "/api/v1/items/resume", "用户的续播条目，按最近观看排序；条目不存在于当前索引时跳过。",
+		`{"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"user_data":{"user_id":"<user-id>","item_id":"<item-id>","playback_position_ticks":420000000},"progress_pct":42}],"total":1}`,
+		userID, query("library", "string", "媒体库 ID；精确匹配。"),
+		query("type", "string", "Movie、Series 或 Episode；省略表示不限。"),
+		query("limit", "integer", "返回数量 1–200，默认 50。"))
+	addErrors("GET", "/api/v1/items/resume", nativeDocError(CodeInvalidParam, "用户、类型或 limit 非法。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
+	set("GET", "/api/v1/recommendations/attributions", "用户最近的推荐播放归因，按时间倒序。source_item_id 是推荐来源条目，item_id 是被推荐并播放的条目，rank 是该次推荐里的排序位置。",
+		`{"items":[{"recommendation_id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1,"play_session_id":"<session-id>","at":1760000000,"rating":4.5,"user_data":{"user_id":"<user-id>","item_id":"<item-id>"}}],"total":1}`,
+		query("user_id", "string", "用户 ID；省略时使用默认用户。"), query("limit", "integer", "返回数量 1–200，默认 50。"))
+	addErrors("GET", "/api/v1/recommendations/attributions",
+		nativeDocError(CodeInvalidParam, "用户不存在。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
+	set("GET", "/api/v1/recommendations/feedback", "推荐反馈统计。items 是候选接受率（点击/曝光，Laplace 平滑），seeds 是种子点击率。数据来自 /similar 曝光与播放归因，需先重建。",
+		`{"items":[{"item_id":"<item-id>","impressions":12,"clicks":4,"score":0.357}],"seeds":[{"source_item_id":"<seed-id>","impressions":12,"clicks":4,"ctr":0.357}],"generated_at":1760000000}`,
+		query("limit", "integer", "两类各返回数量 1–200，默认 50。"))
+	addErrors("GET", "/api/v1/recommendations/feedback", nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
+	set("POST", "/api/v1/recommendations/feedback/rebuild", "按当前曝光与归因数据重建候选接受率与种子点击率，返回重建后的统计。",
+		`{"items":[{"item_id":"<item-id>","impressions":12,"clicks":4,"score":0.357}],"seeds":[{"source_item_id":"<seed-id>","impressions":12,"clicks":4,"ctr":0.357}],"generated_at":1760000000}`)
+	addErrors("POST", "/api/v1/recommendations/feedback/rebuild", nativeDocError(CodeInternal, "反馈统计重建失败。"))
+	setBody("PUT", "/api/v1/items/{id}/user-data", "部分更新条目的观看数据；未提交字段保持原值。",
+		`{"user_id":"<user-id>","item_id":"<item-id>","playback_position_ticks":420000000,"played":false,"is_favorite":true,"rating":2.5,"play_count":1,"last_played_date":"2026-02-03T04:05:06Z","updated_at":1760000000}`,
+		`{"playback_position_ticks":420000000,"is_favorite":true,"rating":2.5}`, true, id,
+		body("user_id", "string", "用户 ID；省略时使用默认用户。", false),
+		body("playback_position_ticks", "integer", "播放位置，100ns 单位；0 至 7 天。", false),
+		body("played", "boolean", "已看状态。", false),
+		body("is_favorite", "boolean", "收藏状态。", false),
+		body("play_count", "integer", "播放次数 0–1000000。", false),
+		body("last_played_date", "string", "最近观看时间，RFC3339；空字符串清除。", false), personalRating)
+	addErrors("PUT", "/api/v1/items/{id}/user-data", notFound, nativeDocError(CodeInvalidParam, "没有有效的更新字段或字段取值非法。"))
+	setBody("POST", "/api/v1/items/lookup", "按路径、provider IDs 或外部编码批量定位条目；保持查询顺序，未命中项放入 missing。",
+		`{"items":[{"query_type":"path","query":"/media/ABC-123/ABC-123.mkv","item":{"id":"<item-id>","name":"Example","metadata_status":"complete"}}],"missing":[{"query_type":"codes","query":"NOPE"}]}`,
+		`{"paths":["/media/ABC-123/ABC-123.mkv"],"provider_ids":[{"tmdb":"1"}],"codes":["ABC-123"]}`, true,
+		body("paths", "string[]", "精确路径；同时匹配媒体源路径。", false),
+		body("provider_ids", "object[]", "每个对象内所有键值都匹配同一条目。", false),
+		body("codes", "string[]", "不区分大小写匹配任意 provider_id 值，并回退匹配文件名主干。", false))
+	addErrors("POST", "/api/v1/items/lookup",
+		nativeDocError(CodeInvalidParam, "请求为空或字段类型非法。"),
+		nativeDocError(CodeOutOfRange, "查询项超过 200 个或单项超过 1024 字符。"))
+	setBody("POST", "/api/v1/playback/report", "统一处理 start、progress、ping、stop。progress 与 stop 会同步用户播放位置，并按有效进度样本累计观看时长。stop 同时终止关联转码会话。",
+		`{"event":"start","play_session_id":"<session-id>"}`,
+		`{"event":"start","play_session_id":"<session-id>","item_id":"<item-id>","position_ticks":0,"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1}}`,
+		true,
+		body("event", "string", "start、progress、ping 或 stop；start 需要 item_id 与 play_session_id。", true),
+		body("play_session_id", "string", "播放会话 ID；除 start 校验条目外，其余事件都需要已有会话。", true),
+		body("item_id", "string", "条目 ID；start 必填。", false),
+		body("position_ticks", "integer", "播放位置，100ns 单位；0 至 7 天。", false),
+		body("is_paused", "boolean", "是否暂停。", false),
+		body("play_method", "string", "播放方式，例如 DirectPlay、DirectStream、Transcode。", false),
+		body("playlist_item_id", "string", "播放列表项 ID。", false),
+		body("device_id", "string", "设备 ID。", false),
+		body("client", "string", "客户端名称。", false),
+		body("user_id", "string", "用户 ID；省略时使用默认用户。", false),
+		body("recommendation", "object", "从推荐入口播放时，在 start 中原样回传候选的 recommendation 对象。", false))
+	addErrors("POST", "/api/v1/playback/report",
+		nativeDocError(CodeNotFound, "条目或播放会话不存在。"),
+		nativeDocError(CodeInvalidParam, "播放字段或推荐归因对象非法。"),
+		nativeDocError(CodeOutOfRange, "播放位置超出允许范围。"))
+	details["GET /api/v1/people/{id}/images/{type}"] = apiDocDetail{
+		Parameters:     []apiDocParameter{id, path("type", "兼容路由参数；当前只返回人物主图，不按 type 筛选。")},
+		RequestHeaders: imageHeaders, Responses: imageResponses,
+	}
+	setBody("POST", "/api/v1/items/{id}/playback", "按客户端直放支持与分辨率/码率限制协商最优播放方案（direct、remux 或 transcode），返回播放 URL、音字幕轨列表与转码决策。",
+		`{"mode":"remux","url":"/api/v1/items/<item-id>/master.m3u8","play_session_id":"<session-id>","direct_url":"/api/v1/items/<item-id>/stream","hls_url":"/api/v1/items/<item-id>/master.m3u8","container":"mkv","duration_ticks":0,"bitrate":0,"media_source":{},"streams":[],"subtitles":[]}`,
+		`{"video_codecs":["h264","hevc"],"audio_codecs":["aac"],"allow_transcode":true}`, false,
+		id,
+		body("media_source_id", "string", "指定媒体源 ID；省略时选择条目的主媒体源。", false),
+		body("direct_play_containers", "string[]", "客户端支持直放的容器列表。", false),
+		body("allow_transcode", "boolean", "是否允许视频转码，默认 true。", false),
+		body("allow_video_stream_copy", "boolean", "是否允许视频流复制，默认 true。", false),
+		body("allow_audio_stream_copy", "boolean", "是否允许音频流复制，默认 true。", false),
+		body("video_codecs", "string[]", "客户端支持直放的视频编码列表。", false),
+		body("audio_codecs", "string[]", "客户端支持直放的音频编码列表。", false),
+		body("max_width", "integer", "最大允许宽度。", false),
+		body("max_height", "integer", "最大允许高度。", false),
+		body("max_bitrate", "integer", "最大允许码率（bps）。", false),
+		body("audio_stream_index", "integer", "媒体源的绝对音频流序号，-1 或省略使用默认音轨。", false),
+		body("subtitle_stream_index", "integer", "字幕轨序号。", false))
+	addErrors("POST", "/api/v1/items/{id}/playback",
+		nativeDocError(CodeMediaNotFound, "条目或媒体文件不存在。"),
+		nativeDocError(CodeDirectPlayUnsupported, "没有满足客户端限制且策略允许的播放流。"),
+		nativeDocError(CodeTranscoderUnavailable, "转码器不可用。"))
+	details["GET /api/v1/items/{id}/stream"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, query("media_source_id", "string", "媒体源 ID；省略使用主媒体源。")},
+		RequestHeaders: []apiDocHeader{
+			{Name: "Range", Description: "可选字节范围，用于跳转和渐进式下载。", Example: "bytes=0-1023"},
+			{Name: "If-Modified-Since", Description: "按源文件修改时间校验 304 缓存。", Example: "Fri, 02 Jan 2026 03:04:05 GMT"},
+		},
+		Responses: []apiDocResponse{
+			{Status: 200, ContentType: "video/*", Description: "完整视频源文件流（支持 HEAD）。"},
+			{Status: 206, ContentType: "video/*", Description: "部分视频字节（Content-Range）。"},
+			{Status: 304, Description: "源文件未修改，无响应体。"},
+			nativeDocError(CodeMediaNotFound, "媒体条目或源文件不存在。"),
+		},
+	}
+	details["GET /api/v1/items/{id}/master.m3u8"] = apiDocDetail{
+		Parameters: []apiDocParameter{id,
+			query("media_source_id", "string", "媒体源 ID。"),
+			query("play_session_id", "string", "播放会话 ID；省略时自动生成。"),
+			query("video_codec", "string", "目标视频编码（如 h264/hevc）。"),
+			query("audio_codec", "string", "目标音频编码（默认 aac）。"),
+			query("audio_stream_index", "integer", "媒体源的绝对音频流序号，-1 或省略使用默认音轨。"),
+			query("subtitle_stream_index", "integer", "首选 HLS 文本字幕流的绝对序号。"),
+			query("max_width", "integer", "目标最大宽度。"),
+			query("max_height", "integer", "目标最大高度。"),
+			query("segment_length", "integer", "HLS 分片时长（秒）。"),
+			query("allow_video_stream_copy", "boolean", "为 false 时强制重编码视频。"),
+		},
+		Responses: []apiDocResponse{
+			{Status: 200, ContentType: "application/vnd.apple.mpegurl", Description: "HLS Master M3U8 列表。", Example: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\n/api/v1/items/<id>/hls/<sessionId>/main.m3u8"},
+			nativeDocError(CodeMediaNotFound, "媒体条目或源文件不存在。"),
+			nativeDocError(CodeInvalidParam, "音频流序号非法或未指向可选音轨。"),
+			nativeDocError(CodeTranscodeQuota, "并发配额已满或硬件/编码策略不允许。"),
+			nativeDocError(CodeTranscoderUnavailable, "系统未检测到可用 ffmpeg。"),
+		},
+	}
+	details["GET /api/v1/items/{id}/hls/{sessionId}/{file}"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, path("sessionId", "HLS 转码会话 ID。"), path("file", "main.m3u8 或 seg_XXXXX.ts。")},
+		Responses: []apiDocResponse{
+			{Status: 200, ContentType: "application/vnd.apple.mpegurl", Description: "main.m3u8 播放列表或 video/mp2t 切片字节。"},
+			nativeDocError(CodeInvalidParam, "文件名非法。"),
+			nativeDocError(CodeTranscodeNotFound, "转码会话不存在或已过期。"),
+		},
+	}
+	set("GET", "/api/v1/playback/cache", "查看活动或闲置转码/字幕缓存、条目缩略图及预览缓存的总字节数。",
+		`{"transcode_bytes":123456,"thumbnail_bytes":1234,"trickplay_bytes":5678}`)
+	set("DELETE", "/api/v1/playback/cache", "清理闲置转码/字幕缓存、条目缩略图和预览缓存，返回剩余字节数。活动转码会话继续运行。",
+		`{"transcode_bytes":123456,"thumbnail_bytes":0,"trickplay_bytes":0}`)
+	details["GET /api/v1/items/{id}/trickplay"] = apiDocDetail{
+		Parameters: []apiDocParameter{id},
+		Responses: []apiDocResponse{
+			{Status: 200, ContentType: "text/vtt", Description: "预览时间轴，含相对 JPEG 地址和每帧 xywh 坐标。"},
+			notFound, nativeDocError(CodeInternal, "没有可用的预览缓存，且本次抽帧未完成。"),
+		},
+	}
+	details["GET /api/v1/items/{id}/trickplay/{file}"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, path("file", "从当前 WebVTT 读取的 JPEG 文件名。")},
+		Responses: []apiDocResponse{
+			{Status: 200, ContentType: "image/jpeg", Description: "与当前时间轴对应的 JPEG 图集。"},
+			{Status: 304, Description: "图集 ETag 命中。"}, notFound,
+		},
+	}
+	details["GET /api/v1/items/{id}/subtitles/{index}"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, path("index", "字幕流绝对序号。支持 .vtt（默认）、.m3u8（文本字幕的 HLS 列表）或 .sup（PGS）。"), query("media_source_id", "string", "媒体源 ID；MediaSourceId 为兼容别名。")},
+		Responses: []apiDocResponse{
+			{Status: 200, ContentType: "text/vtt、application/vnd.apple.mpegurl 或 application/octet-stream", Description: "WebVTT 字幕正文、文本字幕 HLS 列表或 PGS SUP。"},
+			nativeDocError(CodeSubtitleNotFound, "指定序号的字幕不存在，或轨道与请求的输出格式不匹配。"),
+			nativeDocError(CodeSubtitleFailed, "字幕提取或转换失败。"),
+			nativeDocError(CodeTranscodeQuota, "字幕提取任务达到并发上限。"),
+			nativeDocError(CodeTranscoderUnavailable, "内嵌字幕提取依赖 FFmpeg。"),
+			nativeDocError(CodeInvalidParam, "字幕序号非法。"),
+		},
+	}
+	set("GET", "/api/v1/playback/status", "查看本机 FFmpeg 可用性、硬件加速后端（qsv/vaapi/software）、编码器列表、并发配额与活动转码会话。",
+		`{"capabilities":{"available":true,"device_ready":false,"preferred_backend":"software","encoders":["libx264","aac"]},"active":[],"active_sessions":0}`)
+	set("GET", "/api/v1/playback/statistics", "按影片和演员汇总播放区间的观看时长。user_id 省略时统计所有用户，limit 为 1–200、默认 20。",
+		`{"user_id":"<user-id>","movies":[{"id":"<item-id>","name":"Example","watched_milliseconds":12000}],"actors":[{"id":"<person-id>","name":"Alice","watched_milliseconds":12000}]}`,
+		query("user_id", "string", "用户 ID；省略时统计所有用户。UserId 是兼容别名。"),
+		query("limit", "integer", "返回数量 1–200，默认 20。"))
+	addErrors("GET", "/api/v1/playback/statistics", nativeDocError(CodeInvalidParam, "limit 不是整数。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
+	set("GET", "/api/v1/playback/intervals", "返回播放区间明细，按开始时间倒序。user_id 与 item_id 可选过滤，limit 为 1–200、默认 50，offset 默认 0。",
+		`{"items":[{"id":1,"user_id":"<user-id>","item_id":"<item-id>","play_session_id":"<session-id>","started_at_ms":1760000000000,"ended_at_ms":1760000002000,"start_position_ticks":0,"end_position_ticks":20000000,"watched_milliseconds":2000,"client":"Jellyfin","device_id":"device-1","play_method":"DirectPlay","source":"report"}],"total":1,"limit":50,"offset":0,"user_id":"<user-id>","item_id":""}`,
+		query("user_id", "string", "用户 ID；省略时不过滤用户。UserId 是兼容别名。"),
+		query("item_id", "string", "按条目过滤；省略表示不过滤。"),
+		query("limit", "integer", "返回数量 1–200，默认 50。"), query("offset", "integer", "起始偏移，默认 0。"))
+	addErrors("GET", "/api/v1/playback/intervals", nativeDocError(CodeInvalidParam, "limit 或 offset 不是整数。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–200，或 offset 为负数。"))
+	set("DELETE", "/api/v1/playback/transcodes/{sessionId}", "立即停止指定转码会话并清理临时切片目录。",
+		`{"stopped":true,"play_session_id":"<session-id>"}`, path("sessionId", "活动转码会话 ID。"))
+	addErrors("DELETE", "/api/v1/playback/transcodes/{sessionId}", nativeDocError(CodeTranscodeNotFound, "转码会话不存在或已结束。"))
+	set("GET", "/api/v1/analysis/status", "分析库启用状态和特征版本；启用时另含 queued、pending、total、ok、failed、last_analyzed_at。",
+		`{"enabled":false,"feature_version":1}`)
+	set("POST", "/api/v1/analysis/backfill", "返回本次成功持久化入队数量；并不代表 FFmpeg 分析已完成。", `{"queued":0}`)
+	addErrors("POST", "/api/v1/analysis/backfill", nativeDocError(CodeConflict, "分析库或媒体索引不可用。"))
+	set("GET", "/api/v1/people", "人物列表；有下一页时返回 next_cursor，总数非零时返回 total。",
+		`{"items":[]}`, query("q", "string", "按人物名称搜索。"),
+		query("library", "string", "媒体库 ID，多个值以逗号分隔。"), limit, cursor)
+	addErrors("GET", "/api/v1/people", nativeDocError(CodeInvalidParam, "limit 不是整数。"), nativeDocError(CodeInvalidCursor, "分页游标无效。"))
+	set("GET", "/api/v1/people/{id}", "人物 ID、姓名、可选简介与出生日期等资料。", `{"id":"<person-id>","name":"Example","updated_at":1760000000}`, id)
+	addErrors("GET", "/api/v1/people/{id}", notFound)
+	set("GET", "/api/v1/people/{id}/items", "人物资料及其参演的条目。", `{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[]}`,
+		id, query("limit", "integer", "返回数量，默认 200。"))
+	addErrors("GET", "/api/v1/people/{id}/items", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+	set("GET", "/api/v1/people/{id}/related", "人物资料、作品、合作演员及相似人物；co_actors 含 person 和共同作品数 count。",
+		`{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[],"co_actors":[],"similar_people":[]}`, id, relationLimit)
+	addErrors("GET", "/api/v1/people/{id}/related", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+	for _, dimension := range []string{"genres", "tags", "studios", "years"} {
+		set("GET", "/api/v1/"+dimension, "聚合值及条目数，按数量降序排列。", `{"items":[{"value":"Example","count":1}]}`)
+	}
+	set("GET", "/api/v1/changes", "按更新时间升序返回更新时间严格大于 since 的条目。",
+		`{"items":[]}`, query("since", "integer", "Unix 秒；省略或 0 返回全部当前条目。"))
+	addErrors("GET", "/api/v1/changes", nativeDocError(CodeInvalidParam, "since 不是整数。"))
+	set("GET", "/api/v1/incomplete", "元数据不完整条目，按缺失字段数量降序排列。",
+		`{"items":[]}`, query("limit", "integer", "返回数量，默认 50。"))
+	addErrors("GET", "/api/v1/incomplete", nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+	details["GET /api/v1/openapi.json"] = apiDocDetail{Responses: []apiDocResponse{{
+		Status: 200, ContentType: "application/json",
+		Description: "OpenAPI 3.1 JSON，包含服务信息及原生和兼容接口的 paths；不使用原生响应信封。",
+		Example:     `{"openapi":"3.1.0","info":{"title":"vfast API","version":"0.1.0-dev"},"servers":[{"url":"/"}],"paths":{},"x-vfast-jellyfin-version":"10.11.0"}`,
+	}}}
+	set("GET", "/api/v1/api-docs", "返回生成时间、接口版本和所有 routes；每个路由包含请求、参数及响应说明。",
+		`{"generated_at":"2026-01-02T03:04:05Z","jellyfin_version":"10.11.0","native_prefix":"/api/v1","compatibility_root":"/","routes":[]}`)
+	return details
+}

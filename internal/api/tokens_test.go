@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,7 @@ func TestTokenManagement(t *testing.T) {
 		{http.MethodGet, "/api/v1/tokens", "", "", "", http.StatusUnauthorized, CodeUnauthorized},
 		{http.MethodGet, "/api/v1/tokens?api_key=admin-token", "", "", "", http.StatusUnauthorized, CodeUnauthorized},
 		{http.MethodGet, "/api/v1/tokens", "read-token", "", "", http.StatusForbidden, CodeForbidden},
+		{http.MethodGet, "/api/v1/tokens/missing/secret", "read-token", "", "", http.StatusForbidden, CodeForbidden},
 		{http.MethodPost, "/api/v1/tokens", "read-token", "application/json", `{}`, http.StatusForbidden, CodeForbidden},
 		{http.MethodDelete, "/api/v1/tokens/missing", "read-token", "", "", http.StatusForbidden, CodeForbidden},
 		{http.MethodPost, "/api/v1/tokens", "admin-token", "text/plain", `{}`, http.StatusUnsupportedMediaType, CodeUnsupportedMedia},
@@ -97,8 +99,26 @@ func TestTokenManagement(t *testing.T) {
 	if err := json.Unmarshal(body.Data, &list); err != nil || len(list.Items) != 2 {
 		t.Fatalf("list tokens payload = %+v, %v", list, err)
 	}
+	if len(list.Items) != 2 || !list.Items[0].CanCopy || !list.Items[1].CanCopy {
+		t.Fatalf("token list copyable metadata: %s", body.Data)
+	}
 	if strings.Contains(string(body.Data), read.Token) || strings.Contains(string(body.Data), admin.Token) {
-		t.Fatalf("token list leaked a secret: %s", body.Data)
+		t.Fatalf("token list leaked plaintext: %s", body.Data)
+	}
+
+	status, body = doRawRequest(t, http.MethodGet, base+"/api/v1/tokens/"+read.Item.ID+"/secret", "admin-token", "", nil)
+	if status != http.StatusOK || body.Code != CodeOK {
+		t.Fatalf("read token secret = %d/%d %s", status, body.Code, body.Data)
+	}
+	var secret struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body.Data, &secret); err != nil || secret.Token != read.Token {
+		t.Fatalf("read token secret payload = %+v, %v", secret, err)
+	}
+	status, body = doRawRequest(t, http.MethodGet, base+"/api/v1/tokens/missing/secret", "admin-token", "", nil)
+	if status != http.StatusNotFound || body.Code != CodeNotFound {
+		t.Fatalf("missing token secret = %d/%d", status, body.Code)
 	}
 
 	status, body = doRawRequest(t, http.MethodDelete, base+"/api/v1/tokens/missing", "admin-token", "", nil)
@@ -112,6 +132,10 @@ func TestTokenManagement(t *testing.T) {
 	status, body = doRawRequest(t, http.MethodGet, base+"/api/v1/items", read.Token, "", nil)
 	if status != http.StatusUnauthorized || body.Code != CodeInvalidToken {
 		t.Fatalf("revoked token authentication = %d/%d", status, body.Code)
+	}
+	status, body = doRawRequest(t, http.MethodGet, base+"/api/v1/tokens/"+read.Item.ID+"/secret", "admin-token", "", nil)
+	if status != http.StatusConflict || body.Code != CodeConflict {
+		t.Fatalf("revoked token secret = %d/%d", status, body.Code)
 	}
 	status, body = doRawRequest(t, http.MethodDelete, base+"/api/v1/tokens/"+read.Item.ID, "admin-token", "", nil)
 	if status != http.StatusOK || body.Code != CodeOK {
@@ -132,6 +156,7 @@ func TestTokenManagementUnavailableStore(t *testing.T) {
 		method, path, body string
 	}{
 		{http.MethodGet, "/api/v1/tokens", ""},
+		{http.MethodGet, "/api/v1/tokens/id/secret", ""},
 		{http.MethodPost, "/api/v1/tokens", `{}`},
 		{http.MethodDelete, "/api/v1/tokens/id", ""},
 	} {
@@ -139,6 +164,32 @@ func TestTokenManagementUnavailableStore(t *testing.T) {
 			"admin-token", "application/json", strings.NewReader(check.body))
 		if status != http.StatusInternalServerError || body.Code != CodeInternal {
 			t.Fatalf("%s %s = %d/%d", check.method, check.path, status, body.Code)
+		}
+	}
+}
+
+func TestTokenStoreQueryFailures(t *testing.T) {
+	env := newTestEnv(t)
+	issued, err := env.srv.tokens.Create(context.Background(), "closed", tokenstore.RoleRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.tokens.Close(); err != nil {
+		t.Fatal(err)
+	}
+	base := env.server.URL
+	for _, check := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/api/v1/tokens", ""},
+		{http.MethodGet, "/api/v1/tokens/" + issued.Token.ID + "/secret", ""},
+		{http.MethodPost, "/api/v1/tokens", `{"name":"x","role":"read"}`},
+		{http.MethodDelete, "/api/v1/tokens/" + issued.Token.ID, ""},
+	} {
+		status, raw := doRawRequest(t, check.method, base+check.path, "admin-token",
+			"application/json", strings.NewReader(check.body))
+		if status != http.StatusInternalServerError || raw.Code != CodeInternal {
+			t.Fatalf("%s %s = %d/%d", check.method, check.path, status, raw.Code)
 		}
 	}
 }

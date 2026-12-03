@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -79,7 +80,14 @@ func fullItem(id string) model.Item {
 			{Type: model.ImageBackdrop, Index: 0, Path: "/img/fanart.jpg", SizeBytes: 11, MtimeNS: 21, ETag: "e2", Source: "folder"},
 		},
 		Sources: []model.MediaSource{
-			{ID: "s1", ItemID: id, Name: "Name", Container: "mkv", Size: 123, Path: "/volume1/media/a.mkv"},
+			{
+				ID: "s1", ItemID: id, Name: "Name", Container: "mkv", Size: 123, Bitrate: 4500000, Path: "/volume1/media/a.mkv",
+				Streams: []model.MediaStream{
+					{ItemID: id, SourceID: "s1", Index: 0, Type: "Video", Codec: "h264", Width: 1920, Height: 1080, AverageFrameRate: 23.976, RealFrameRate: 24, DisplayTitle: "1080p H264", IsDefault: true},
+					{ItemID: id, SourceID: "s1", Index: 1, Type: "Audio", Codec: "aac", Language: "jpn", Channels: 2, DisplayTitle: "Japanese AAC 2ch", IsDefault: true},
+					{ItemID: id, SourceID: "s1", Index: 2, Type: "Subtitle", Codec: "srt", Language: "chi", ExternalPath: "/volume1/media/a.chi.srt", IsExternal: true, DisplayTitle: "CHI · SRT"},
+				},
+			},
 		},
 	}
 }
@@ -134,6 +142,10 @@ func TestUpsertAndLoadSnapshot(t *testing.T) {
 	}
 	if len(got.People) != 2 || got.People[0].Name == "" || len(got.Images) != 2 || len(got.Sources) != 1 {
 		t.Fatalf("relations roundtrip = %+v / %+v / %+v", got.People, got.Images, got.Sources)
+	}
+	if got.Sources[0].Bitrate != 4500000 || len(got.Sources[0].Streams) != 3 ||
+		got.Sources[0].Streams[0].Width != 1920 || !got.Sources[0].Streams[2].IsExternal {
+		t.Fatalf("media streams roundtrip = %+v", got.Sources[0])
 	}
 
 	state, err := store.LibraryState(ctx, "lib")
@@ -414,6 +426,7 @@ func TestSchemaFailureBranches(t *testing.T) {
 		{"attach people", "item_people", func(s *Store) error { _, err := s.LoadSnapshot(ctx); return err }},
 		{"attach images", "images", func(s *Store) error { _, err := s.LoadSnapshot(ctx); return err }},
 		{"attach sources", "media_sources", func(s *Store) error { _, err := s.LoadSnapshot(ctx); return err }},
+		{"attach streams", "media_streams", func(s *Store) error { _, err := s.LoadSnapshot(ctx); return err }},
 		{"upsert genre", "item_genres", func(s *Store) error { return s.UpsertItems(ctx, []model.Item{fullItem("x")}) }},
 		{"upsert tag", "item_tags", func(s *Store) error { return s.UpsertItems(ctx, []model.Item{fullItem("x")}) }},
 		{"upsert studio", "item_studios", func(s *Store) error { return s.UpsertItems(ctx, []model.Item{fullItem("x")}) }},
@@ -421,12 +434,14 @@ func TestSchemaFailureBranches(t *testing.T) {
 		{"upsert people relation", "item_people", func(s *Store) error { return s.UpsertItems(ctx, []model.Item{fullItem("x")}) }},
 		{"upsert image", "images", func(s *Store) error { return s.UpsertItems(ctx, []model.Item{fullItem("x")}) }},
 		{"upsert source", "media_sources", func(s *Store) error { return s.UpsertItems(ctx, []model.Item{fullItem("x")}) }},
+		{"upsert stream", "media_streams", func(s *Store) error { return s.UpsertItems(ctx, []model.Item{fullItem("x")}) }},
 		{"delete relations", "item_genres", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
 		{"delete tags", "item_tags", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
 		{"delete studios", "item_studios", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
 		{"delete people", "item_people", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
 		{"delete images", "images", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
 		{"delete sources", "media_sources", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
+		{"delete streams", "media_streams", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
 		{"delete item", "items", func(s *Store) error { return s.DeleteItems(ctx, []string{"x"}) }},
 		{"record scan", "scan_runs", func(s *Store) error {
 			return s.RecordScanRun(ctx, "lib", time.Now(), time.Now(), ScanStats{})
@@ -443,5 +458,151 @@ func TestSchemaFailureBranches(t *testing.T) {
 				t.Fatalf("%s should fail after dropping %s", tc.name, tc.drop)
 			}
 		})
+	}
+}
+
+func TestMigrateAddsMissingMediaSourceBitrateColumn(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "legacy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.DB().Exec(`CREATE TABLE media_sources (id TEXT PRIMARY KEY, item_id TEXT NOT NULL, name TEXT, container TEXT, size INTEGER, path TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO media_sources(id, item_id, bitrate) VALUES('s1','i1',999)`); err != nil {
+		t.Fatalf("bitrate column missing after migration: %v", err)
+	}
+	if err := store.ensureColumn(context.Background(), "missing_table", "col", "TEXT"); err == nil {
+		t.Fatal("ensureColumn on missing table should fail")
+	}
+	if err := store.ensureColumn(context.Background(), "media_sources", "bad col", "INVALID("); err == nil {
+		t.Fatal("ensureColumn with invalid column spec should fail")
+	}
+	if err := store.ensureColumn(context.Background(), "media_sources", "bitrate", "INTEGER"); err != nil {
+		t.Fatalf("idempotent ensureColumn failed: %v", err)
+	}
+	if _, err := store.DB().Exec(`DROP TABLE media_sources`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ensureColumn(context.Background(), "media_sources", "bitrate", "INTEGER"); err == nil {
+		t.Fatal("ensureColumn on closed db should fail")
+	}
+
+	corrupt := newStore(t)
+	if err := corrupt.UpsertItems(context.Background(), []model.Item{fullItem("i1")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := corrupt.DB().Exec(`DROP TABLE media_streams; CREATE TABLE media_streams (item_id TEXT, source_id TEXT, stream_index TEXT, stream_type TEXT, codec TEXT, language TEXT, display_title TEXT, width INT, height INT, channels INT, bitrate INT, avg_frame_rate REAL, real_frame_rate REAL, external_path TEXT, is_external INT, is_default INT); INSERT INTO media_streams(item_id, source_id, stream_index, stream_type, width, height, channels, bitrate, avg_frame_rate, real_frame_rate, is_external, is_default) VALUES('i1','s1','bad','Video',0,0,0,0,0,0,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := corrupt.LoadSnapshot(context.Background()); err == nil {
+		t.Fatal("LoadSnapshot with corrupted media_streams row should fail")
+	}
+}
+
+func TestMigrateDropsLegacyUniquePeopleNameIndexAndAllowsHomonyms(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "legacy-people.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.DB().Exec(`
+CREATE TABLE people (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  original_name TEXT,
+  overview TEXT,
+  birth_date TEXT,
+  gender TEXT,
+  folder TEXT,
+  image_path TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_people_name ON people(name);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first := fullItem("homonym-1")
+	first.People = []model.ItemPerson{{PersonID: "p-hom-1", Name: "Same Name", Type: model.RoleActor}}
+	second := fullItem("homonym-2")
+	second.Path = "/media/homonym-2/homonym-2.mkv"
+	second.Sources[0].ID = "src-homonym-2"
+	second.Sources[0].ItemID = "homonym-2"
+	second.Sources[0].Streams[0].ItemID = "homonym-2"
+	second.Sources[0].Streams[0].SourceID = "src-homonym-2"
+	second.People = []model.ItemPerson{{PersonID: "p-hom-2", Name: "Same Name", Type: model.RoleActor}}
+	if err := store.UpsertItems(context.Background(), []model.Item{first, second}); err != nil {
+		t.Fatalf("homonym people upsert failed: %v", err)
+	}
+	snap, err := store.LoadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.People) != 2 {
+		t.Fatalf("people = %d, want 2 homonyms", len(snap.People))
+	}
+
+	// Update existing item (re-uses prepared statements cleanly) and verify closed store fails cleanly.
+	first.Name = "Homonym Updated"
+	if err := store.UpsertItems(context.Background(), []model.Item{first}); err != nil {
+		t.Fatalf("update existing item failed: %v", err)
+	}
+	if err := store.DeleteItems(context.Background(), nil); err != nil {
+		t.Fatalf("empty DeleteItems should be no-op: %v", err)
+	}
+
+	droppedStore := newStore(t)
+	if _, err := droppedStore.DB().Exec(`DROP TABLE item_genres`); err != nil {
+		t.Fatal(err)
+	}
+	if err := droppedStore.UpsertItems(context.Background(), []model.Item{fullItem("i-drop")}); err == nil {
+		t.Fatal("UpsertItems with dropped child table should fail cleanly")
+	}
+	if err := droppedStore.DeleteItems(context.Background(), []string{"i-drop"}); err == nil {
+		t.Fatal("DeleteItems with dropped child table should fail cleanly")
+	}
+	trigStore := newStore(t)
+	if _, err := trigStore.DB().Exec(`CREATE TRIGGER deny_genre BEFORE INSERT ON item_genres BEGIN SELECT RAISE(ABORT, 'denied'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := trigStore.UpsertItems(context.Background(), []model.Item{fullItem("i-trig")}); err == nil {
+		t.Fatal("UpsertItems trigger abort on item_genres should fail")
+	}
+
+	_ = store.Close()
+	if err := store.UpsertItems(context.Background(), []model.Item{first}); err == nil {
+		t.Fatal("UpsertItems on closed store should fail")
+	}
+	if err := store.DeleteItems(context.Background(), []string{first.ID}); err == nil {
+		t.Fatal("DeleteItems on closed store should fail")
+	}
+	if _, err := store.DeleteLibrary(context.Background(), "lib"); err == nil {
+		t.Fatal("DeleteLibrary on closed store should fail")
+	}
+	if err := store.RecordScanRun(context.Background(), "lib", time.Time{}, time.Time{}, ScanStats{}); err == nil {
+		t.Fatal("RecordScanRun on closed store should fail")
+	}
+	if _, err := store.LibraryState(context.Background(), "lib"); err == nil {
+		t.Fatal("LibraryState on closed store should fail")
+	}
+	if _, err := store.LoadSnapshot(context.Background()); err == nil {
+		t.Fatal("LoadSnapshot on closed store should fail")
+	}
+	if _, err := Open(t.TempDir()); err == nil {
+		t.Fatal("Open on directory should fail")
+	}
+	filePath := filepath.Join(t.TempDir(), "blocker")
+	_ = os.WriteFile(filePath, []byte("x"), 0o600)
+	if _, err := Open(filepath.Join(filePath, "catalog.db")); err == nil {
+		t.Fatal("Open beneath file should fail")
 	}
 }

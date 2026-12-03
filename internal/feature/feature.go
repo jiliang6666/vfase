@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os/exec"
@@ -19,6 +20,8 @@ import (
 
 // Version 是当前特征算法版本。算法变化时必须递增。
 const Version = 1
+
+var errNoFrame = errors.New("ffmpeg 未返回帧")
 
 // Options 控制抽帧和音频采样。
 type Options struct {
@@ -156,6 +159,10 @@ func NewExtractor(opts Options) *Extractor {
 
 // Extract 提取一部片的特征。ItemID、Fingerprint 和 Status 由调用方补齐。
 func (e *Extractor) Extract(ctx context.Context, path string) (Feature, error) {
+	return e.extract(ctx, path, nil)
+}
+
+func (e *Extractor) extract(ctx context.Context, path string, onFrames func(int64, []int64, []rgbFrame)) (Feature, error) {
 	if strings.TrimSpace(path) == "" {
 		return Feature{}, fmt.Errorf("视频路径为空")
 	}
@@ -168,17 +175,16 @@ func (e *Extractor) Extract(ctx context.Context, path string) (Feature, error) {
 	}
 
 	times := sampleTimes(info.DurationMS, e.opts.Frames)
-	frames := make([]rgbFrame, 0, len(times))
-	for _, timestamp := range times {
-		frame, err := e.frameAt(ctx, path, timestamp)
-		if err != nil {
-			return Feature{}, fmt.Errorf("抽帧 %.3fs 失败: %w", float64(timestamp)/1000, err)
-		}
-		frames = append(frames, frame)
+	frames, err := e.readFrames(ctx, path, times)
+	if err != nil {
+		return Feature{}, err
 	}
 	visual, hashes, diffs := aggregateFrames(frames)
 	if len(visual) == 0 {
 		return Feature{}, fmt.Errorf("没有可用采样帧: %s", path)
+	}
+	if onFrames != nil {
+		onFrames(info.DurationMS, times, frames)
 	}
 
 	audioTimes := sampleTimes(info.DurationMS, 4)
@@ -197,6 +203,18 @@ func (e *Extractor) Extract(ctx context.Context, path string) (Feature, error) {
 	}, nil
 }
 
+func (e *Extractor) readFrames(ctx context.Context, path string, times []int64) ([]rgbFrame, error) {
+	frames := make([]rgbFrame, 0, len(times))
+	for _, timestamp := range times {
+		frame, err := e.frameAt(ctx, path, timestamp)
+		if err != nil {
+			return nil, fmt.Errorf("抽帧 %.3fs 失败: %w", float64(timestamp)/1000, err)
+		}
+		frames = append(frames, frame)
+	}
+	return frames, nil
+}
+
 type mediaInfo struct {
 	DurationMS int64
 	KeyframeMS []int64
@@ -204,29 +222,11 @@ type mediaInfo struct {
 
 // probe 读取视频时长，并尽力获取关键帧时间点；关键帧失败不影响时长结果。
 func (e *Extractor) probe(ctx context.Context, path string) (mediaInfo, error) {
-	durationOutput, err := e.run(ctx, e.opts.FFprobe,
-		"-v", "error",
-		"-show_entries", "format=duration",
-		"-of", "json",
-		path,
-	)
+	duration, err := e.probeDuration(ctx, path)
 	if err != nil {
-		return mediaInfo{}, fmt.Errorf("ffprobe 时长失败: %w", err)
+		return mediaInfo{}, err
 	}
-	var payload struct {
-		Format struct {
-			Duration string `json:"duration"`
-		} `json:"format"`
-	}
-	if err := json.Unmarshal(durationOutput, &payload); err != nil {
-		return mediaInfo{}, fmt.Errorf("解析 ffprobe 时长失败: %w", err)
-	}
-	seconds, err := strconv.ParseFloat(strings.TrimSpace(payload.Format.Duration), 64)
-	if err != nil || seconds <= 0 {
-		return mediaInfo{}, fmt.Errorf("无效视频时长 %q", payload.Format.Duration)
-	}
-	info := mediaInfo{DurationMS: int64(math.Round(seconds * 1000))}
-
+	info := mediaInfo{DurationMS: duration}
 	keyframeOutput, err := e.run(ctx, e.opts.FFprobe,
 		"-v", "error",
 		"-select_streams", "v:0",
@@ -239,6 +239,31 @@ func (e *Extractor) probe(ctx context.Context, path string) (mediaInfo, error) {
 		info.KeyframeMS = parseKeyframeTimes(keyframeOutput)
 	}
 	return info, nil
+}
+
+func (e *Extractor) probeDuration(ctx context.Context, path string) (int64, error) {
+	durationOutput, err := e.run(ctx, e.opts.FFprobe,
+		"-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "json",
+		path,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe 时长失败: %w", err)
+	}
+	var payload struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(durationOutput, &payload); err != nil {
+		return 0, fmt.Errorf("解析 ffprobe 时长失败: %w", err)
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(payload.Format.Duration), 64)
+	if err != nil || math.IsNaN(seconds) || seconds <= 0 || seconds >= float64(math.MaxInt64/1000/64) {
+		return 0, fmt.Errorf("无效视频时长 %q", payload.Format.Duration)
+	}
+	return int64(math.Round(seconds * 1000)), nil
 }
 
 // parseKeyframeTimes 解析 ffprobe CSV 输出，过滤非法行并转为毫秒升序。
@@ -328,6 +353,9 @@ func (e *Extractor) frameAt(ctx context.Context, path string, timestampMS int64)
 		return rgbFrame{}, err
 	}
 	need := e.opts.Width * e.opts.Height * 3
+	if len(output) == 0 {
+		return rgbFrame{}, errNoFrame
+	}
 	if len(output) < need {
 		return rgbFrame{}, fmt.Errorf("ffmpeg 返回帧字节不足: %d < %d", len(output), need)
 	}

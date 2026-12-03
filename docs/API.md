@@ -230,6 +230,7 @@
 | 1806 | 备份失败 | 备份任务出错 | 500 |
 | 1807 | 备份目标不可写 | 目标目录不存在或无权限 | 500 |
 | 1808 | 校验失败 | 备份产出后校验未通过 | 500 |
+| 1810 | 读取 Jellyfin 历史失败 | 外部服务不可达、认证失败或返回数据无效 | 502 |
 
 ---
 
@@ -274,14 +275,18 @@ Jellyfin 兼容根路径额外接受 `X-Emby-Token`，并接受
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | GET | `/api/v1/tokens` | admin Bearer | 列出已签发令牌（不含明文和哈希） |
-| POST | `/api/v1/tokens` | admin Bearer | 生成 256 位随机令牌，明文仅返回一次 |
+| POST | `/api/v1/tokens` | admin Bearer | 生成 256 位随机令牌并返回完整明文 |
+| GET | `/api/v1/tokens/{id}/secret` | admin Bearer | 按需读取有效令牌的完整明文，用于管理页复制 |
 | DELETE | `/api/v1/tokens/{id}` | admin Bearer | 立即吊销；重复调用幂等 |
 | DELETE | `/api/v1/library-settings/{id}` | write 或 admin Bearer | 删除媒体库及派生索引，保留磁盘文件 |
-| GET | `/api/v1/api-docs` | read | 返回管理页与兼容路由共用的接口清单 |
+| GET | `/api/v1/api-docs` | read | 返回原生与兼容接口的 HTTP 方法、请求头、参数、媒体类型、响应状态码和示例 |
 | GET | `/api/v1/openapi.json` | read | OpenAPI 3.1 文档 |
 
-`config.json` 中的预设令牌是引导凭据，不进入管理列表。当前签发的令牌没有有效期，
-`1102` 保留给未来的过期策略。
+签发令牌没有有效期，可长期使用；完整明文使用本地 `0600` 密钥加密后保存在
+`users.db`，列表只返回 `can_copy` 和掩码前缀。只有仍有效的新令牌能通过
+`GET /api/v1/tokens/{id}/secret` 再次复制；已吊销令牌返回 `1202`，旧版本仅保存哈希的
+令牌无法恢复明文，返回 `1202` 并提示重新签发。`config.json` 中的预设令牌是引导凭据，
+不进入管理列表。`1102` 保留给未来的过期策略。
 
 ---
 
@@ -309,6 +314,8 @@ Jellyfin 兼容根路径额外接受 `X-Emby-Token`，并接受
 `GET /api/v1/items/{id}/similar?limit=20` 返回按内容优先排序的相似条目。
 `limit` 默认 20，最大 200；非法值返回 `1001`，条目不存在返回 `1200`。
 
+可传 `library_id` 指定一个候选媒体库，例如 `GET /api/v1/items/{id}/similar?library_id=movies&limit=20`。服务端仅在该库内选取和排序候选，原条目可以来自其他库。省略 `library_id` 或传空值时搜索整个索引。媒体库不存在时返回 HTTP 404 和错误码 `1700`。指定库没有候选时，`data.items` 为 `[]`。
+
 ```json
 {
   "code": 0,
@@ -317,6 +324,12 @@ Jellyfin 兼容根路径额外接受 `X-Emby-Token`，并接受
     "items": [
       {
         "item": { "id": "..." },
+        "recommendation": {
+          "id": "<recommendation-id>",
+          "source_item_id": "<seed-id>",
+          "item_id": "<item-id>",
+          "rank": 1
+        },
         "score": 0.82,
         "visual_score": 0.94,
         "rhythm_score": 0.71,
@@ -335,6 +348,8 @@ Jellyfin 兼容根路径额外接受 `X-Emby-Token`，并接受
 
 分数是候选集内各通道百分位加权后的结果，不应跨不同查询直接比较。
 `duplicate=true` 表示采样帧 pHash 命中近重复，优先排在普通相似之前。
+
+从推荐入口开始播放时，把所选候选的 `recommendation` 原样加入 `POST /api/v1/playback/report` 的 `start` 请求。服务端随首次播放事件记录推荐来源和排序位置。同一次推荐响应中的候选共用 `recommendation.id`。
 
 `GET /api/v1/analysis/status` 返回分析库状态：
 
@@ -361,4 +376,48 @@ Jellyfin 兼容根路径额外接受 `X-Emby-Token`，并接受
 |---|---|---|
 | `analysis.finished` | `{ item_id }` | 单条视频特征写入成功 |
 | `analysis.failed` | `{ item_id, error }` | 单条视频特征提取失败 |
+
+---
+
+## 15. 个人评分与推荐归因
+
+个人评分按用户保存，值为 `1`、`1.5` 至 `5` 的半星档位：
+
+```http
+PUT /api/v1/items/{id}/user-data
+{"rating": 4.5}
+```
+
+`PUT /api/v1/movies/{id}` 接受同样的 `rating` 字段。传 `null` 清除评分，省略时保留原值。评分与 `is_favorite` 相互独立；影片自身的元数据评分仍读 `community_rating`。`GET /api/v1/movies` 在 `user_data.rating` 返回已评分值，未评分时省略该字段。
+
+推荐归因：`GET /api/v1/items/{id}/similar` 的每个候选带一个 `recommendation` 对象（`id`、`source_item_id`、`item_id`、`rank`）。客户端从推荐入口播放时，把所选候选的 `recommendation` 原样放进播放 `start` 上报：
+
+```json
+{
+  "event": "start",
+  "play_session_id": "...",
+  "item_id": "<被推荐的条目>",
+  "recommendation": {
+    "id": "<recommendation-id>",
+    "source_item_id": "<种子条目>",
+    "item_id": "<被推荐的条目>",
+    "rank": 1
+  }
+}
+```
+
+`recommendation.item_id` 必须与本次播放条目一致，否则返回 400 / `1001`。归因与首次播放事件在同一事务落库，同一播放开始事件重试沿用首次记录。
+
+`GET /api/v1/recommendations/attributions?user_id=<id>&limit=50` 可读取归因记录，每项含 `source_item_id`、`item_id`、`rank`、`at` 以及该条目的当前 `user_data` 与个人 `rating`。
+
+### 星级通道与反馈权重
+
+`/api/v1/items/{id}/similar` 支持两个默认关闭的可选通道：
+
+- `rating`：当前用户个人星级，映射为 `(rating-1)/4`，未评分取中性 `0.5`。
+- `feedback`：离线统计的候选接受率，没有数据时取中性 `0.5`。
+
+权重写在运行设置的 `similarity.rating` / `similarity.feedback`（0–1），也可用查询参数 `rating_weight` / `feedback_weight` 单次覆盖。默认两者为 0，排序与旧版本完全一致。`user_id` 决定读取谁的星级；`rating`、`min_rating`、`max_rating` 可按星级筛选候选，启用后未评分候选被排除。
+
+反馈数据链路：`/similar` 每次返回候选会累加曝光；播放 `start` 携带 `recommendation` 记录点击归因。调用 `POST /api/v1/recommendations/feedback/rebuild` 后生成候选接受率与种子点击率，`GET /api/v1/recommendations/feedback` 可读取。两者都使用 Laplace 平滑 `(clicks+1)/(impressions+2)`，避免小样本直接给出极端权重。
 
