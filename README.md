@@ -193,26 +193,26 @@ go build ./cmd/vfast
 接口测试矩阵见 [`docs/API_TEST_MATRIX.md`](docs/API_TEST_MATRIX.md)，包含每个端点的
 成功/失败覆盖与已知缺口。
 
-当前覆盖率（`go test -cover ./internal/... ./cmd/...`，2026-12-03）：
+当前覆盖率（`go test -cover ./internal/... ./cmd/...`，2026-12-04）：
 
 | 包 | 覆盖率 |
 |---|---|
-| `internal/api` | 88.6% |
-| `internal/catalog` | 88.3% |
-| `internal/config` | 98.0% |
-| `internal/feature` | 93.6% |
+| `internal/api` | 90.2% |
+| `internal/catalog` | 88.0% |
+| `internal/config` | 98.1% |
+| `internal/feature` | 93.7% |
 | `internal/featurestore` | 93.0% |
-| `internal/index` | 91.2% |
+| `internal/index` | 93.8% |
 | `internal/model` | 100% |
-| `internal/scanner` | 92.4% |
+| `internal/scanner` | 89.3% |
 | `internal/settings` | 94.7% |
-| `internal/sidecar` | 96.3% |
-| `internal/thumbnail` | 95.9% |
-| `internal/tokenstore` | 87.0% |
-| `internal/transcode` | 89.2% |
-| `internal/userstore` | 91.4% |
-| `cmd/vfast` | 94.0% |
-| 合计 | 90.3% |
+| `internal/sidecar` | 95.1% |
+| `internal/thumbnail` | 96.6% |
+| `internal/tokenstore` | 87.9% |
+| `internal/transcode` | 89.6% |
+| `internal/userstore` | 91.0% |
+| `cmd/vfast` | 89.7% |
+| 合计 | 91.3% |
 
 `cmd/vfast` 的启动、停机、配置失败、监听冲突与扫描失败路径由
 `run(ctx, args, stdout, stderr)` 单测覆盖；真实二进制另由 `scripts/api-test.sh` 验证。

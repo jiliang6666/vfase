@@ -497,6 +497,15 @@ func TestClosedStoreErrors(t *testing.T) {
 	if err := store.DeleteItems(ctx, []string{"x"}); err == nil {
 		t.Fatal("delete on closed store should fail")
 	}
+	if err := store.UpdateSidecarStates(ctx, map[string]string{"x": "state"}); err == nil {
+		t.Fatal("sidecar state update on closed store should fail")
+	}
+	if first, err := store.NextChangeRevisions(ctx, 1); err == nil || first != 0 {
+		t.Fatalf("revision reservation on closed store = %d, %v", first, err)
+	}
+	if _, err := store.Changes(ctx, nil, 0); err == nil {
+		t.Fatal("changes on closed store should fail")
+	}
 	if _, err := store.DeleteLibrary(ctx, "lib"); err == nil {
 		t.Fatal("library delete on closed store should fail")
 	}
