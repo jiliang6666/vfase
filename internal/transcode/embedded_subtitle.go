@@ -25,6 +25,8 @@ const (
 	subtitleTimeout  = 45 * time.Second
 )
 
+var errSubtitleTooLarge = errors.New("subtitle exceeds size limit")
+
 func SubtitleFormat(stream model.MediaStream) string {
 	if !strings.EqualFold(stream.Type, "Subtitle") {
 		return ""
@@ -224,6 +226,10 @@ func convertExternalSubtitleFile(ctx context.Context, source string, fingerprint
 }
 
 func readExternalSubtitle(path string) ([]byte, os.FileInfo, error) {
+	return readSubtitleFileLimited(path, maxSubtitleBytes)
+}
+
+func readSubtitleFileLimited(path string, limit int64) ([]byte, os.FileInfo, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
@@ -236,9 +242,15 @@ func readExternalSubtitle(path string) ([]byte, os.FileInfo, error) {
 	if !info.Mode().IsRegular() {
 		return nil, nil, os.ErrNotExist
 	}
-	data, err := io.ReadAll(file)
+	if info.Size() > limit {
+		return nil, nil, errSubtitleTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return nil, nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, nil, errSubtitleTooLarge
 	}
 	current, err := os.Stat(path)
 	if err != nil {

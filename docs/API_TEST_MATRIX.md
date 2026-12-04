@@ -50,7 +50,7 @@
 | GET | `/api/v1/items` | 库/类型/年份/类型标签/标签/工作室/人物/关键词筛选、三种排序、`with_total` | 非法 limit `1001`、非法年份 `1001`、越界年份 `1002`、非法类型 `1001`、非法游标 `1006` |
 | GET | `/api/v1/items`（游标） | limit=1 连续翻页、重建索引后旧游标复用 | 重复/遗漏断言 |
 | GET | `/api/v1/items/{id}` | 完整字段、`metadata_status` | 不存在 `1200` |
-| GET | `/api/v1/items/{id}/related` | 条目 + 演职人员 + 相似项 | 不存在 `1200`、非法 limit `1001` |
+| GET | `/api/v1/items/{id}/related` | 条目 + 演职人员 + 相似项、合法 limit 1/200 | 不存在 `1200`、非法或越界 limit `1001` |
 | GET | `/api/v1/items/{id}/similar` | 特征优先、元数据回退、分数与原因、按 `library_id` 限定候选、空库返回空数组、推荐归因对象 | 条目不存在 `1200`、媒体库不存在 `1700`、非法 limit `1001`、错误方法 `1008` |
 | GET | `/api/v1/items/{id}/images/{type}` | 200、ETag/304、Range 206、Content-Type、`maxWidth` 降采样与磁盘缓存 | 类型不存在 404、index 非法/负数 400、尺寸非法 `1001`/越界 `1002`、文件丢失 404 |
 | PUT | `/api/v1/items/{id}/metadata` | 部分更新、sidecar 落盘、索引热更新 | 只读 `1103`、未知字段 `1003`、年份越界 `1002`、条目不存在 `1200` |
@@ -71,11 +71,11 @@
 | GET | `/api/v1/overview` | 记录原生与 Jellyfin 协商次数和平均耗时 | 无协商时返回零值 |
 | GET | `/api/v1/people` | 列表、关键词、分页 | 非法 limit `1001`、非法游标 `1006` |
 | GET | `/api/v1/people/{id}` | 详情 | 不存在 `1200` |
-| GET | `/api/v1/people/{id}/items` | 跨库作品集 | 人物不存在 `1200`、非法 limit `1001` |
-| GET | `/api/v1/people/{id}/related` | 合作演员、相似人物 | 不存在 `1200`、非法 limit `1001` |
+| GET | `/api/v1/people/{id}/items` | 跨库作品集、合法 limit 1/200 | 人物不存在 `1200`、非法或越界 limit `1001` |
+| GET | `/api/v1/people/{id}/related` | 合作演员、相似人物、合法 limit 1/200 | 不存在 `1200`、非法或越界 limit `1001` |
 | GET | `/api/v1/people/{id}/images/{type}` | 已配置图片 200 | 无图片/人物不存在 404 |
 | GET | `/api/v1/genres`、`tags`、`studios`、`years` | 取值与计数 | 无索引 500 `1900` |
-| GET | `/api/v1/changes` | `since` 增量 | 非法 since `1001` |
+| GET | `/api/v1/changes` | `after_revision` 精确增量、`since` 兼容 | 非法游标 `1001` |
 | GET | `/api/v1/incomplete` | 缺失字段清单 | 非法 limit `1001` |
 
 ## 相似检索与分析

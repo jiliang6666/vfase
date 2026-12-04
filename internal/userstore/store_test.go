@@ -178,6 +178,54 @@ func TestUserDataFavoritesPlayedAndResume(t *testing.T) {
 	}
 }
 
+func TestVisitResumeStreamsPastBatchBoundary(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 600; i++ {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO jellyfin_user_data(user_id, item_id, playback_position_ticks, updated_at)
+VALUES(?, ?, 1, ?)`, DefaultUserID, fmt.Sprintf("missing-%03d", i), 2_000-i); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO jellyfin_user_data(user_id, item_id, playback_position_ticks, updated_at)
+VALUES(?, 'valid-tail', 1, 1)`, DefaultUserID); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	var seen []string
+	if err := store.VisitResume(ctx, DefaultUserID, func(value model.UserData) (bool, error) {
+		seen = append(seen, value.ItemID)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 601 || seen[len(seen)-1] != "valid-tail" {
+		t.Fatalf("streamed resume = %d items, last=%q", len(seen), seen[len(seen)-1])
+	}
+
+	seen = nil
+	if err := store.VisitResume(ctx, DefaultUserID, func(value model.UserData) (bool, error) {
+		seen = append(seen, value.ItemID)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 {
+		t.Fatalf("early stop returned %d items", len(seen))
+	}
+}
+
 func TestPlaybackSessionsAndCountIdempotence(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()

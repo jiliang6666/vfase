@@ -6,6 +6,7 @@
 package sidecar
 
 import (
+	"encoding/json"
 	"errors"
 	"sort"
 	"strconv"
@@ -55,17 +56,24 @@ type Metadata struct {
 	ProviderIDs    map[string]string `json:"provider_ids,omitempty"`
 	CollectionType string            `json:"collection_type,omitempty"`
 	Extra          []string          `json:"extra,omitempty"`
-	Source         string            `json:"-"`
+	// ExtraJSON 保存 JSON sidecar item 中无法映射到当前模型的字段。
+	// 写出时原样合并，避免局部更新丢失扩展信息。
+	ExtraJSON map[string]json.RawMessage `json:"-"`
+	// ExtraEnvelopeJSON 保存 JSON sidecar 顶层除 schema_version/type/item
+	// 之外的扩展字段，写出时原样合并。
+	ExtraEnvelopeJSON map[string]json.RawMessage `json:"-"`
+	Source            string                     `json:"-"`
 }
 
 // PersonRef 是影片演职人员的一条引用。
 //
 // Role 对演员是角色名，对导演/编剧通常为空；Order 只在演员上有排序含义。
 type PersonRef struct {
-	Name  string `json:"name"`
-	Role  string `json:"role,omitempty"`
-	Thumb string `json:"thumb,omitempty"`
-	Order int    `json:"order,omitempty"`
+	Name      string                     `json:"name"`
+	Role      string                     `json:"role,omitempty"`
+	Thumb     string                     `json:"thumb,omitempty"`
+	Order     int                        `json:"order,omitempty"`
+	ExtraJSON map[string]json.RawMessage `json:"-"`
 }
 
 // Normalize 清理空白并补齐可推导字段。
@@ -132,13 +140,43 @@ func (m *Metadata) clone() *Metadata {
 	out := *m
 	out.Genres = append([]string(nil), m.Genres...)
 	out.Tags = append([]string(nil), m.Tags...)
-	out.Actor = append([]PersonRef(nil), m.Actor...)
-	out.Director = append([]PersonRef(nil), m.Director...)
-	out.Writer = append([]PersonRef(nil), m.Writer...)
+	out.Actor = clonePeople(m.Actor)
+	out.Director = clonePeople(m.Director)
+	out.Writer = clonePeople(m.Writer)
 	out.Extra = append([]string(nil), m.Extra...)
 	out.UniqueIDs = cloneStringMap(m.UniqueIDs)
 	out.ProviderIDs = cloneStringMap(m.ProviderIDs)
+	out.ExtraJSON = cloneRawMessageMap(m.ExtraJSON)
+	out.ExtraEnvelopeJSON = cloneRawMessageMap(m.ExtraEnvelopeJSON)
 	return &out
+}
+
+// Clone 返回元数据的深拷贝。
+func (m *Metadata) Clone() *Metadata {
+	return m.clone()
+}
+
+func cloneRawMessageMap(values map[string]json.RawMessage) map[string]json.RawMessage {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(values))
+	for key, value := range values {
+		out[key] = append(json.RawMessage(nil), value...)
+	}
+	return out
+}
+
+func clonePeople(values []PersonRef) []PersonRef {
+	if values == nil {
+		return nil
+	}
+	out := make([]PersonRef, len(values))
+	copy(out, values)
+	for i := range out {
+		out[i].ExtraJSON = cloneRawMessageMap(out[i].ExtraJSON)
+	}
+	return out
 }
 
 // cloneStringMap 复制字符串 map，nil 保持 nil。

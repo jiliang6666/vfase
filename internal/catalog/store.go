@@ -127,6 +127,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "media_sources", "bitrate", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate media_sources: %w", err)
 	}
+	if err := s.ensureColumn(ctx, "items", "sidecar_state", "TEXT"); err != nil {
+		return fmt.Errorf("migrate sidecar state: %w", err)
+	}
+	if err := s.ensureColumn(ctx, "items", "change_revision", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate item revisions: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE items SET change_revision = rowid WHERE change_revision = 0`); err != nil {
+		return fmt.Errorf("seed item revisions: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+UPDATE change_state SET value = MAX(value, COALESCE((SELECT MAX(change_revision) FROM items), 0))
+WHERE id = 1`); err != nil {
+		return fmt.Errorf("seed change state: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS idx_items_change_revision ON items(change_revision)`); err != nil {
+		return fmt.Errorf("migrate item revision index: %w", err)
+	}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?)`,
 		time.Now().Unix()); err != nil {
@@ -177,28 +196,62 @@ func (s *Store) ensureColumn(ctx context.Context, table, column, spec string) er
 
 // ItemState 是库内已存在条目的扫描侧状态，用于增量判断。
 type ItemState struct {
-	Fingerprint string
-	UpdatedAt   int64
+	Fingerprint  string
+	UpdatedAt    int64
+	Path         string
+	NFOPath      string
+	SidecarState string
 }
 
 // LibraryState 返回某个库内所有条目的指纹与更新时间。
 func (s *Store) LibraryState(ctx context.Context, libraryID string) (map[string]ItemState, error) {
 	rows, err := s.reader().QueryContext(ctx,
-		`SELECT id, fingerprint, updated_at FROM items WHERE library_id = ?`, libraryID)
+		`SELECT id, fingerprint, updated_at, path, COALESCE(nfo_path, ''), COALESCE(sidecar_state, '')
+		 FROM items WHERE library_id = ?`, libraryID)
 	if err != nil {
 		return nil, fmt.Errorf("query library state: %w", err)
 	}
 	defer rows.Close()
 	state := make(map[string]ItemState)
 	for rows.Next() {
-		var id, fingerprint string
+		var id, fingerprint, path, nfoPath, sidecarState string
 		var updatedAt int64
-		if err := rows.Scan(&id, &fingerprint, &updatedAt); err != nil {
+		if err := rows.Scan(&id, &fingerprint, &updatedAt, &path, &nfoPath, &sidecarState); err != nil {
 			return nil, fmt.Errorf("scan library state: %w", err)
 		}
-		state[id] = ItemState{Fingerprint: fingerprint, UpdatedAt: updatedAt}
+		state[id] = ItemState{
+			Fingerprint: fingerprint, UpdatedAt: updatedAt, Path: path,
+			NFOPath: nfoPath, SidecarState: sidecarState,
+		}
 	}
 	return state, rows.Err()
+}
+
+// UpdateSidecarStates records the emitted sidecar stat cache without changing
+// item content or its change revision.
+func (s *Store) UpdateSidecarStates(ctx context.Context, states map[string]string) error {
+	if len(states) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sidecar state update: %w", err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `UPDATE items SET sidecar_state = ? WHERE id = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare sidecar state update: %w", err)
+	}
+	defer stmt.Close()
+	for id, state := range states {
+		if _, err := stmt.ExecContext(ctx, state, id); err != nil {
+			return fmt.Errorf("update sidecar state for %s: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit sidecar state update: %w", err)
+	}
+	return nil
 }
 
 var itemChildTables = []string{
@@ -236,8 +289,8 @@ INSERT INTO items (
   id, library_id, root_path, type, name, original_title, sort_name, overview,
   production_year, premiere_date, community_rating, official_rating,
   runtime_ticks, container, size_bytes, path, folder, date_created, date_modified,
-  nfo_path, series, collection_type, provider_ids, tags, fingerprint, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  nfo_path, series, collection_type, provider_ids, tags, fingerprint, change_revision, updated_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
   library_id=excluded.library_id, root_path=excluded.root_path, type=excluded.type,
   name=excluded.name, original_title=excluded.original_title, sort_name=excluded.sort_name,
@@ -248,7 +301,7 @@ ON CONFLICT(id) DO UPDATE SET
   folder=excluded.folder, date_created=excluded.date_created, date_modified=excluded.date_modified,
   nfo_path=excluded.nfo_path, series=excluded.series, collection_type=excluded.collection_type,
   provider_ids=excluded.provider_ids, tags=excluded.tags, fingerprint=excluded.fingerprint,
-  updated_at=excluded.updated_at`},
+  change_revision=excluded.change_revision, sidecar_state=NULL, updated_at=excluded.updated_at`},
 		{&s.genre, "insert genre", `INSERT OR IGNORE INTO item_genres(item_id, genre) VALUES(?,?)`},
 		{&s.tag, "insert tag", `INSERT OR IGNORE INTO item_tags(item_id, tag) VALUES(?,?)`},
 		{&s.studio, "insert studio", `INSERT OR IGNORE INTO item_studios(item_id, studio) VALUES(?,?)`},
@@ -318,12 +371,59 @@ func (s *Store) UpsertItems(ctx context.Context, items []model.Item) error {
 	}
 	defer stmts.close()
 
-	for _, item := range items {
+	nextRevision, err := reserveChangeRevisions(ctx, tx, int64(len(items)))
+	if err != nil {
+		return err
+	}
+	for index := range items {
+		items[index].ChangeRevision = nextRevision
+		nextRevision++
+		item := items[index]
 		if err := upsertItemWithStmts(ctx, stmts, item); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// NextChangeRevisions reserves a contiguous block of item revisions.
+func (s *Store) NextChangeRevisions(ctx context.Context, count int) (int64, error) {
+	if count <= 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin change revision reservation: %w", err)
+	}
+	defer tx.Rollback()
+	first, err := reserveChangeRevisions(ctx, tx, int64(count))
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit change revision reservation: %w", err)
+	}
+	return first, nil
+}
+
+func reserveChangeRevisions(ctx context.Context, tx *sql.Tx, count int64) (int64, error) {
+	if count <= 0 {
+		return 0, nil
+	}
+	var current int64
+	err := tx.QueryRowContext(ctx, `SELECT value FROM change_state WHERE id = 1`).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, insertErr := tx.ExecContext(ctx, `INSERT INTO change_state(id, value) VALUES(1, 0)`); insertErr != nil {
+			return 0, fmt.Errorf("initialize change state: %w", insertErr)
+		}
+		current = 0
+	} else if err != nil {
+		return 0, fmt.Errorf("read change state: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE change_state SET value = ? WHERE id = 1`, current+count); err != nil {
+		return 0, fmt.Errorf("reserve change revisions: %w", err)
+	}
+	return current + 1, nil
 }
 
 func upsertItemWithStmts(ctx context.Context, stmts *upsertStmts, item model.Item) error {
@@ -341,7 +441,7 @@ func upsertItemWithStmts(ctx context.Context, stmts *upsertStmts, item model.Ite
 		item.CommunityRating, item.OfficialRating, item.RuntimeTicks, item.Container,
 		item.SizeBytes, item.Path, item.Folder, item.DateCreated, item.DateModified,
 		item.NFOPath, item.Series, item.CollectionType, string(providerIDs), string(tags),
-		item.Fingerprint, item.UpdatedAt); err != nil {
+		item.Fingerprint, item.ChangeRevision, item.UpdatedAt); err != nil {
 		return fmt.Errorf("upsert item %s: %w", item.ID, err)
 	}
 
@@ -550,6 +650,12 @@ type Snapshot struct {
 	People []model.Person
 }
 
+// ChangePage 是变更游标接口的一致读快照。
+type ChangePage struct {
+	Items        []model.Item
+	NextRevision int64
+}
+
 // queryer 是快照读取可用的查询接口，便于在同一读事务内复用。
 type queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -580,14 +686,63 @@ func (s *Store) LoadSnapshot(ctx context.Context) (Snapshot, error) {
 	return Snapshot{Items: items, People: people}, nil
 }
 
+// Changes 在同一个只读事务内读取增量条目与已提交的 revision 水位。
+//
+// afterRevision 非 nil 时按 change_revision 精确取增量；否则按 since 的
+// Unix 秒包含式语义返回，兼容旧客户端。NextRevision 始终来自 change_state，
+// 不依赖内存索引是否已经发布对应条目，因此并发写入不会导致游标倒退或漏项。
+func (s *Store) Changes(ctx context.Context, afterRevision *int64, since int64) (ChangePage, error) {
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ChangePage{}, fmt.Errorf("begin changes snapshot: %w", err)
+	}
+	defer tx.Rollback()
+
+	var nextRevision int64
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM change_state WHERE id = 1`).Scan(&nextRevision); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return ChangePage{}, fmt.Errorf("read change state: %w", err)
+		}
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(change_revision), 0) FROM items`).Scan(&nextRevision); err != nil {
+			return ChangePage{}, fmt.Errorf("derive change state: %w", err)
+		}
+	}
+
+	var items []model.Item
+	if afterRevision != nil {
+		items, err = s.loadItemsQuery(ctx, tx, `
+			WHERE change_revision > ? AND change_revision <= ?
+			ORDER BY change_revision ASC, id ASC`, *afterRevision, nextRevision)
+	} else {
+		items, err = s.loadItemsQuery(ctx, tx, `
+			WHERE updated_at >= ?
+			ORDER BY updated_at ASC, id ASC`, since)
+	}
+	if err != nil {
+		return ChangePage{}, err
+	}
+	if err := s.attachRelationsForItems(ctx, tx, items); err != nil {
+		return ChangePage{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ChangePage{}, fmt.Errorf("commit changes snapshot: %w", err)
+	}
+	return ChangePage{Items: items, NextRevision: nextRevision}, nil
+}
+
 // loadItems 读取 items 表并处理可空字段，不加载关联子表。
 func (s *Store) loadItems(ctx context.Context, db queryer) ([]model.Item, error) {
+	return s.loadItemsQuery(ctx, db, "")
+}
+
+func (s *Store) loadItemsQuery(ctx context.Context, db queryer, suffix string, args ...any) ([]model.Item, error) {
 	rows, err := db.QueryContext(ctx, `
 SELECT id, library_id, root_path, type, name, original_title, sort_name, overview,
        production_year, premiere_date, community_rating, official_rating,
        runtime_ticks, container, size_bytes, path, folder, date_created, date_modified,
-       nfo_path, series, collection_type, provider_ids, tags, fingerprint, updated_at
-FROM items`)
+	       nfo_path, series, collection_type, provider_ids, tags, fingerprint, change_revision, updated_at
+FROM items`+suffix, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query items: %w", err)
 	}
@@ -605,7 +760,7 @@ FROM items`)
 			&communityRating, &officialRating, &runtimeTicks, &item.Container, &sizeBytes,
 			&item.Path, &item.Folder, &item.DateCreated, &item.DateModified,
 			&item.NFOPath, &item.Series, &item.CollectionType, &providerIDs, &tags,
-			&item.Fingerprint, &item.UpdatedAt); err != nil {
+			&item.Fingerprint, &item.ChangeRevision, &item.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan item: %w", err)
 		}
 		item.OriginalTitle = originalTitle.String
@@ -661,6 +816,45 @@ FROM people`)
 //
 // items.tags 是写入时冗余副本，这里先清空，避免与 item_tags 重复。
 func (s *Store) attachRelations(ctx context.Context, db queryer, items []model.Item) error {
+	return s.attachRelationsWithFilter(ctx, db, items, nil)
+}
+
+type itemRelationFilter struct {
+	where string
+	args  []any
+}
+
+func newItemRelationFilter(ids []string) *itemRelationFilter {
+	if len(ids) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	return &itemRelationFilter{where: strings.Join(placeholders, ","), args: args}
+}
+
+// attachRelationsForItems 为变更接口的小结果集读取关联数据，避免扫描全部子表。
+func (s *Store) attachRelationsForItems(ctx context.Context, db queryer, items []model.Item) error {
+	const chunkSize = 400
+	for start := 0; start < len(items); start += chunkSize {
+		end := min(start+chunkSize, len(items))
+		chunk := items[start:end]
+		ids := make([]string, len(chunk))
+		for i := range chunk {
+			ids[i] = chunk[i].ID
+		}
+		if err := s.attachRelationsWithFilter(ctx, db, chunk, newItemRelationFilter(ids)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) attachRelationsWithFilter(ctx context.Context, db queryer, items []model.Item, filter *itemRelationFilter) error {
 	byID := make(map[string]*model.Item, len(items))
 	for i := range items {
 		byID[items[i].ID] = &items[i]
@@ -669,21 +863,30 @@ func (s *Store) attachRelations(ctx context.Context, db queryer, items []model.I
 		items[i].Tags = nil
 	}
 
-	if err := scanChild(ctx, db, `SELECT item_id, genre FROM item_genres`, func(itemID, value string) {
+	clause := func(column string) (string, []any) {
+		if filter == nil {
+			return "", nil
+		}
+		return " WHERE " + column + " IN (" + filter.where + ")", filter.args
+	}
+	genreWhere, genreArgs := clause("item_id")
+	if err := scanChildArgs(ctx, db, `SELECT item_id, genre FROM item_genres`+genreWhere, genreArgs, func(itemID, value string) {
 		if item, ok := byID[itemID]; ok {
 			item.Genres = append(item.Genres, value)
 		}
 	}); err != nil {
 		return err
 	}
-	if err := scanChild(ctx, db, `SELECT item_id, studio FROM item_studios`, func(itemID, value string) {
+	studioWhere, studioArgs := clause("item_id")
+	if err := scanChildArgs(ctx, db, `SELECT item_id, studio FROM item_studios`+studioWhere, studioArgs, func(itemID, value string) {
 		if item, ok := byID[itemID]; ok {
 			item.Studios = append(item.Studios, value)
 		}
 	}); err != nil {
 		return err
 	}
-	if err := scanChild(ctx, db, `SELECT item_id, tag FROM item_tags`, func(itemID, value string) {
+	tagWhere, tagArgs := clause("item_id")
+	if err := scanChildArgs(ctx, db, `SELECT item_id, tag FROM item_tags`+tagWhere, tagArgs, func(itemID, value string) {
 		if item, ok := byID[itemID]; ok {
 			item.Tags = append(item.Tags, value)
 		}
@@ -691,9 +894,10 @@ func (s *Store) attachRelations(ctx context.Context, db queryer, items []model.I
 		return err
 	}
 
+	peopleWhere, peopleArgs := clause("p.item_id")
 	peopleRows, err := db.QueryContext(ctx, `
 SELECT p.item_id, p.person_id, p.type, p.role, p.sort_order, COALESCE(pe.name, '')
-FROM item_people p LEFT JOIN people pe ON pe.id = p.person_id`)
+FROM item_people p LEFT JOIN people pe ON pe.id = p.person_id`+peopleWhere, peopleArgs...)
 	if err != nil {
 		return fmt.Errorf("query item people: %w", err)
 	}
@@ -710,9 +914,10 @@ FROM item_people p LEFT JOIN people pe ON pe.id = p.person_id`)
 		}
 	}
 
+	imageWhere, imageArgs := clause("item_id")
 	imageRows, err := db.QueryContext(ctx, `
 SELECT item_id, image_type, idx, path, size_bytes, mtime_ns, width, height, etag, COALESCE(source,'')
-FROM images`)
+FROM images`+imageWhere, imageArgs...)
 	if err != nil {
 		return fmt.Errorf("query images: %w", err)
 	}
@@ -728,7 +933,8 @@ FROM images`)
 		}
 	}
 
-	sourceRows, err := db.QueryContext(ctx, `SELECT id, item_id, name, container, size, COALESCE(bitrate, 0), path FROM media_sources`)
+	sourceWhere, sourceArgs := clause("item_id")
+	sourceRows, err := db.QueryContext(ctx, `SELECT id, item_id, name, container, size, COALESCE(bitrate, 0), path FROM media_sources`+sourceWhere, sourceArgs...)
 	if err != nil {
 		return fmt.Errorf("query media sources: %w", err)
 	}
@@ -749,11 +955,12 @@ FROM images`)
 		return fmt.Errorf("read media sources: %w", err)
 	}
 
+	streamWhere, streamArgs := clause("item_id")
 	streamRows, err := db.QueryContext(ctx, `
 SELECT item_id, source_id, stream_index, stream_type, COALESCE(codec,''), COALESCE(language,''),
        COALESCE(display_title,''), width, height, channels, bitrate, avg_frame_rate, real_frame_rate,
        COALESCE(external_path,''), is_external, is_default
-FROM media_streams ORDER BY item_id, source_id, stream_index`)
+FROM media_streams`+streamWhere+` ORDER BY item_id, source_id, stream_index`, streamArgs...)
 	if err != nil {
 		return fmt.Errorf("query media streams: %w", err)
 	}
@@ -778,7 +985,11 @@ FROM media_streams ORDER BY item_id, source_id, stream_index`)
 
 // scanChild 执行两列查询并把结果逐行回调给调用方。
 func scanChild(ctx context.Context, db queryer, query string, fn func(itemID, value string)) error {
-	rows, err := db.QueryContext(ctx, query)
+	return scanChildArgs(ctx, db, query, nil, fn)
+}
+
+func scanChildArgs(ctx context.Context, db queryer, query string, args []any, fn func(itemID, value string)) error {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("query %s: %w", query, err)
 	}

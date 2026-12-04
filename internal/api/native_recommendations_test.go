@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
+	"vfast/internal/index"
 	"vfast/internal/model"
 )
 
@@ -31,6 +33,41 @@ func similarOrder(payload similarPayload) []string {
 		ids = append(ids, item.Item.ID)
 	}
 	return ids
+}
+
+func TestSimilarityWeightOverridesUseIndependentChannels(t *testing.T) {
+	tests := []struct {
+		name         string
+		rating       string
+		feedback     string
+		wantRating   float64
+		wantFeedback float64
+		wantCode     int
+	}{
+		{name: "same value", rating: "0.5", feedback: "0.5", wantRating: 0.5, wantFeedback: 0.5, wantCode: CodeOK},
+		{name: "different values", rating: "0.2", feedback: "0.7", wantRating: 0.2, wantFeedback: 0.7, wantCode: CodeOK},
+		{name: "rating invalid", rating: "abc", feedback: "0.4", wantRating: 0, wantFeedback: 0, wantCode: CodeInvalidParam},
+		{name: "feedback out of range", rating: "0.3", feedback: "1.2", wantRating: 0.3, wantFeedback: 0, wantCode: CodeOutOfRange},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			weights := index.DefaultSimilarityWeights()
+			query := url.Values{}
+			if test.rating != "" {
+				query.Set("rating_weight", test.rating)
+			}
+			if test.feedback != "" {
+				query.Set("feedback_weight", test.feedback)
+			}
+			if code := applySimilarityWeightOverrides(query, &weights); code != test.wantCode {
+				t.Fatalf("code = %d, want %d", code, test.wantCode)
+			}
+			if weights.Rating != test.wantRating || weights.Feedback != test.wantFeedback {
+				t.Fatalf("weights = rating:%v feedback:%v, want rating:%v feedback:%v",
+					weights.Rating, weights.Feedback, test.wantRating, test.wantFeedback)
+			}
+		})
+	}
 }
 
 func TestSimilarRatingChannelAndFilter(t *testing.T) {

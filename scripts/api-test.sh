@@ -219,6 +219,7 @@ start_scan() {
   request POST /api/v1/scan "$token" "$payload"
   expect_status 200 "scan start"
   expect_code 0 "scan start"
+  expect_contains '"percent":0,' "scan starts at zero"
   TASK_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   [ -n "$TASK_ID" ] || fail "scan task id missing: $BODY"
 }
@@ -229,7 +230,10 @@ wait_scan() {
     request GET "/api/v1/scan/$TASK_ID" "$READ"
     expect_status 200 "scan status"
     case "$BODY" in
-      *'"status":"succeeded"'*) return 0 ;;
+      *'"status":"succeeded"'*)
+        expect_contains '"percent":100,' "successful scan reaches 100 percent"
+        return 0
+        ;;
       *'"status":"failed"'*) fail "scan failed: $BODY" ;;
     esac
     sleep 0.05
@@ -693,8 +697,8 @@ expect_contains '"added":2' "initial scan added"
 expect_contains '"code":0' "initial scan"
 request GET /api/v1/library-settings "$ADMIN"
 expect_status 200 "full library scan progress"
-expect_contains "\"lib\":{\"task_id\":\"$TASK_ID\",\"status\":\"succeeded\",\"phase\":\"done\",\"processed\":2,\"total\":2" "full scan lib progress"
-expect_contains "\"empty\":{\"task_id\":\"$TASK_ID\",\"status\":\"succeeded\",\"phase\":\"done\",\"processed\":0,\"total\":0" "full scan empty progress"
+expect_contains "\"lib\":{\"task_id\":\"$TASK_ID\",\"status\":\"succeeded\",\"phase\":\"done\",\"processed\":2,\"total\":2,\"percent\":100" "full scan lib progress"
+expect_contains "\"empty\":{\"task_id\":\"$TASK_ID\",\"status\":\"succeeded\",\"phase\":\"done\",\"processed\":0,\"total\":0,\"percent\":100" "full scan empty progress"
 
 # 定时任务：状态、手动触发、实际扫描与持久历史
 request GET /api/v1/schedules "$READ"
@@ -926,6 +930,10 @@ expect_contains '"metadata_status":"incomplete"' incomplete
 request GET '/api/v1/changes?since=0' "$READ"
 expect_code 0 changes
 expect_contains "$ITEM_ID" changes
+request GET '/api/v1/changes?after_revision=0' "$READ"
+expect_code 0 changes_revision
+expect_contains "$ITEM_ID" changes_revision
+expect_contains 'next_revision' changes_revision
 
 for kind in genres tags studios years; do
   request GET "/api/v1/$kind" "$READ"
@@ -1032,9 +1040,13 @@ expect_contains '"items":2' libraries
 request GET /api/v1/libraries/lib/stats "$READ"
 expect_code 0 library-stats
 expect_contains '"movies":2' library-stats
+expect_contains '"playable_items":2' library-stats
+expect_contains '"titles":2' library-stats
 request GET /api/v1/status "$READ"
 expect_code 0 status
 expect_contains '"items":2' status
+expect_contains '"playable_items":2' status
+expect_contains '"titles":2' status
 
 # 图片与条件请求
 IMAGE_URL="$BASE/api/v1/items/$ITEM_ID/images/Primary?api_key=$READ"

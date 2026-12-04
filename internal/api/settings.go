@@ -109,7 +109,10 @@ func (s *Server) settingsPayload(r *http.Request) map[string]any {
 	runtime := map[string]any{"analysis_available": s.analysis != nil}
 	if ix := s.currentIndex(); ix != nil {
 		stats := ix.Stats()
+		content := ix.ContentSummary()
 		runtime["items"] = stats.Items
+		runtime["playable_items"] = content.PlayableItems
+		runtime["titles"] = content.Titles
 		runtime["people"] = stats.People
 		runtime["libraries"] = stats.Libraries
 		runtime["analyzed"] = stats.Analyzed

@@ -296,7 +296,7 @@ Jellyfin 兼容根路径额外接受 `X-Emby-Token`，并接受
 
 | 事件 | data | 触发时机 |
 |---|---|---|
-| `scan.progress` | `{ task_id, library_id, phase, processed, total }` | 扫描进行中 |
+| `scan.progress` | `{ task_id, library_id, phase, processed, total, percent }` | 扫描进行中，`percent` 为 0–100 的整体进度；全库扫描的 `library_id` 为空 |
 | `scan.finished` | `{ task_id, library_id, added, updated, removed, skipped, elapsed_ms }` | 扫描结束 |
 | `scan.failed` | `{ task_id, code, message }` | 扫描失败 |
 | `item.changed` | `{ item_id, kind }` | 条目元数据变化 |

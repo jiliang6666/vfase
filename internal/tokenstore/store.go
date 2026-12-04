@@ -109,11 +109,12 @@ type Issued struct {
 //
 // active 保存未吊销令牌的哈希到权限映射，让每次 API 认证只需内存查找。
 type Store struct {
-	db        *sql.DB
-	writeMu   sync.Mutex
-	mu        sync.RWMutex
-	active    map[string]string
-	secretKey []byte
+	db         *sql.DB
+	writeMu    sync.Mutex
+	mu         sync.RWMutex
+	active     map[string]string
+	secretKey  []byte
+	loadActive func(context.Context) error
 }
 
 // Open 打开（必要时创建）users.db。
@@ -260,6 +261,13 @@ func (s *Store) Load(ctx context.Context) error {
 	return nil
 }
 
+func (s *Store) reload(ctx context.Context) error {
+	if s.loadActive != nil {
+		return s.loadActive(ctx)
+	}
+	return s.Load(ctx)
+}
+
 // Authenticate 返回令牌对应的权限；明文不会写入数据库。
 func (s *Store) Authenticate(token string) (string, bool) {
 	if token == "" {
@@ -344,12 +352,13 @@ func (s *Store) Revoke(ctx context.Context, id string) (Token, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var item Token
+	var tokenHash string
 	var canCopy int
 	err := s.db.QueryRowContext(ctx, `
-SELECT id, name, role, token_prefix, CASE WHEN secret <> '' THEN 1 ELSE 0 END,
+SELECT id, name, role, token_hash, token_prefix, CASE WHEN secret <> '' THEN 1 ELSE 0 END,
        created_at, COALESCE(revoked_at, 0)
 FROM auth_tokens WHERE id = ?`, id).
-		Scan(&item.ID, &item.Name, &item.Role, &item.Prefix, &canCopy, &item.CreatedAt, &item.RevokedAt)
+		Scan(&item.ID, &item.Name, &item.Role, &tokenHash, &item.Prefix, &canCopy, &item.CreatedAt, &item.RevokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Token{}, ErrNotFound
 	}
@@ -366,7 +375,10 @@ FROM auth_tokens WHERE id = ?`, id).
 		now, id); err != nil {
 		return Token{}, fmt.Errorf("revoke token: %w", err)
 	}
-	if err := s.Load(ctx); err != nil {
+	s.mu.Lock()
+	delete(s.active, tokenHash)
+	s.mu.Unlock()
+	if err := s.reload(ctx); err != nil {
 		return Token{}, err
 	}
 	return item, nil

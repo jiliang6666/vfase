@@ -69,10 +69,12 @@ func (s *Server) handleJellyfinUpdateItem(w http.ResponseWriter, r *http.Request
 		return
 	}
 	meta := sidecarMetadata(updated)
-	if err := s.scanner.WriteItemMetadata(r.Context(), updated, meta); err != nil {
+	stored, err := s.scanner.WriteItemMetadataWithRevision(r.Context(), updated, meta)
+	if err != nil {
 		jellyfinError(w, http.StatusInternalServerError, "failed to save metadata")
 		return
 	}
+	updated = stored
 	s.applyItemMutation(index.Mutation{Upsert: &updated})
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -319,10 +321,12 @@ func (s *Server) handleJellyfinImageUpload(w http.ResponseWriter, r *http.Reques
 		item.Images = append(item.Images, imageValue)
 	}
 	item.UpdatedAt = time.Now().Unix()
-	if err := s.scanner.PersistItem(r.Context(), item); err != nil {
+	stored, err := s.scanner.PersistItemWithRevision(r.Context(), item)
+	if err != nil {
 		jellyfinError(w, http.StatusInternalServerError, "failed to update image index")
 		return
 	}
+	item = stored
 	s.thumbnails.EvictItem(item.ID)
 	s.applyItemMutation(index.Mutation{Upsert: &item})
 	w.WriteHeader(http.StatusNoContent)

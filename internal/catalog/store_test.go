@@ -92,6 +92,105 @@ func fullItem(id string) model.Item {
 	}
 }
 
+func TestChangeRevisionsAreMonotonic(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	first, err := store.NextChangeRevisions(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first <= 0 {
+		t.Fatalf("first revision = %d", first)
+	}
+	items := []model.Item{fullItem("revision-a"), fullItem("revision-b")}
+	if err := store.UpsertItems(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, item := range snapshot.Items {
+		got[item.ID] = item.ChangeRevision
+	}
+	if got["revision-a"] != first+2 || got["revision-b"] != first+3 {
+		t.Fatalf("revisions = %+v", got)
+	}
+	next, err := store.NextChangeRevisions(ctx, 1)
+	if err != nil || next != first+4 {
+		t.Fatalf("next revision = %d, err=%v, want %d", next, err, first+4)
+	}
+}
+
+func TestChangesCursorUsesCommittedWatermark(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	if err := store.UpsertItems(ctx, []model.Item{
+		fullItem("changes-a"),
+		fullItem("changes-b"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revisions := make(map[string]int64, len(snapshot.Items))
+	for _, item := range snapshot.Items {
+		revisions[item.ID] = item.ChangeRevision
+	}
+	firstRevision := revisions["changes-a"]
+	if firstRevision == 0 || revisions["changes-b"] <= firstRevision {
+		t.Fatalf("revisions = %+v", revisions)
+	}
+
+	legacy, err := store.Changes(ctx, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy.Items) != 2 || legacy.NextRevision != revisions["changes-b"] {
+		t.Fatalf("legacy changes = %+v", legacy)
+	}
+	if len(legacy.Items[0].Genres) == 0 || len(legacy.Items[0].People) == 0 {
+		t.Fatalf("change relations not attached: %+v", legacy.Items[0])
+	}
+
+	afterFirst := firstRevision
+	page, err := store.Changes(ctx, &afterFirst, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != "changes-b" ||
+		page.NextRevision != revisions["changes-b"] {
+		t.Fatalf("after first = %+v", page)
+	}
+
+	updated := fullItem("changes-a")
+	updated.Name = "Updated A"
+	if err := store.UpsertItems(ctx, []model.Item{updated}); err != nil {
+		t.Fatal(err)
+	}
+	afterAll := revisions["changes-b"]
+	page, err = store.Changes(ctx, &afterAll, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != "changes-a" ||
+		page.Items[0].Name != "Updated A" || page.NextRevision <= afterAll {
+		t.Fatalf("update changes = %+v", page)
+	}
+
+	ahead := int64(9999)
+	page, err = store.Changes(ctx, &ahead, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 0 || page.NextRevision != revisions["changes-b"]+1 {
+		t.Fatalf("ahead cursor = %+v", page)
+	}
+}
+
 func TestMigrateIdempotent(t *testing.T) {
 	store := newStore(t)
 	if err := store.Migrate(context.Background()); err != nil {
@@ -154,6 +253,9 @@ func TestUpsertAndLoadSnapshot(t *testing.T) {
 	}
 	if state["item-1"].Fingerprint != "fp-item-1" || state["item-1"].UpdatedAt != 100 {
 		t.Fatalf("state = %+v", state)
+	}
+	if state["item-1"].Path != "/volume1/media/item-1.mkv" {
+		t.Fatalf("state path = %q", state["item-1"].Path)
 	}
 }
 
@@ -504,6 +606,64 @@ func TestMigrateAddsMissingMediaSourceBitrateColumn(t *testing.T) {
 	}
 	if _, err := corrupt.LoadSnapshot(context.Background()); err == nil {
 		t.Fatal("LoadSnapshot with corrupted media_streams row should fail")
+	}
+}
+
+func TestMigrateAddsMissingSidecarStateColumn(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "legacy-sidecar.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.DB().Exec(`
+CREATE TABLE items (
+  id TEXT PRIMARY KEY,
+  library_id TEXT NOT NULL,
+  root_path TEXT NOT NULL,
+  type TEXT NOT NULL,
+  name TEXT NOT NULL,
+  original_title TEXT,
+  sort_name TEXT,
+  overview TEXT,
+  production_year INTEGER,
+  premiere_date TEXT,
+  community_rating REAL,
+  official_rating TEXT,
+  runtime_ticks INTEGER,
+  container TEXT,
+  size_bytes INTEGER,
+  path TEXT NOT NULL,
+  folder TEXT NOT NULL,
+  date_created TEXT,
+  date_modified TEXT,
+  nfo_path TEXT,
+  series TEXT,
+  collection_type TEXT,
+  provider_ids TEXT,
+  tags TEXT,
+  fingerprint TEXT NOT NULL,
+  change_revision INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatalf("migrate legacy catalog: %v", err)
+	}
+	if _, err := store.DB().Exec(`
+INSERT INTO items(
+  id, library_id, root_path, type, name, path, folder, nfo_path,
+  fingerprint, change_revision, updated_at, sidecar_state
+) VALUES('legacy-item','lib','/media','Movie','Legacy','/media/legacy.mkv','/media',
+  '/media/legacy.nfo','fp',1,1,'{"json":{"size":1,"mtime_ns":2,"sha256":"abc"}}')`); err != nil {
+		t.Fatalf("sidecar_state column missing after migration: %v", err)
+	}
+	state, err := store.LibraryState(context.Background(), "lib")
+	if err != nil {
+		t.Fatalf("LibraryState after migration: %v", err)
+	}
+	if got := state["legacy-item"].SidecarState; got == "" {
+		t.Fatalf("sidecar state was not read after migration: %+v", state)
 	}
 }
 

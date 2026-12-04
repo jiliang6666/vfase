@@ -22,17 +22,21 @@ type dashboardCount struct {
 }
 
 type dashboardLibrary struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Items    int    `json:"items"`
-	Movies   int    `json:"movies"`
-	Series   int    `json:"series"`
-	Episodes int    `json:"episodes"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Items         int    `json:"items"`
+	PlayableItems int    `json:"playable_items"`
+	Titles        int    `json:"titles"`
+	Movies        int    `json:"movies"`
+	Series        int    `json:"series"`
+	Episodes      int    `json:"episodes"`
 }
 
 type overviewData struct {
 	PlaybackMetrics     playbackMetricSnapshot `json:"playback_metrics"`
 	Items               int                    `json:"items"`
+	PlayableItems       int                    `json:"playable_items"`
+	Titles              int                    `json:"titles"`
 	Movies              int                    `json:"movies"`
 	Series              int                    `json:"series"`
 	Episodes            int                    `json:"episodes"`
@@ -72,6 +76,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats := ix.Stats()
+	content := ix.ContentSummary()
 	movies := make([]model.Item, 0, stats.Types[model.TypeMovie])
 	ix.ForEachMatch(index.Query{Types: []string{model.TypeMovie}}, func(item *model.Item) bool {
 		if item.Type == model.TypeMovie {
@@ -98,7 +103,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	topActors := buildActorCounts(actorCounts, actorNames)
 	out := overviewData{
 		PlaybackMetrics: s.playbackMetrics.snapshot(),
-		Items:           stats.Items, Movies: stats.Types[model.TypeMovie], Series: stats.Types[model.TypeSeries],
+		Items:           stats.Items, PlayableItems: content.PlayableItems, Titles: content.Titles,
+		Movies: stats.Types[model.TypeMovie], Series: stats.Types[model.TypeSeries],
 		Episodes: stats.Types[model.TypeEpisode], People: stats.People,
 		Actors: len(actorCounts), Tags: len(tagValues), Studios: len(studioValues), Genres: len(genreValues),
 		UserID: userID, Years: movieYearCounts(movies), Decades: decadeCounts(movies),
@@ -162,12 +168,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, library := range s.currentLibraries() {
 		total, _ := ix.Items(index.Query{LibraryIDs: []string{library.ID}, Limit: 1, WithTotal: true})
+		content := ix.ContentSummaryForLibrary(library.ID)
 		movies, _ := ix.Items(index.Query{LibraryIDs: []string{library.ID}, Type: model.TypeMovie, Limit: 1, WithTotal: true})
 		series, _ := ix.Items(index.Query{LibraryIDs: []string{library.ID}, Type: model.TypeSeries, Limit: 1, WithTotal: true})
 		episodes, _ := ix.Items(index.Query{LibraryIDs: []string{library.ID}, Type: model.TypeEpisode, Limit: 1, WithTotal: true})
 		out.Libraries = append(out.Libraries, dashboardLibrary{
-			ID: library.ID, Name: library.Name, Items: total.Total, Movies: movies.Total,
-			Series: series.Total, Episodes: episodes.Total,
+			ID: library.ID, Name: library.Name, Items: total.Total,
+			PlayableItems: content.PlayableItems, Titles: content.Titles,
+			Movies: movies.Total, Series: series.Total, Episodes: episodes.Total,
 		})
 	}
 	respondOK(w, out)

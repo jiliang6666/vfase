@@ -37,6 +37,8 @@ var Version = "0.1.0-dev"
 
 var indexMutationBatchDelay = 2 * time.Millisecond
 
+var requestBodyReadTimeout = 30 * time.Second
+
 type pendingIndexMutation struct {
 	mutations []index.Mutation
 	done      chan struct{}
@@ -81,6 +83,8 @@ type Server struct {
 	playbackMetrics     playbackMetrics
 	log                 *slog.Logger
 	started             time.Time
+	startupProblems     []string
+	startupErr          error
 
 	scanCtx        context.Context
 	scanCancel     context.CancelFunc
@@ -91,48 +95,72 @@ type Server struct {
 
 // New 创建一个 API 服务。
 func New(cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
+	return NewContext(context.Background(), cfg, store, log)
+}
+
+// NewContext 创建一个 API 服务，并使启动期的存储迁移/加载可被调用方取消。
+func NewContext(ctx context.Context, cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if log == nil {
 		log = slog.Default()
 	}
 	scanCtx, cancel := context.WithCancel(context.Background())
 	analysisCtx, analysisCancel := context.WithCancel(context.Background())
+	var startupProblems []string
+	var startupErr error
 	runtimeSettings, settingsErr := settings.Load(cfg.DataDir, cfg.Analysis)
 	if settingsErr != nil {
 		log.Warn("load runtime settings failed", "error", settingsErr)
+		startupProblems = append(startupProblems, "settings: "+settingsErr.Error())
 		runtimeSettings = settings.Default(cfg.Analysis)
 	}
 	analysisStore, err := featurestore.Open(filepath.Join(cfg.DataDir, "analysis.db"))
 	if err != nil {
 		log.Warn("open analysis store failed", "error", err)
+		startupProblems = append(startupProblems, "analysis: "+err.Error())
 		analysisStore = nil
-	} else if err := analysisStore.Migrate(context.Background()); err != nil {
+	} else if err := analysisStore.Migrate(ctx); err != nil {
 		log.Warn("migrate analysis store failed", "error", err)
+		startupProblems = append(startupProblems, "analysis: "+err.Error())
 		analysisStore.Close()
 		analysisStore = nil
 	}
 	tokenStore, err := tokenstore.Open(filepath.Join(cfg.DataDir, "users.db"))
 	if err != nil {
 		log.Warn("open token store failed", "error", err)
+		startupProblems = append(startupProblems, "tokens: "+err.Error())
+		startupErr = fmt.Errorf("initialize token store: %w", err)
 		tokenStore = nil
-	} else if err := tokenStore.Migrate(context.Background()); err != nil {
+	} else if err := tokenStore.Migrate(ctx); err != nil {
 		log.Warn("migrate token store failed", "error", err)
+		startupProblems = append(startupProblems, "tokens: "+err.Error())
+		startupErr = fmt.Errorf("initialize token store: %w", err)
 		tokenStore.Close()
 		tokenStore = nil
-	} else if err := tokenStore.Load(context.Background()); err != nil {
+	} else if err := tokenStore.Load(ctx); err != nil {
 		log.Warn("load token store failed", "error", err)
+		startupProblems = append(startupProblems, "tokens: "+err.Error())
+		startupErr = fmt.Errorf("initialize token store: %w", err)
 		tokenStore.Close()
 		tokenStore = nil
 	}
 	userStore, err := userstore.Open(filepath.Join(cfg.DataDir, "users.db"))
 	if err != nil {
 		log.Warn("open user store failed", "error", err)
+		startupProblems = append(startupProblems, "users: "+err.Error())
+		startupErr = fmt.Errorf("initialize user store: %w", err)
 		userStore = nil
-	} else if err := userStore.Migrate(context.Background()); err != nil {
+	} else if err := userStore.Migrate(ctx); err != nil {
 		log.Warn("migrate user store failed", "error", err)
+		startupProblems = append(startupProblems, "users: "+err.Error())
+		startupErr = fmt.Errorf("initialize user store: %w", err)
 		userStore.Close()
 		userStore = nil
 	}
 	sc := scanner.New(store, cfg.Sidecar.Primary, cfg.Scan.Workers, log)
+	sc.SetEmit(cfg.Sidecar.Emit)
 	sc.SetFFprobe(cfg.Analysis.FFprobe)
 	feature.MigrateLegacyTrickplayRaw(filepath.Join(cfg.DataDir, "cache", "trickplay"))
 	transcodeMgr := transcode.NewManager(cfg.Analysis.FFmpeg, cfg.ResolvedTranscodeDir(), runtimeSettings.Playback)
@@ -151,6 +179,8 @@ func New(cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
 		thumbnails:          thumbnail.New(filepath.Join(cfg.DataDir, "cache", "images"), 2048),
 		log:                 log,
 		started:             time.Now(),
+		startupProblems:     startupProblems,
+		startupErr:          startupErr,
 		scanCtx:             scanCtx,
 		scanCancel:          cancel,
 		analysisCtx:         analysisCtx,
@@ -170,34 +200,98 @@ func New(cfg config.Config, store *catalog.Store, log *slog.Logger) *Server {
 	return server
 }
 
+// StartupError reports a required dependency failure that must prevent the
+// HTTP listener from starting. Optional analysis storage is reported through
+// /health instead.
+func (s *Server) StartupError() error {
+	return s.startupErr
+}
+
 // Close 停止后台扫描、转码与分析。
 func (s *Server) Close() {
-	s.tasks.mu.Lock()
-	s.scanCancel()
-	s.tasks.mu.Unlock()
-	s.scheduleWG.Wait()
-	s.scheduleJobs.Wait()
-	s.scanWG.Wait()
-	if s.transcoder != nil {
-		s.transcoder.StopAll()
+	_ = s.CloseContext(context.Background())
+}
+
+// CloseContext 在给定期限内停止后台任务并关闭存储。超时会立即返回，
+// 调用方可据此让进程以非零状态退出，避免停机无限等待。
+func (s *Server) CloseContext(ctx context.Context) error {
+	if s.tasks != nil {
+		s.tasks.mu.Lock()
+		if s.scanCancel != nil {
+			s.scanCancel()
+		}
+		s.tasks.mu.Unlock()
+	} else if s.scanCancel != nil {
+		s.scanCancel()
 	}
-	s.analysisWorkMu.Lock()
-	s.analysisCancel()
-	s.analysisWorkMu.Unlock()
-	s.analysisWG.Wait()
+	if s.analysisCancel != nil {
+		s.analysisWorkMu.Lock()
+		s.analysisCancel()
+		s.analysisWorkMu.Unlock()
+	}
+	if err := waitGroupContext(ctx, &s.scheduleWG); err != nil {
+		return fmt.Errorf("wait schedules: %w", err)
+	}
+	if err := waitGroupContext(ctx, &s.scheduleJobs); err != nil {
+		return fmt.Errorf("wait scheduled jobs: %w", err)
+	}
+	if err := waitGroupContext(ctx, &s.scanWG); err != nil {
+		return fmt.Errorf("wait scans: %w", err)
+	}
+	if s.transcoder != nil {
+		if err := runCleanupContext(ctx, s.transcoder.StopAll); err != nil {
+			return fmt.Errorf("stop transcoder: %w", err)
+		}
+	}
+	if err := waitGroupContext(ctx, &s.analysisWG); err != nil {
+		return fmt.Errorf("wait analysis: %w", err)
+	}
+	var errs []error
 	if s.analysis != nil {
-		_ = s.analysis.Close()
+		errs = append(errs, s.analysis.Close())
 	}
 	if s.tokens != nil {
-		_ = s.tokens.Close()
+		errs = append(errs, s.tokens.Close())
 	}
 	if s.users != nil {
-		_ = s.users.Close()
+		errs = append(errs, s.users.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func waitGroupContext(ctx context.Context, group *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() {
+		group.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func runCleanupContext(ctx context.Context, cleanup func()) error {
+	done := make(chan struct{})
+	go func() {
+		cleanup()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 // ReloadIndex 从 catalog.db 重建内存索引。
 func (s *Server) ReloadIndex(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
 	snapshot, err := s.store.LoadSnapshot(ctx)
@@ -213,7 +307,14 @@ func (s *Server) ReloadIndex(ctx context.Context) error {
 			features = loaded
 		}
 	}
-	s.index.Store(index.BuildWithFeatures(snapshot.Items, snapshot.People, features))
+	built, err := index.BuildWithFeaturesContext(ctx, snapshot.Items, snapshot.People, features)
+	if err != nil {
+		return fmt.Errorf("build index: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.index.Store(built)
 	s.log.Info("index reloaded",
 		"items", len(snapshot.Items),
 		"people", len(snapshot.People),
@@ -277,6 +378,7 @@ func (s *Server) flushIndexMutations() {
 		}
 		s.indexMu.Lock()
 		current := s.index.Load()
+		mutations = currentMutations(current, mutations)
 		if next := current.WithMutations(mutations); next != nil {
 			s.index.Store(next)
 		}
@@ -293,6 +395,33 @@ func (s *Server) flushIndexMutations() {
 		}
 		s.indexBatchMu.Unlock()
 	}
+}
+
+// currentMutations 丢弃已经被更高 revision 覆盖的内存写入。
+//
+// 写事务按 SQLite 串行提交，但 API 协程可能在提交后以不同顺序排队发布。
+// 先发布新 revision、后发布旧 revision 时，必须保留数据库中的较新内容。
+func currentMutations(ix *index.Index, mutations []index.Mutation) []index.Mutation {
+	if ix == nil || len(mutations) == 0 {
+		return mutations
+	}
+	seen := make(map[string]int64)
+	filtered := make([]index.Mutation, 0, len(mutations))
+	for _, mutation := range mutations {
+		if mutation.Upsert != nil && mutation.Upsert.ChangeRevision > 0 {
+			id := mutation.Upsert.ID
+			revision := mutation.Upsert.ChangeRevision
+			if previous, ok := seen[id]; ok && previous >= revision {
+				continue
+			}
+			if existing, ok := ix.Item(id); ok && existing.ChangeRevision >= revision {
+				continue
+			}
+			seen[id] = revision
+		}
+		filtered = append(filtered, mutation)
+	}
+	return filtered
 }
 
 // reloadFeatures 只重新读取分析库特征并替换内存索引特征集合，避免重复读取 catalog.db。
@@ -414,7 +543,7 @@ func (s *Server) Handler() http.Handler {
 		respondError(w, CodeNotFound)
 	})
 
-	return s.withMiddleware(mux)
+	return s.withMiddleware(withRequestBodyDeadline(mux))
 }
 
 // route 注册一个带方法的处理器，并为同一路径注册"方法不允许"兜底。
@@ -459,6 +588,33 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// withRequestBodyDeadline 为普通写请求设置请求体读取期限。GET 流式响应
+// 不设置该期限，避免影响 SSE、HLS 与长下载。
+func withRequestBodyDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !requestHasBody(r.Method) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		controller := http.NewResponseController(w)
+		if err := controller.SetReadDeadline(time.Now().Add(requestBodyReadTimeout)); err == nil {
+			defer func() {
+				_ = controller.SetReadDeadline(time.Time{})
+			}()
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func requestHasBody(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
 // libraryByID 按 ID 查找配置中的媒体库。
 func (s *Server) libraryByID(id string) (config.Library, bool) {
 	for _, library := range s.currentLibraries() {
@@ -495,13 +651,42 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		items, people, analyzed = stats.Items, stats.People, stats.Analyzed
 	}
 	lastScan, _ := s.store.LastScanAt(r.Context())
-	respondOK(w, map[string]interface{}{
+	components := map[string]string{
+		"catalog":  "ok",
+		"users":    "ok",
+		"tokens":   "ok",
+		"analysis": "ok",
+	}
+	degraded := false
+	if s.users == nil {
+		components["users"] = "unavailable"
+		degraded = true
+	}
+	if s.tokens == nil {
+		components["tokens"] = "unavailable"
+		degraded = true
+	}
+	if s.analysis == nil {
+		components["analysis"] = "unavailable"
+		degraded = true
+	}
+	payload := map[string]interface{}{
 		"status":       "ok",
 		"items":        items,
 		"people":       people,
 		"analyzed":     analyzed,
 		"last_scan_at": lastScan,
-	})
+		"components":   components,
+	}
+	if degraded {
+		payload["status"] = "degraded"
+		if len(s.startupProblems) > 0 {
+			payload["problems"] = append([]string(nil), s.startupProblems...)
+		}
+		writeJSON(w, http.StatusServiceUnavailable, envelope{Code: CodeInternal, Data: payload, Message: "degraded"})
+		return
+	}
+	respondOK(w, payload)
 }
 
 // handleStatus 处理 GET /api/v1/status。
@@ -510,8 +695,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	stats := index.Stats{}
+	content := index.ContentStats{}
 	if ix != nil {
 		stats = ix.Stats()
+		content = ix.ContentSummary()
 	}
 	lastScan, _ := s.store.LastScanAt(r.Context())
 	indexVersion := uint64(0)
@@ -522,6 +709,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"version":        Version,
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
 		"items":          stats.Items,
+		"playable_items": content.PlayableItems,
+		"titles":         content.Titles,
 		"people":         stats.People,
 		"libraries":      len(s.currentLibraries()),
 		"types":          stats.Types,
@@ -572,15 +761,18 @@ func (s *Server) handleLibraryStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	total, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Limit: 1, WithTotal: true})
+	content := ix.ContentSummaryForLibrary(id)
 	movies, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Type: model.TypeMovie, Limit: 1, WithTotal: true})
 	series, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Type: model.TypeSeries, Limit: 1, WithTotal: true})
 	episodes, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Type: model.TypeEpisode, Limit: 1, WithTotal: true})
 	respondOK(w, map[string]interface{}{
-		"library_id": id,
-		"items":      total.Total,
-		"movies":     movies.Total,
-		"series":     series.Total,
-		"episodes":   episodes.Total,
+		"library_id":     id,
+		"items":          total.Total,
+		"playable_items": content.PlayableItems,
+		"titles":         content.Titles,
+		"movies":         movies.Total,
+		"series":         series.Total,
+		"episodes":       episodes.Total,
 	})
 }
 

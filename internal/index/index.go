@@ -6,6 +6,7 @@
 package index
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -138,6 +139,19 @@ func Build(items []model.Item, people []model.Person) *Index {
 
 // BuildWithFeatures 构建带视频特征的内存索引。
 func BuildWithFeatures(items []model.Item, people []model.Person, features []feature.Feature) *Index {
+	ix, _ := BuildWithFeaturesContext(context.Background(), items, people, features)
+	return ix
+}
+
+// BuildWithFeaturesContext 与 BuildWithFeatures 相同，但允许在长构建中取消。
+// 取消时返回 nil 索引，调用方不得发布半成品。
+func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []model.Person, features []feature.Feature) (*Index, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	buildCounter.Add(1)
 	ix := &Index{
 		version:        versionCounter.Add(1),
@@ -173,6 +187,9 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 			ix.features[value.ItemID] = value
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// 目录条目按 ID 去重，后写入的覆盖先写入的。
 	itemMap := make(map[string]model.Item, len(items))
@@ -186,6 +203,9 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 	sort.Slice(ix.items, func(i, j int) bool { return ix.items[i].ID < ix.items[j].ID })
 	ix.bitWords = bitsetWords(len(ix.items))
 	ix.removed = makeBitset(len(ix.items))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	personMap := make(map[string]model.Person, len(people))
 	for _, person := range people {
@@ -196,11 +216,19 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 		ix.people = append(ix.people, person)
 	}
 	sort.Slice(ix.people, func(i, j int) bool { return ix.people[i].ID < ix.people[j].ID })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	libraries := make(map[string]struct{})
 	types := make(map[string]int)
 
 	for position := range ix.items {
+		if position%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		item := &ix.items[position]
 		id := item.ID
 		ix.itemIndex[id] = position
@@ -305,17 +333,32 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 		ix.personIndex[person.ID] = position
 		ix.peopleHaystack[person.ID] = strings.ToLower(person.Name + " " + person.OriginalName)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	ix.buildOrders()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ix.buildPeopleOrder()
 	ix.buildLookupTables()
 	ix.buildAggregateOrders()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	compactPostings(ix.tagBits, ix.bitWords)
 	compactPostings(ix.studioBits, ix.bitWords)
 	compactPostings(ix.personBits, ix.bitWords)
 	compactPostings(ix.actorBits, ix.bitWords)
 	ix.buildFeatureIDF()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ix.buildSimilarityVectors()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	ix.stats = Stats{
 		Items:     len(ix.items),
@@ -323,13 +366,21 @@ func BuildWithFeatures(items []model.Item, people []model.Person, features []fea
 		Libraries: len(libraries),
 		Types:     types,
 	}
-	for _, item := range ix.items {
+	for position, item := range ix.items {
+		if position%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if value, ok := ix.features[item.ID]; ok &&
 			value.Valid() && value.Fingerprint == item.Fingerprint {
 			ix.stats.Analyzed++
 		}
 	}
-	return ix
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return ix, nil
 }
 
 // buildFeatureIDF 为标签与题材计算平滑 IDF，稀有标签获得更高权重。

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -37,6 +38,25 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	ffmpeg := flags.String("ffmpeg", "", "覆盖 ffmpeg 路径")
 	ffprobe := flags.String("ffprobe", "", "覆盖 ffprobe 路径")
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintf(stderr, "vfast analyze: unexpected argument %q\n", flags.Arg(0))
+		flags.Usage()
+		return 2
+	}
+	switch {
+	case *limit < 0:
+		fmt.Fprintln(stderr, "vfast analyze: -limit must be non-negative")
+		return 2
+	case *workers < 0:
+		fmt.Fprintln(stderr, "vfast analyze: -workers must be non-negative")
+		return 2
+	case *frames < 0:
+		fmt.Fprintln(stderr, "vfast analyze: -frames must be non-negative")
 		return 2
 	}
 
@@ -166,7 +186,9 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			value, err := extractor.Extract(ctx, item.Path)
 			if err != nil {
 				if ctx.Err() == nil {
-					_ = features.SaveFailed(ctx, item.ID, item.Fingerprint, started, err)
+					if saveErr := features.SaveFailed(ctx, item.ID, item.Fingerprint, started, err); saveErr != nil {
+						logger.Error("save analysis failure state failed", "item_id", item.ID, "error", saveErr)
+					}
 					logger.Warn("analyze failed", "item_id", item.ID, "path", item.Path, "error", err)
 					failCount.Add(1)
 				}

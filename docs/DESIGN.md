@@ -164,7 +164,8 @@ CREATE TABLE items (
   tags TEXT,                   -- JSON array
   fingerprint TEXT NOT NULL,
   sidecar_state TEXT,          -- JSON：各格式 sidecar 的最后写入状态
-  updated_at INTEGER NOT NULL  -- unix 秒，供"变更条目"查询
+  change_revision INTEGER NOT NULL, -- 全局单调写入序号，供"变更条目"游标
+  updated_at INTEGER NOT NULL  -- unix 秒，供展示与兼容索引
 );
 
 CREATE INDEX idx_items_type       ON items(type);

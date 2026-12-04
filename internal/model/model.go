@@ -63,6 +63,7 @@ type Item struct {
 	ProviderIDs     map[string]string `json:"provider_ids,omitempty"`
 	Tags            []string          `json:"tags,omitempty"`
 	Fingerprint     string            `json:"fingerprint"`
+	ChangeRevision  int64             `json:"change_revision,omitempty"`
 	UpdatedAt       int64             `json:"updated_at"`
 
 	Genres  []string      `json:"genres,omitempty"`

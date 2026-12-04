@@ -4,6 +4,7 @@
 /vfast
 /medialite
 /.codegraph/
+/.loop-review/
 /.env
 /.env.*
 !/.env.example

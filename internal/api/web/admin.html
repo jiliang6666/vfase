@@ -774,11 +774,8 @@
     .library-progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s ease; }
     .library-progress.failed .library-progress-track span { background: var(--danger); }
     .library-progress.succeeded .library-progress-track span { background: var(--signal); }
-    .library-progress.indeterminate .library-progress-track span { width: 32%; animation: library-progress-pulse 1.2s ease-in-out infinite alternate; }
-    @keyframes library-progress-pulse { from { transform: translateX(-18%); } to { transform: translateX(210%); } }
     @media (prefers-reduced-motion: reduce) {
       .library-progress-track span { transition: none; }
-      .library-progress.indeterminate .library-progress-track span { animation: none; }
     }
     .library-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
     .library-actions .button { white-space: nowrap; }
@@ -2746,23 +2743,19 @@
     }
 
     function renderLibraryScanProgress() {
-      const scanActive = Array.from(state.libraryScanProgress.values()).some(libraryScanActive);
       for (const item of $("libraryList").querySelectorAll("[data-library-id]")) {
         const progress = state.libraryScanProgress.get(item.getAttribute("data-library-id"));
         const footer = item.querySelector(".library-progress");
-        const visible = progress && (scanActive || progress.status === "failed");
-        footer.classList.toggle("hidden", !visible);
+        footer.classList.toggle("hidden", !progress);
         if (!progress) continue;
         const {status, phase} = progress;
         const total = Math.max(0, Number(progress.total) || 0);
         const processed = Math.max(0, Math.min(total, Number(progress.processed) || 0));
-        const percent = status === "succeeded" ? 100 : (total ? Math.round(100 * processed / total) : 0);
-        const indeterminate = status === "running" && (phase === "discover" || !total);
+        const percent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
         const states = {pending: "等待扫描", succeeded: "扫描完成", failed: "扫描失败", skipped: "已跳过"};
         const phases = {discover: "正在查找媒体文件", ingest: "正在扫描", index: "正在更新索引"};
         const label = states[status] || phases[phase] || "正在扫描";
-        const count = total ? `${processed} / ${total} · ${percent}%` : (status === "succeeded" ? "100%" : "");
-        footer.classList.toggle("indeterminate", indeterminate);
+        const count = total ? `${processed} / ${total} · ${percent}%` : `${percent}%`;
         footer.classList.toggle("failed", status === "failed");
         footer.classList.toggle("succeeded", status === "succeeded");
         footer.querySelector(".library-progress-label").textContent =
@@ -2770,13 +2763,8 @@
         footer.querySelector(".library-progress-count").textContent = count;
         const track = footer.querySelector(".library-progress-track");
         track.setAttribute("aria-valuetext", [label, count].filter(Boolean).join("，"));
-        if (indeterminate) {
-          track.removeAttribute("aria-valuenow");
-          track.children[0].removeAttribute("style");
-        } else {
-          track.setAttribute("aria-valuenow", String(percent));
-          track.children[0].setAttribute("style", `width:${percent}%`);
-        }
+        track.setAttribute("aria-valuenow", String(percent));
+        track.children[0].setAttribute("style", `width:${percent}%`);
       }
     }
 
@@ -2823,12 +2811,13 @@
         state.libraryError = "";
         const previousProgress = state.libraryScanProgress;
         const nextProgress = new Map(Object.entries(data.scan_progress || {}));
-        const wasActive = Array.from(previousProgress.values()).some(libraryScanActive);
+        const previousTaskIDs = new Set(Array.from(previousProgress.values()).filter(libraryScanActive).map((item) => item.task_id));
         const nextActive = Array.from(nextProgress.values()).some(libraryScanActive);
         state.libraryScanProgress = nextProgress;
         if (changed) renderMovieLibraryOptions();
-        if (wasActive && !nextActive) {
-          const failed = Array.from(nextProgress.values()).some((item) => item.status === "failed");
+        if (previousTaskIDs.size && !nextActive) {
+          const failed = Array.from(nextProgress.values()).some((item) =>
+            previousTaskIDs.has(item.task_id) && (item.status === "failed" || item.status === "skipped"));
           setLibraryListStatus(
             failed ? "扫描已结束，部分媒体库失败；可查看对应卡片后重试。" : "扫描已完成，索引和统计已更新。",
             failed
@@ -2968,7 +2957,8 @@
             status: "pending",
             phase: "discover",
             processed: 0,
-            total: 0
+            total: 0,
+            percent: 0
           });
         }
         setLibraryListStatus(`已启动${label}的扫描，进度会显示在各媒体库内。`);
@@ -3187,9 +3177,10 @@
 
     function renderStatus() {
       $("timezone").textContent = state.timezone || "—";
-      $("statItems").textContent = state.runtime.items ?? "—";
+      $("statItems").textContent = state.runtime.playable_items ?? state.runtime.items ?? "—";
       const itemTypes = state.runtime.types;
-      $("statMovies").textContent = itemTypes ? (itemTypes.Movie ?? 0) : "—";
+      $("statMovies").textContent = state.runtime.titles ??
+        (itemTypes ? (itemTypes.Movie ?? 0) + (itemTypes.Series ?? 0) : "—");
       $("statAnalyzed").textContent = state.runtime.analyzed ?? "—";
       $("statPending").textContent = state.runtime.pending ?? "—";
       $("statFailed").textContent = state.runtime.feature_failed ?? "—";
@@ -3408,6 +3399,8 @@
       if (!data) return;
       renderPlaybackMetrics(data.playback_metrics);
       const set = (id, value) => { if ($(id)) $(id).textContent = value ?? "—"; };
+      set("statItems", data.playable_items ?? data.items);
+      set("statMovies", data.titles ?? (Number(data.movies || 0) + Number(data.series || 0)));
       set("statSeries", data.series);
       set("statEpisodes", data.episodes);
       set("statActors", data.actors);
@@ -3421,8 +3414,9 @@
       set("statRecent30", data.recent_30d);
       set("statAvgPlays", data.movies ? (Number(data.plays || 0) / data.movies).toFixed(1) : "0.0");
       renderBarList("overviewLibraries", (data.libraries || []).map((item) => ({
-        name: `${item.name} · ${item.movies} 影片 / ${item.series || 0} 剧集 / ${item.episodes || 0} 单集 / ${item.items} 条目`,
-        count: item.items
+        name: `${item.name} · ${item.titles ?? ((item.movies || 0) + (item.series || 0))} 影片 / ` +
+          `${item.episodes || 0} 单集 / ${item.playable_items ?? item.items} 条目`,
+        count: item.playable_items ?? item.items
       })), 12);
       renderBarList("overviewYears", data.years, (data.years || []).length);
       renderBarList("overviewDecades", data.decades, (data.decades || []).length);
@@ -4707,7 +4701,11 @@
       if (currentPage === "libraries" && state.connectedToken && !state.libraryLoadBusy &&
           !state.librarySaveBusy && !document.hidden) {
         loadLibraries(state.connectedToken, true);
-      } else if (currentPage === "schedules" && state.connectedToken && !state.scheduleBusy && !document.hidden) {
+      }
+    }, 1000);
+
+    setInterval(() => {
+      if (currentPage === "schedules" && state.connectedToken && !state.scheduleBusy && !document.hidden) {
         loadSchedules();
       } else if (currentPage === "playback" && state.connectedToken && !state.playbackBusy && !document.hidden) {
         loadPlaybackStatus();

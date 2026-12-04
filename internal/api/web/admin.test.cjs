@@ -1543,9 +1543,9 @@ test('定时任务最近执行与说明、记录保持可见间距', async () =>
 test('概览分别显示条目总数和影片数，状态刷新后同步更新', async () => {
   let settingsCalls = 0;
   const counts = [
-    {items: 4, types: {Movie: 2, Series: 1, Episode: 1}},
-    {items: 5, types: {Movie: 3, Series: 1, Episode: 1}},
-    {items: 1, types: {Episode: 1}},
+    {items: 4, playable_items: 3, titles: 2, types: {Movie: 2, Series: 1, Episode: 1}},
+    {items: 5, playable_items: 4, titles: 3, types: {Movie: 3, Series: 1, Episode: 1}},
+    {items: 2, playable_items: 1, titles: 0, types: {Series: 1, Episode: 1}},
   ];
   const harness = createHarness(async (call) => {
     if (call.url === '/api/v1/settings') {
@@ -1566,10 +1566,10 @@ test('概览分别显示条目总数和影片数，状态刷新后同步更新',
   const movies = harness.document.getElementById('statMovies');
   assert.equal(movies.textContent, '—');
   await harness.connect('admin-token');
-  assert.equal(items.textContent, '4');
+  assert.equal(items.textContent, '3');
   assert.equal(movies.textContent, '2');
   await harness.context.refreshRuntimeStatus('admin-token');
-  assert.equal(items.textContent, '5');
+  assert.equal(items.textContent, '4');
   assert.equal(movies.textContent, '3');
   await harness.context.refreshRuntimeStatus('admin-token');
   assert.equal(items.textContent, '1');
@@ -1658,6 +1658,7 @@ test('媒体库扫描位于卡片操作区，支持单库和全量扫描', async
 });
 
 test('扫描进度显示在对应媒体库卡片底部', async () => {
+  let finished = false;
   const harness = createHarness(async (call) => {
     if (call.url === '/api/v1/settings') {
       return jsonResponse({settings: sampleSettings, runtime: {analysis_available: true}});
@@ -1669,9 +1670,12 @@ test('扫描进度显示在对应媒体库卡片底部', async () => {
           {id: 'lib', name: 'Lib', enabled: true, roots: ['/media/lib']},
           {id: 'empty', name: 'Empty', enabled: true, roots: ['/media/empty']}
         ],
-        scan_progress: {
-          lib: {task_id: 'task-1', status: 'running', phase: 'ingest', processed: 12, total: 40},
-          empty: {task_id: 'task-1', status: 'pending', phase: 'discover', processed: 0, total: 0}
+        scan_progress: finished ? {
+          lib: {task_id: 'task-1', status: 'succeeded', phase: 'done', processed: 40, total: 40, percent: 100},
+          empty: {task_id: 'task-1', status: 'succeeded', phase: 'done', processed: 0, total: 0, percent: 100}
+        } : {
+          lib: {task_id: 'task-1', status: 'running', phase: 'ingest', processed: 12, total: 40, percent: 41},
+          empty: {task_id: 'task-1', status: 'running', phase: 'discover', processed: 0, total: 0, percent: 7}
         }
       });
     }
@@ -1684,16 +1688,27 @@ test('扫描进度显示在对应媒体库卡片底部', async () => {
   const track = progress.querySelector('.library-progress-track');
   assert.doesNotMatch(progress.className, /\bhidden\b/, '正在扫描的库应显示进度条');
   assert.match(progress.textContent, /正在扫描/);
-  assert.match(progress.textContent, /12 \/ 40 · 30%/);
-  assert.equal(track.getAttribute('aria-valuenow'), '30');
+  assert.match(progress.textContent, /12 \/ 40 · 41%/);
+  assert.equal(track.getAttribute('aria-valuenow'), '41');
   assert.equal(progress.parentNode, lib, '进度条应位于媒体库卡片内');
 
   const empty = harness.document.querySelector('[data-library-id="empty"]');
   const emptyProgress = empty.querySelector('.library-progress');
-  assert.match(emptyProgress.textContent, /等待扫描/);
+  assert.match(emptyProgress.textContent, /正在查找媒体文件/);
+  assert.match(emptyProgress.textContent, /7%/);
+  assert.equal(emptyProgress.querySelector('.library-progress-track').getAttribute('aria-valuenow'), '7');
   assert.doesNotMatch(emptyProgress.className, /indeterminate/);
   assert.equal(harness.document.getElementById('scanAllLibraries').disabled, true,
     '已有扫描运行时不能重复启动全量扫描');
+
+  finished = true;
+  harness.intervals.find((timer) => timer.delay === 1000).callback();
+  await harness.settle();
+  assert.match(progress.textContent, /扫描完成.*40 \/ 40 · 100%/);
+  assert.equal(track.getAttribute('aria-valuenow'), '100');
+  assert.match(emptyProgress.textContent, /扫描完成.*100%/);
+  assert.doesNotMatch(emptyProgress.className, /\bhidden\b/);
+  assert.equal(harness.document.getElementById('scanAllLibraries').disabled, false);
 });
 
 test('接口文档按原生与 Jellyfin 分组展示、可搜索并复制 curl', async () => {

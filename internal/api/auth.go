@@ -15,6 +15,8 @@ const (
 	accessNone accessLevel = iota
 	// accessRead 允许只读接口。
 	accessRead
+	// accessUser 允许 Jellyfin 用户数据写入，但不允许修改媒体文件。
+	accessUser
 	accessWrite
 	// accessAdmin 允许管理令牌。
 	accessAdmin

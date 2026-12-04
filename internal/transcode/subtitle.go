@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -21,7 +20,7 @@ var (
 
 // ConvertFileToWebVTT 读取磁盘上的 .vtt/.srt/.ass/.ssa 字幕并转换为 WebVTT 字节。
 func ConvertFileToWebVTT(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
+	data, _, err := readExternalSubtitle(path)
 	if err != nil {
 		return nil, err
 	}

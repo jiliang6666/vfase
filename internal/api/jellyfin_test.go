@@ -189,6 +189,54 @@ func TestJellyfinCompatibilityReadSurface(t *testing.T) {
 	}
 }
 
+func TestJellyfinReadKeyCannotMintMediaWriteToken(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+
+	resp, raw := jellyfinRequest(t, http.MethodPost, env.server.URL+"/Users/AuthenticateByName", "read-token",
+		`{"Username":"vfast","Pw":""}`)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read key authenticate = %d %s", resp.StatusCode, raw)
+	}
+
+	resp, raw = jellyfinRequest(t, http.MethodPost, env.server.URL+"/Users/AuthenticateByName", "admin-token",
+		`{"Username":"vfast","Pw":""}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin authenticate = %d %s", resp.StatusCode, raw)
+	}
+	auth := decodeJSON[jellyfinAuthResult](t, raw)
+	_, raw = jellyfinRequest(t, http.MethodGet,
+		env.server.URL+"/Items?Limit=1&IncludeItemTypes=Movie", "admin-token", "")
+	item := decodeJSON[jellyfinItemPage](t, raw).Items[0]
+	mediaPath := item.MediaSources[0].Path
+
+	resp, raw = jellyfinRequest(t, http.MethodDelete,
+		env.server.URL+"/Items/"+item.ID, auth.AccessToken, "")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user token delete = %d %s", resp.StatusCode, raw)
+	}
+	if _, err := os.Stat(mediaPath); err != nil {
+		t.Fatalf("media file changed after forbidden delete: %v", err)
+	}
+
+	resp, raw = jellyfinRequest(t, http.MethodPost,
+		env.server.URL+"/Items/"+item.ID, auth.AccessToken, `{"Name":"forbidden"}`)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user token metadata update = %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = jellyfinRequest(t, http.MethodPost,
+		env.server.URL+"/Items/"+item.ID+"/Images/Primary/0", auth.AccessToken, "not-base64")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("user token image upload = %d %s", resp.StatusCode, raw)
+	}
+
+	resp, raw = jellyfinRequest(t, http.MethodPost,
+		env.server.URL+"/UserFavoriteItems/"+item.ID+"?UserId="+auth.User.ID, auth.AccessToken, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("user token favorite = %d %s", resp.StatusCode, raw)
+	}
+}
+
 func TestJellyfinUserDataPlaybackAndScheduledRefresh(t *testing.T) {
 	env := newTestEnv(t)
 	env.scan(t)
@@ -369,6 +417,36 @@ func TestJellyfinWriteAndDeleteSurface(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.root, "API-001", "API-001.mkv")); !os.IsNotExist(err) {
 		t.Fatalf("media file still exists: %v", err)
+	}
+}
+
+func TestJellyfinMetadataUpdatePreservesSidecarExtensions(t *testing.T) {
+	env := newTestEnv(t)
+	nfoPath := filepath.Join(env.root, "API-001", "API-001.nfo")
+	if err := os.WriteFile(nfoPath, []byte(preservedSidecarNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.scan(t)
+	items := env.srv.currentIndex().AllItems()
+	if len(items) != 1 {
+		t.Fatalf("items = %d", len(items))
+	}
+	resp, raw := jellyfinRequest(t, http.MethodPost,
+		env.server.URL+"/Items/"+items[0].ID, "admin-token", `{"Overview":"Jellyfin overview"}`)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("jellyfin metadata update = %d %s", resp.StatusCode, raw)
+	}
+	data, err := os.ReadFile(nfoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wanted := range []string{
+		"Jellyfin overview", "preserved tagline", "2024-01-02 03:04:05",
+		"BluRay", "https://example.com/actor.jpg", "<customtag>keep-me</customtag>",
+	} {
+		if !strings.Contains(string(data), wanted) {
+			t.Fatalf("jellyfin update lost %q:\n%s", wanted, data)
+		}
 	}
 }
 

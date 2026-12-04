@@ -77,6 +77,38 @@ Dialogue: 0,0:00:05.1,0:00:06.1234,Default,,0,0,0,,{\i1}Styled{\i0}
 	}
 }
 
+func TestSubtitleReadersRejectOversizedSources(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "small.srt")
+	if err := os.WriteFile(path, []byte("1234"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := readSubtitleFileLimited(path, 4); err != nil || string(data) != "1234" {
+		t.Fatalf("exact limit = %q, %v", data, err)
+	}
+	if _, _, err := readSubtitleFileLimited(path, 3); !errors.Is(err, errSubtitleTooLarge) {
+		t.Fatalf("over limit = %v", err)
+	}
+
+	oversized := filepath.Join(t.TempDir(), "oversized.srt")
+	if err := os.WriteFile(oversized, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(oversized, maxSubtitleBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readExternalSubtitle(oversized); !errors.Is(err, errSubtitleTooLarge) {
+		t.Fatalf("transcoder read = %v", err)
+	}
+	if _, err := ConvertFileToWebVTT(oversized); !errors.Is(err, errSubtitleTooLarge) {
+		t.Fatalf("fallback read = %v", err)
+	}
+	mgr := NewManager("", filepath.Join(t.TempDir(), "work"), settings.Playback{})
+	t.Cleanup(mgr.StopAll)
+	if _, err := mgr.PrepareExternalSubtitle(t.Context(), oversized); !errors.Is(err, errSubtitleTooLarge) {
+		t.Fatalf("prepared external read = %v", err)
+	}
+}
+
 func TestPrepareExternalSubtitleCachesAndInvalidates(t *testing.T) {
 	var nilMgr *Manager
 	if _, err := nilMgr.PrepareExternalSubtitle(t.Context(), ""); !errors.Is(err, ErrUnsupportedSubtitle) {

@@ -281,6 +281,41 @@ func TestNewSchemaIssuesWriteTokenAcrossRestartAndRevoke(t *testing.T) {
 	}
 }
 
+func TestRevokeRemovesTokenBeforeReloadFailure(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	target, err := store.Create(ctx, "target", RoleRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Create(ctx, "other", RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.loadActive = func(context.Context) error {
+		return errors.New("injected reload failure")
+	}
+	if _, err := store.Revoke(ctx, target.Token.ID); err == nil {
+		t.Fatal("revoke should report the reload failure")
+	}
+	if _, ok := store.Authenticate(target.Secret); ok {
+		t.Fatal("revoked token survived a failed reload")
+	}
+	if role, ok := store.Authenticate(other.Secret); !ok || role != RoleAdmin {
+		t.Fatalf("other token = %q %v", role, ok)
+	}
+	store.loadActive = nil
+	if err := store.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Authenticate(target.Secret); ok {
+		t.Fatal("revoked token returned after reload")
+	}
+	if _, ok := store.Authenticate(other.Secret); !ok {
+		t.Fatal("other token missing after reload")
+	}
+}
+
 func TestLegacyMigrationPreservesTokensAndEnablesWrite(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "users.db")

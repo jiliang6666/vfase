@@ -11,6 +11,8 @@ import (
 	"vfast/internal/model"
 )
 
+const relatedLimitMaximum = 200
+
 // itemView 在条目上附加元数据完整度信息。
 type itemView struct {
 	model.Item
@@ -131,14 +133,10 @@ func (s *Server) handleItemRelated(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeInternal)
 		return
 	}
-	limit := 20
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		value, err := strconv.Atoi(raw)
-		if err != nil {
-			respondError(w, CodeInvalidParam)
-			return
-		}
-		limit = value
+	limit, code := parseRelatedLimit(r.URL.Query().Get("limit"), 20)
+	if code != CodeOK {
+		respondError(w, code)
+		return
 	}
 	related := ix.WithSimilarityWeights(s.currentSettings().Similarity).Related(r.PathValue("id"), limit)
 	if related.Item.ID == "" {
@@ -222,14 +220,10 @@ func (s *Server) handlePersonItems(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
-	limit := 200
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		value, err := strconv.Atoi(raw)
-		if err != nil {
-			respondError(w, CodeInvalidParam)
-			return
-		}
-		limit = value
+	limit, code := parseRelatedLimit(r.URL.Query().Get("limit"), relatedLimitMaximum)
+	if code != CodeOK {
+		respondError(w, code)
+		return
 	}
 	items := ix.PersonItems(person.ID, limit)
 	respondOK(w, map[string]interface{}{
@@ -259,14 +253,10 @@ func (s *Server) handlePersonRelated(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
-	limit := 20
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		value, err := strconv.Atoi(raw)
-		if err != nil {
-			respondError(w, CodeInvalidParam)
-			return
-		}
-		limit = value
+	limit, code := parseRelatedLimit(r.URL.Query().Get("limit"), 20)
+	if code != CodeOK {
+		respondError(w, code)
+		return
 	}
 	items := ix.PersonItems(person.ID, 200)
 	// 先统计共同作品数，再按次数和姓名稳定排序。
@@ -301,10 +291,23 @@ func (s *Server) handlePersonRelated(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleChanges 处理 GET /api/v1/changes?since=<unix>。
+// parseRelatedLimit 校验人物与关联接口的数量参数，允许省略并使用默认值。
+func parseRelatedLimit(raw string, fallback int) (int, int) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, CodeOK
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 || value > relatedLimitMaximum {
+		return 0, CodeInvalidParam
+	}
+	return value, CodeOK
+}
+
+// handleChanges 处理 GET /api/v1/changes。
 //
-// 权限：read。返回 updated_at 大于 since 的条目，按更新时间升序。
-// since 非法返回 1001；省略 since 时返回当前索引中的全部条目。
+// 权限：read。after_revision 是精确的无重复游标；旧 since 参数按 Unix
+// 秒包含式返回，宁可重复也不漏掉同秒更新。响应始终包含 next_revision。
 func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
@@ -320,7 +323,24 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		}
 		since = value
 	}
-	respondOK(w, map[string]interface{}{"items": viewItems(ix.Changes(since))})
+	var afterRevision *int64
+	if raw := r.URL.Query().Get("after_revision"); raw != "" {
+		revision, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || revision < 0 {
+			respondError(w, CodeInvalidParam)
+			return
+		}
+		afterRevision = &revision
+	}
+	page, err := s.store.Changes(r.Context(), afterRevision, since)
+	if err != nil {
+		respondError(w, CodeInternal)
+		return
+	}
+	respondOK(w, map[string]interface{}{
+		"items":         viewItems(page.Items),
+		"next_revision": page.NextRevision,
+	})
 }
 
 // handleIncomplete 处理 GET /api/v1/incomplete。

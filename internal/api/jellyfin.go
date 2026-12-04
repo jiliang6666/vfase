@@ -49,7 +49,7 @@ func (s *Server) jellyfinCredential(r *http.Request) (jellyfinCredential, authOu
 	}
 	if s.users != nil {
 		if user, err := s.users.ValidateToken(r.Context(), token); err == nil {
-			return jellyfinCredential{level: accessWrite, userID: user.ID}, authOK
+			return jellyfinCredential{level: accessUser, userID: user.ID}, authOK
 		}
 	}
 	return jellyfinCredential{}, authInvalid
@@ -82,8 +82,8 @@ func (s *Server) registerJellyfinRoutes(mux *http.ServeMux) {
 	s.jellyfinRoute(mux, "GET /System/Info", accessRead, s.handleJellyfinSystemInfo)
 	s.jellyfinRoute(mux, "GET /System/Configuration", accessRead, s.handleJellyfinSystemConfiguration)
 	s.jellyfinRoute(mux, "GET /Users", accessRead, s.handleJellyfinUsers)
-	s.jellyfinRoute(mux, "GET /Users/Me", accessWrite, s.handleJellyfinUsersMe)
-	s.jellyfinRoute(mux, "POST /Users/AuthenticateByName", accessRead, s.handleJellyfinAuthenticate)
+	s.jellyfinRoute(mux, "GET /Users/Me", accessUser, s.handleJellyfinUsersMe)
+	s.jellyfinRoute(mux, "POST /Users/AuthenticateByName", accessWrite, s.handleJellyfinAuthenticate)
 
 	s.jellyfinRoute(mux, "GET /UserViews", accessRead, s.handleJellyfinViews)
 	s.jellyfinRoute(mux, "GET /Users/{userId}/Views", accessRead, s.handleJellyfinViews)
@@ -109,33 +109,33 @@ func (s *Server) registerJellyfinRoutes(mux *http.ServeMux) {
 	s.jellyfinRoute(mux, "GET /Studios", accessRead, s.handleJellyfinStudios)
 
 	s.jellyfinRoute(mux, "GET /UserItems/{itemId}/UserData", accessRead, s.handleJellyfinUserDataGet)
-	s.jellyfinRoute(mux, "POST /UserItems/{itemId}/UserData", accessWrite, s.handleJellyfinUserDataPost)
+	s.jellyfinRoute(mux, "POST /UserItems/{itemId}/UserData", accessUser, s.handleJellyfinUserDataPost)
 	for _, path := range []string{
 		"POST /UserFavoriteItems/{id}", "DELETE /UserFavoriteItems/{id}",
 		"POST /Users/{userId}/FavoriteItems/{id}", "DELETE /Users/{userId}/FavoriteItems/{id}",
 	} {
-		s.jellyfinRoute(mux, path, accessWrite, s.handleJellyfinFavorite)
+		s.jellyfinRoute(mux, path, accessUser, s.handleJellyfinFavorite)
 	}
 	for _, path := range []string{
 		"POST /UserPlayedItems/{id}", "DELETE /UserPlayedItems/{id}",
 		"POST /Users/{userId}/PlayedItems/{id}", "DELETE /Users/{userId}/PlayedItems/{id}",
 	} {
-		s.jellyfinRoute(mux, path, accessWrite, s.handleJellyfinPlayed)
+		s.jellyfinRoute(mux, path, accessUser, s.handleJellyfinPlayed)
 	}
 
-	s.jellyfinRoute(mux, "POST /Items/{id}/PlaybackInfo", accessWrite, s.handleJellyfinPlaybackInfo)
+	s.jellyfinRoute(mux, "POST /Items/{id}/PlaybackInfo", accessUser, s.handleJellyfinPlaybackInfo)
 	s.jellyfinRoute(mux, "GET /Videos/{id}/stream", accessRead, s.handleJellyfinStream)
 	s.jellyfinRoute(mux, "GET /Videos/{id}/master.m3u8", accessRead, s.handleJellyfinMasterPlaylist)
 	s.jellyfinRoute(mux, "GET /Videos/{id}/hls/{sessionId}/{file}", accessRead, s.handleJellyfinHLSFile)
 	s.jellyfinRoute(mux, "GET /Videos/{id}/{sourceId}/Subtitles/{index}/Stream.vtt", accessRead, s.handleJellyfinSubtitleVTT)
 	s.jellyfinRoute(mux, "GET /Videos/{id}/{sourceId}/Subtitles/{index}/Stream.sup", accessRead, s.handleJellyfinSubtitleSUP)
 	s.jellyfinRoute(mux, "GET /Videos/{id}/{sourceId}/Subtitles/{index}/subtitles.m3u8", accessRead, s.handleJellyfinSubtitlePlaylist)
-	s.jellyfinRoute(mux, "POST /Sessions/Playing", accessWrite, s.handleJellyfinSessionStart)
-	s.jellyfinRoute(mux, "POST /Sessions/Playing/Progress", accessWrite, s.handleJellyfinSessionProgress)
-	s.jellyfinRoute(mux, "POST /Sessions/Playing/Stopped", accessWrite, s.handleJellyfinSessionStopped)
-	s.jellyfinRoute(mux, "POST /Sessions/Playing/Ping", accessWrite, s.handleJellyfinSessionPing)
+	s.jellyfinRoute(mux, "POST /Sessions/Playing", accessUser, s.handleJellyfinSessionStart)
+	s.jellyfinRoute(mux, "POST /Sessions/Playing/Progress", accessUser, s.handleJellyfinSessionProgress)
+	s.jellyfinRoute(mux, "POST /Sessions/Playing/Stopped", accessUser, s.handleJellyfinSessionStopped)
+	s.jellyfinRoute(mux, "POST /Sessions/Playing/Ping", accessUser, s.handleJellyfinSessionPing)
 	s.jellyfinRoute(mux, "GET /Sessions", accessRead, s.handleJellyfinSessions)
-	s.jellyfinRoute(mux, "DELETE /Videos/ActiveEncodings", accessWrite, s.handleJellyfinStopEncoding)
+	s.jellyfinRoute(mux, "DELETE /Videos/ActiveEncodings", accessUser, s.handleJellyfinStopEncoding)
 
 	s.jellyfinRoute(mux, "GET /ScheduledTasks", accessRead, s.handleJellyfinScheduledTasks)
 	s.jellyfinRoute(mux, "GET /ScheduledTasks/{id}", accessRead, s.handleJellyfinScheduledTask)
@@ -291,10 +291,12 @@ func (s *Server) handleJellyfinResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := queryInt(r, "Limit", 12)
-	resume, err := s.users.Resume(r.Context(), user.ID, limit)
-	if err != nil {
-		jellyfinError(w, http.StatusInternalServerError, "failed to load resume list")
-		return
+	responseLimit := limit
+	if responseLimit <= 0 {
+		responseLimit = 112
+	}
+	if responseLimit > 500 {
+		responseLimit = 500
 	}
 	ix := s.currentIndex()
 	if ix == nil {
@@ -302,20 +304,27 @@ func (s *Server) handleJellyfinResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parent, _ := s.publicLibrary(r.URL.Query().Get("ParentId"))
-	items := make([]jellyfinItem, 0, len(resume))
-	for _, data := range resume {
+	items := make([]jellyfinItem, 0, responseLimit)
+	total := 0
+	err := s.users.VisitResume(r.Context(), user.ID, func(data model.UserData) (bool, error) {
 		item, exists := ix.Item(data.ItemID)
 		if !exists || (parent != "" && item.LibraryID != parent) {
-			continue
+			return true, nil
 		}
 		if value := r.URL.Query().Get("IncludeItemTypes"); value != "" && !containsFold(splitCSV(value), item.Type) {
-			continue
+			return true, nil
 		}
-		dto := s.jellyfinItem(item, user.ID, map[string]model.UserData{item.ID: data})
-		items = append(items, dto)
+		total++
+		if len(items) < responseLimit {
+			dto := s.jellyfinItem(item, user.ID, map[string]model.UserData{item.ID: data})
+			items = append(items, dto)
+		}
+		return true, nil
+	})
+	if err != nil {
+		jellyfinError(w, http.StatusInternalServerError, "failed to load resume list")
+		return
 	}
-	total := len(items)
-	items, _ = paginate(items, 0, limit)
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: items, TotalRecordCount: total})
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -78,18 +79,9 @@ func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	weights := s.currentSettings().Similarity
-	for raw, target := range map[string]*float64{
-		query.Get("rating_weight"): &weights.Rating, query.Get("feedback_weight"): &weights.Feedback,
-	} {
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		value, code := parseWeightOverride(raw)
-		if code != CodeOK {
-			respondError(w, code)
-			return
-		}
-		*target = value
+	if code := applySimilarityWeightOverrides(query, &weights); code != CodeOK {
+		respondError(w, code)
+		return
 	}
 	ratingFilter, code := parseRatingFilter(query)
 	if code != CodeOK {
@@ -169,6 +161,29 @@ func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		"item":  viewItem(item),
 		"items": items,
 	})
+}
+
+// applySimilarityWeightOverrides 分别解析两个权重参数，避免相同权重值在
+// map 中以查询值作为键时互相覆盖。
+func applySimilarityWeightOverrides(query url.Values, weights *index.SimilarityWeights) int {
+	for _, override := range []struct {
+		name   string
+		target *float64
+	}{
+		{name: "rating_weight", target: &weights.Rating},
+		{name: "feedback_weight", target: &weights.Feedback},
+	} {
+		raw := strings.TrimSpace(query.Get(override.name))
+		if raw == "" {
+			continue
+		}
+		value, code := parseWeightOverride(raw)
+		if code != CodeOK {
+			return code
+		}
+		*override.target = value
+	}
+	return CodeOK
 }
 
 // handleAnalysisStatus 处理 GET /api/v1/analysis/status。

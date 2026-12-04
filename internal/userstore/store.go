@@ -33,6 +33,8 @@ const DefaultUserID = "7f1b6d8d8b8f4a49a6f7666508f0ad14"
 // DefaultUserName is the single local compatibility account.
 const DefaultUserName = "vfast"
 
+const sessionIdleTTL = 10 * time.Minute
+
 // ErrNotFound indicates that a user, session or user-data row does not exist.
 var ErrNotFound = errors.New("not found")
 
@@ -765,31 +767,94 @@ func (s *Store) Resume(ctx context.Context, userID string, limit int) ([]model.U
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	rows, err := s.reader().QueryContext(ctx, `
+	result := make([]model.UserData, 0, limit)
+	err := s.VisitResume(ctx, userID, func(value model.UserData) (bool, error) {
+		result = append(result, value)
+		return len(result) < limit, nil
+	})
+	return result, err
+}
+
+// ResumeAll returns every unfinished item. Callers that need index-aware
+// filtering must do so before applying their pagination limit.
+func (s *Store) ResumeAll(ctx context.Context, userID string) ([]model.UserData, error) {
+	var result []model.UserData
+	err := s.VisitResume(ctx, userID, func(value model.UserData) (bool, error) {
+		result = append(result, value)
+		return true, nil
+	})
+	return result, err
+}
+
+// VisitResume streams unfinished playback records in (updated_at DESC,
+// item_id ASC) order. Returning false from visit stops iteration. The
+// implementation keyset-paginates so callers that filter against the index do
+// not need to load an unbounded result set into memory.
+func (s *Store) VisitResume(ctx context.Context, userID string, visit func(model.UserData) (bool, error)) error {
+	if visit == nil {
+		return errors.New("visit resume callback is nil")
+	}
+	const batchSize = 256
+	baseQuery := `
 SELECT item_id, playback_position_ticks, play_count, played, is_favorite,
        last_played_date, updated_at, rating_half_steps
 FROM jellyfin_user_data
 WHERE user_id = ? AND playback_position_ticks > 0
-ORDER BY updated_at DESC, item_id LIMIT ?`, userID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list resume: %w", err)
-	}
-	defer rows.Close()
-	var result []model.UserData
-	for rows.Next() {
-		value := model.UserData{UserID: userID}
-		var played, favorite int
-		var rating sql.NullInt64
-		if err := rows.Scan(&value.ItemID, &value.PlaybackPositionTicks, &value.PlayCount,
-			&played, &favorite, &value.LastPlayedDate, &value.UpdatedAt, &rating); err != nil {
-			return nil, fmt.Errorf("scan resume: %w", err)
+`
+	var lastUpdated int64
+	var lastItemID string
+	first := true
+	for {
+		query := baseQuery
+		args := []any{userID}
+		if !first {
+			query += ` AND (updated_at < ? OR (updated_at = ? AND item_id > ?))`
+			args = append(args, lastUpdated, lastUpdated, lastItemID)
 		}
-		value.Played = played != 0
-		value.IsFavorite = favorite != 0
-		value.Rating = ratingFromHalfSteps(rating)
-		result = append(result, value)
+		query += ` ORDER BY updated_at DESC, item_id LIMIT ?`
+		args = append(args, batchSize)
+
+		rows, err := s.reader().QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("list resume: %w", err)
+		}
+		count := 0
+		for rows.Next() {
+			value := model.UserData{UserID: userID}
+			var played, favorite int
+			var rating sql.NullInt64
+			if err := rows.Scan(&value.ItemID, &value.PlaybackPositionTicks, &value.PlayCount,
+				&played, &favorite, &value.LastPlayedDate, &value.UpdatedAt, &rating); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan resume: %w", err)
+			}
+			count++
+			value.Played = played != 0
+			value.IsFavorite = favorite != 0
+			value.Rating = ratingFromHalfSteps(rating)
+			lastUpdated, lastItemID = value.UpdatedAt, value.ItemID
+			keepGoing, err := visit(value)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			if !keepGoing {
+				rows.Close()
+				return nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if count < batchSize {
+			return nil
+		}
+		first = false
 	}
-	return result, rows.Err()
 }
 
 // StartSession records a playback start, increments PlayCount once per playlist
@@ -814,6 +879,10 @@ func (s *Store) StartSession(ctx context.Context, session Session, positionTicks
 		return fmt.Errorf("begin playback start: %w", err)
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM jellyfin_playback_sessions WHERE updated_at < ?`,
+		now-int64(sessionIdleTTL/time.Second)); err != nil {
+		return fmt.Errorf("purge stale playback sessions: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO jellyfin_playback_sessions(
   play_session_id, user_id, item_id, device_id, client, playlist_item_id,
@@ -1017,10 +1086,11 @@ UPDATE jellyfin_playback_sessions SET updated_at=? WHERE play_session_id=?`,
 
 // Sessions returns active sessions, optionally filtered by device and user.
 func (s *Store) Sessions(ctx context.Context, deviceID, userID string) ([]Session, error) {
+	cutoff := s.playbackNow().Add(-sessionIdleTTL).Unix()
 	query := `SELECT play_session_id, user_id, item_id, device_id, client, playlist_item_id,
 	                 position_ticks, paused, play_method, started_at, updated_at
-	          FROM jellyfin_playback_sessions WHERE 1=1`
-	var args []any
+	          FROM jellyfin_playback_sessions WHERE updated_at >= ?`
+	args := []any{cutoff}
 	if deviceID != "" {
 		query += " AND device_id = ?"
 		args = append(args, deviceID)
@@ -1172,21 +1242,23 @@ FROM jellyfin_playback_sessions WHERE play_session_id = ?`, playSessionID).
 // Stats returns persisted behavior counters.
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var stats Stats
+	cutoff := s.playbackNow().Add(-sessionIdleTTL).Unix()
 	queries := []struct {
 		query string
 		dest  *int
+		args  []any
 	}{
-		{`SELECT (SELECT COUNT(*) FROM vfast_users WHERE disabled = 0) +
-		         (SELECT COUNT(*) FROM jellyfin_history_users)`, &stats.Users},
-		{`SELECT COUNT(*) FROM jellyfin_user_data WHERE is_favorite = 1`, &stats.Favorites},
-		{`SELECT COUNT(*) FROM jellyfin_user_data WHERE played = 1`, &stats.Played},
-		{`SELECT COUNT(*) FROM jellyfin_user_data WHERE playback_position_ticks > 0`, &stats.Resume},
-		{`SELECT COALESCE(SUM(play_count), 0) FROM jellyfin_user_data`, &stats.PlayCount},
-		{`SELECT COUNT(*) FROM jellyfin_playback_sessions`, &stats.Active},
-		{`SELECT COUNT(*) FROM jellyfin_playback_events`, &stats.PlayEvents},
+		{query: `SELECT (SELECT COUNT(*) FROM vfast_users WHERE disabled = 0) +
+		         (SELECT COUNT(*) FROM jellyfin_history_users)`, dest: &stats.Users},
+		{query: `SELECT COUNT(*) FROM jellyfin_user_data WHERE is_favorite = 1`, dest: &stats.Favorites},
+		{query: `SELECT COUNT(*) FROM jellyfin_user_data WHERE played = 1`, dest: &stats.Played},
+		{query: `SELECT COUNT(*) FROM jellyfin_user_data WHERE playback_position_ticks > 0`, dest: &stats.Resume},
+		{query: `SELECT COALESCE(SUM(play_count), 0) FROM jellyfin_user_data`, dest: &stats.PlayCount},
+		{query: `SELECT COUNT(*) FROM jellyfin_playback_sessions WHERE updated_at >= ?`, dest: &stats.Active, args: []any{cutoff}},
+		{query: `SELECT COUNT(*) FROM jellyfin_playback_events`, dest: &stats.PlayEvents},
 	}
 	for _, item := range queries {
-		if err := s.reader().QueryRowContext(ctx, item.query).Scan(item.dest); err != nil {
+		if err := s.reader().QueryRowContext(ctx, item.query, item.args...).Scan(item.dest); err != nil {
 			return Stats{}, fmt.Errorf("read user statistics: %w", err)
 		}
 	}

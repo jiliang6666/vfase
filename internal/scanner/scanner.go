@@ -4,15 +4,19 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -28,6 +32,10 @@ import (
 )
 
 const ticksPerMinute = int64(60 * 10_000_000)
+
+const defaultSidecarMode os.FileMode = 0o644
+
+var sidecarChmod = (*os.File).Chmod
 
 // Library 是一次扫描的库描述。
 type Library struct {
@@ -48,6 +56,7 @@ type Progress struct {
 	Phase     string `json:"phase"`
 	Processed int    `json:"processed"`
 	Total     int    `json:"total"`
+	Percent   int    `json:"percent"`
 }
 
 // Result 是一次库扫描的结果。
@@ -64,6 +73,7 @@ type Scanner struct {
 	store   *catalog.Store
 	workers int
 	primary string
+	emit    []string
 	ffprobe string
 	log     *slog.Logger
 }
@@ -79,12 +89,33 @@ func New(store *catalog.Store, primary string, workers int, log *slog.Logger) *S
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Scanner{store: store, workers: workers, primary: primary, log: log}
+	return &Scanner{store: store, workers: workers, primary: primary, emit: []string{primary}, log: log}
 }
 
 // SetFFprobe 配置用于媒体流探测的 ffprobe 可执行文件路径。
 func (s *Scanner) SetFFprobe(path string) {
 	s.ffprobe = strings.TrimSpace(path)
+}
+
+// SetEmit 配置元数据写回时需要同步生成的 sidecar 格式。
+func (s *Scanner) SetEmit(formats []string) {
+	seen := make(map[string]struct{}, len(formats))
+	emit := make([]string, 0, len(formats))
+	for _, format := range formats {
+		format = strings.ToLower(strings.TrimSpace(format))
+		if format != sidecar.SourceNFO && format != sidecar.SourceJSON {
+			continue
+		}
+		if _, ok := seen[format]; ok {
+			continue
+		}
+		seen[format] = struct{}{}
+		emit = append(emit, format)
+	}
+	if len(emit) == 0 {
+		emit = []string{s.primary}
+	}
+	s.emit = emit
 }
 
 // DeleteLibrary 删除媒体库及其派生索引；磁盘媒体文件保持不变。
@@ -95,7 +126,18 @@ func (s *Scanner) DeleteLibrary(ctx context.Context, libraryID string) ([]string
 // PersistItem lets the metadata API hand an already-validated item back to the
 // scanner-owned catalog writer. It does not write sidecars.
 func (s *Scanner) PersistItem(ctx context.Context, item model.Item) error {
-	return s.store.UpsertItems(ctx, []model.Item{item})
+	_, err := s.PersistItemWithRevision(ctx, item)
+	return err
+}
+
+// PersistItemWithRevision writes an item and returns the canonical catalog
+// value with the exact change revision assigned in that write transaction.
+func (s *Scanner) PersistItemWithRevision(ctx context.Context, item model.Item) (model.Item, error) {
+	items := []model.Item{item}
+	if err := s.store.UpsertItems(ctx, items); err != nil {
+		return model.Item{}, err
+	}
+	return items[0], nil
 }
 
 // UpdatePerson persists fields exposed by the Jellyfin person write endpoint.
@@ -106,54 +148,576 @@ func (s *Scanner) UpdatePerson(ctx context.Context, person model.Person) error {
 // WriteItemMetadata atomically writes the configured sidecar and updates the
 // catalog. The scanner remains the only metadata writer.
 func (s *Scanner) WriteItemMetadata(ctx context.Context, item model.Item, meta *sidecar.Metadata) error {
+	_, err := s.WriteItemMetadataWithRevision(ctx, item, meta)
+	return err
+}
+
+// WriteItemMetadataWithRevision atomically writes the configured sidecars and
+// returns the catalog item with the revision assigned by that same transaction.
+func (s *Scanner) WriteItemMetadataWithRevision(ctx context.Context, item model.Item, meta *sidecar.Metadata) (model.Item, error) {
 	if item.Folder == "" {
-		return errors.New("item folder is empty")
+		return model.Item{}, errors.New("item folder is empty")
 	}
-	path := item.NFOPath
-	if path == "" {
-		path = s.sidecarPath(item)
+	targets, err := s.sidecarTargets(item, meta)
+	if err != nil {
+		return model.Item{}, err
 	}
-	var data []byte
-	var err error
-	if sidecar.DetectFormat(path) == sidecar.SourceJSON {
-		data, err = sidecar.WriteJSON(meta)
-	} else {
-		data, err = sidecar.WriteNFO(meta)
+	staging, err := prepareSidecarTargets(item.Folder, targets)
+	if err != nil {
+		return model.Item{}, err
 	}
+	if err := staging.commit(); err != nil {
+		staging.cleanup()
+		return model.Item{}, err
+	}
+	item.NFOPath = targets[0].path
+	stored, err := s.PersistItemWithRevision(ctx, item)
+	if err != nil {
+		rollbackErr := staging.rollback()
+		staging.cleanup()
+		return model.Item{}, errors.Join(err, rollbackErr)
+	}
+	staging.cleanup()
+	if state := s.emittedSidecarState(stored); state != "" {
+		s.updateSidecarStates(ctx, map[string]string{stored.ID: state})
+	}
+	return stored, nil
+}
+
+type sidecarTarget struct {
+	path string
+	data []byte
+	mode os.FileMode
+}
+
+type stagedSidecarTarget struct {
+	temp   string
+	path   string
+	backup string
+}
+
+type sidecarFileState struct {
+	Size    int64  `json:"size"`
+	MtimeNS int64  `json:"mtime_ns"`
+	SHA256  string `json:"sha256"`
+}
+
+func (s *Scanner) sidecarTargets(item model.Item, meta *sidecar.Metadata) ([]sidecarTarget, error) {
+	return s.sidecarTargetsFor(item, meta, true, false)
+}
+
+func (s *Scanner) emittedSidecarTargets(item model.Item, meta *sidecar.Metadata) ([]sidecarTarget, error) {
+	return s.sidecarTargetsFor(item, meta, false, true)
+}
+
+func (s *Scanner) needsEmittedSidecars(c candidate, cachedState string) bool {
+	if len(c.docs) == 0 {
+		return false
+	}
+	item := model.Item{Path: c.video.path, Folder: c.folder}
+	primaryFormat := sidecar.DetectFormat(s.sidecarPath(item))
+	var cached map[string]sidecarFileState
+	if cachedState != "" {
+		_ = json.Unmarshal([]byte(cachedState), &cached)
+	}
+	for _, format := range s.emit {
+		if format == primaryFormat {
+			continue
+		}
+		path := s.sidecarPathForFormat(item, format)
+		file, err := os.Open(path)
+		if err != nil {
+			return true
+		}
+		info, err := file.Stat()
+		if err != nil {
+			_ = file.Close()
+			return true
+		}
+		previous, ok := cached[format]
+		if !ok || previous.Size != info.Size() || previous.MtimeNS != info.ModTime().UnixNano() {
+			_ = file.Close()
+			return true
+		}
+		sum, err := hashFileContent(file)
+		if err != nil {
+			_ = file.Close()
+			return true
+		}
+		if err := file.Close(); err != nil {
+			return true
+		}
+		if previous.SHA256 != sum {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scanner) emittedSidecarState(item model.Item) string {
+	primaryFormat := sidecar.DetectFormat(s.sidecarWritePath(item))
+	state := make(map[string]sidecarFileState)
+	for _, format := range s.emit {
+		if format == primaryFormat {
+			continue
+		}
+		path := s.sidecarPathForFormat(item, format)
+		file, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, err := file.Stat()
+		if err != nil {
+			_ = file.Close()
+			continue
+		}
+		sum, err := hashFileContent(file)
+		if err != nil {
+			_ = file.Close()
+			continue
+		}
+		if err := file.Close(); err != nil {
+			continue
+		}
+		state[format] = sidecarFileState{
+			Size: info.Size(), MtimeNS: info.ModTime().UnixNano(), SHA256: sum,
+		}
+	}
+	if len(state) == 0 {
+		return ""
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+var hashBufferPool = sync.Pool{
+	New: func() any { return make([]byte, 64<<10) },
+}
+
+func hashFileContent(file *os.File) (string, error) {
+	buffer := hashBufferPool.Get().([]byte)
+	defer hashBufferPool.Put(buffer)
+	hash := sha256.New()
+	for {
+		read, err := file.Read(buffer)
+		if read > 0 {
+			_, _ = hash.Write(buffer[:read])
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func (s *Scanner) updateSidecarStates(ctx context.Context, states map[string]string) {
+	if len(states) == 0 {
+		return
+	}
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.store.UpdateSidecarStates(updateCtx, states); err != nil {
+		s.log.Warn("update sidecar state failed", "error", err)
+	}
+}
+
+func (s *Scanner) sidecarTargetsFor(item model.Item, meta *sidecar.Metadata, includePrimary, skipUnchanged bool) ([]sidecarTarget, error) {
+	primaryPath := s.sidecarWritePath(item)
+	primaryFormat := sidecar.DetectFormat(primaryPath)
+	if primaryFormat == "" {
+		return nil, fmt.Errorf("unsupported sidecar format: %s", primaryPath)
+	}
+	existing, err := readSidecarMetadata(primaryPath)
+	if err != nil {
+		return nil, err
+	}
+	merged := mergeSidecarMetadata(existing, meta)
+
+	formats := make([]string, 0, 1+len(s.emit))
+	seenFormats := make(map[string]struct{}, 1+len(s.emit))
+	if includePrimary {
+		formats = append(formats, primaryFormat)
+		seenFormats[primaryFormat] = struct{}{}
+	}
+	for _, format := range s.emit {
+		if !includePrimary && format == primaryFormat {
+			continue
+		}
+		if _, ok := seenFormats[format]; ok {
+			continue
+		}
+		seenFormats[format] = struct{}{}
+		formats = append(formats, format)
+	}
+
+	targets := make([]sidecarTarget, 0, len(formats))
+	seenPaths := make(map[string]struct{}, len(formats))
+	for _, format := range formats {
+		path := primaryPath
+		targetMeta := merged
+		if format != primaryFormat {
+			path = s.sidecarPathForFormat(item, format)
+		}
+		if _, ok := seenPaths[path]; ok {
+			continue
+		}
+		seenPaths[path] = struct{}{}
+		data, err := encodeSidecar(format, targetMeta)
+		if err != nil {
+			return nil, err
+		}
+		if skipUnchanged {
+			if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, data) {
+				continue
+			}
+		}
+		mode := defaultSidecarMode
+		if info, err := os.Stat(path); err == nil {
+			mode = info.Mode().Perm()
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		targets = append(targets, sidecarTarget{path: path, data: data, mode: mode})
+	}
+	return targets, nil
+}
+
+func readSidecarMetadata(path string) (*sidecar.Metadata, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read sidecar %s: %w", path, err)
+	}
+	switch sidecar.DetectFormat(path) {
+	case sidecar.SourceJSON:
+		meta, err := sidecar.ParseJSON(data)
+		if err != nil {
+			return nil, fmt.Errorf("parse sidecar %s: %w", path, err)
+		}
+		return meta, nil
+	case sidecar.SourceNFO:
+		meta, err := sidecar.ParseNFO(data)
+		if err != nil {
+			return nil, fmt.Errorf("parse sidecar %s: %w", path, err)
+		}
+		return meta, nil
+	default:
+		return nil, fmt.Errorf("unsupported sidecar format: %s", path)
+	}
+}
+
+func encodeSidecar(format string, meta *sidecar.Metadata) ([]byte, error) {
+	if format == sidecar.SourceJSON {
+		return sidecar.WriteJSON(meta)
+	}
+	return sidecar.WriteNFO(meta)
+}
+
+func (s *Scanner) sidecarPathForFormat(item model.Item, format string) string {
+	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
+	entries, _ := os.ReadDir(item.Folder)
+	fallback := ""
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), "."+format) {
+			continue
+		}
+		base := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		if strings.EqualFold(base, stem) {
+			return filepath.Join(item.Folder, entry.Name())
+		}
+		if fallback == "" && strings.EqualFold(base, "movie") {
+			fallback = filepath.Join(item.Folder, entry.Name())
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return filepath.Join(item.Folder, "movie."+format)
+}
+
+func mergeSidecarMetadata(existing, incoming *sidecar.Metadata) *sidecar.Metadata {
+	if incoming == nil {
+		if existing == nil {
+			return &sidecar.Metadata{}
+		}
+		return existing.Clone()
+	}
+	merged := incoming.Clone()
+	if existing == nil {
+		return merged
+	}
+	// The metadata API does not expose these fields, so retain their current
+	// values unless the caller already supplied one from the authoritative side.
+	if existing.Tagline != "" {
+		merged.Tagline = existing.Tagline
+	}
+	if existing.Format != "" {
+		merged.Format = existing.Format
+	}
+	if existing.DateAdded != "" {
+		merged.DateAdded = existing.DateAdded
+	}
+	if existing.DateModified != "" {
+		merged.DateModified = existing.DateModified
+	}
+	if merged.CollectionType == "" {
+		merged.CollectionType = existing.CollectionType
+	}
+	merged.Actor = mergePersonThumbs(merged.Actor, existing.Actor)
+	merged.Director = mergePersonThumbs(merged.Director, existing.Director)
+	merged.Writer = mergePersonThumbs(merged.Writer, existing.Writer)
+	merged.Extra = mergeStrings(existing.Extra, merged.Extra)
+	merged.ExtraJSON = mergeRawMessages(existing.ExtraJSON, merged.ExtraJSON)
+	merged.ExtraEnvelopeJSON = mergeRawMessages(existing.ExtraEnvelopeJSON, merged.ExtraEnvelopeJSON)
+	return merged
+}
+
+func mergePersonThumbs(incoming, existing []sidecar.PersonRef) []sidecar.PersonRef {
+	if len(incoming) == 0 || len(existing) == 0 {
+		return incoming
+	}
+	merged := append([]sidecar.PersonRef(nil), incoming...)
+	for i := range merged {
+		if merged[i].Thumb != "" {
+			continue
+		}
+		for _, old := range existing {
+			if !strings.EqualFold(strings.TrimSpace(merged[i].Name), strings.TrimSpace(old.Name)) {
+				continue
+			}
+			if merged[i].Role != "" && old.Role != "" && !strings.EqualFold(merged[i].Role, old.Role) {
+				continue
+			}
+			if old.Thumb != "" {
+				merged[i].Thumb = old.Thumb
+			}
+			merged[i].ExtraJSON = mergeRawMessages(old.ExtraJSON, merged[i].ExtraJSON)
+			break
+		}
+	}
+	return merged
+}
+
+func mergeStrings(first, second []string) []string {
+	seen := make(map[string]struct{}, len(first)+len(second))
+	merged := make([]string, 0, len(first)+len(second))
+	for _, values := range [][]string{first, second} {
+		for _, value := range values {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if _, ok := seen[value]; ok {
+				continue
+			}
+			seen[value] = struct{}{}
+			merged = append(merged, value)
+		}
+	}
+	return merged
+}
+
+func mergeRawMessages(first, second map[string]json.RawMessage) map[string]json.RawMessage {
+	if len(first) == 0 && len(second) == 0 {
+		return nil
+	}
+	merged := make(map[string]json.RawMessage, len(first)+len(second))
+	for key, value := range second {
+		merged[key] = append(json.RawMessage(nil), value...)
+	}
+	for key, value := range first {
+		merged[key] = append(json.RawMessage(nil), value...)
+	}
+	return merged
+}
+
+type sidecarStaging struct {
+	targets  []stagedSidecarTarget
+	replaced []int
+}
+
+func prepareSidecarTargets(folder string, targets []sidecarTarget) (*sidecarStaging, error) {
+	staging := &sidecarStaging{targets: make([]stagedSidecarTarget, 0, len(targets))}
+	for _, target := range targets {
+		file, err := os.CreateTemp(folder, ".vfast-sidecar-*.tmp")
+		if err != nil {
+			staging.cleanup()
+			return nil, err
+		}
+		temp := file.Name()
+		if _, err := file.Write(target.data); err != nil {
+			_ = file.Close()
+			_ = os.Remove(temp)
+			staging.cleanup()
+			return nil, err
+		}
+		if err := sidecarChmod(file, target.mode); err != nil {
+			_ = file.Close()
+			_ = os.Remove(temp)
+			staging.cleanup()
+			return nil, err
+		}
+		if err := file.Close(); err != nil {
+			_ = os.Remove(temp)
+			staging.cleanup()
+			return nil, err
+		}
+		staging.targets = append(staging.targets, stagedSidecarTarget{temp: temp, path: target.path})
+	}
+
+	for i := range staging.targets {
+		backup, err := stageSidecarBackup(staging.targets[i].path)
+		if err != nil {
+			staging.cleanup()
+			return nil, err
+		}
+		staging.targets[i].backup = backup
+	}
+	return staging, nil
+}
+
+func (s *sidecarStaging) commit() error {
+	for i := range s.targets {
+		if err := sidecarRename(s.targets[i].temp, s.targets[i].path); err != nil {
+			return errors.Join(err, s.rollback())
+		}
+		s.targets[i].temp = ""
+		s.replaced = append(s.replaced, i)
+	}
+	return nil
+}
+
+func (s *sidecarStaging) rollback() error {
+	err := rollbackSidecarTargets(s.targets, s.replaced)
+	s.replaced = nil
+	return err
+}
+
+func (s *sidecarStaging) cleanup() {
+	for _, target := range s.targets {
+		_ = os.Remove(target.temp)
+		_ = os.Remove(target.backup)
+	}
+}
+
+func cleanupSidecarStagings(stagings []*sidecarStaging) {
+	for _, staging := range stagings {
+		staging.cleanup()
+	}
+}
+
+func rollbackSidecarStagings(stagings []*sidecarStaging) error {
+	var rollbackErr error
+	for i := len(stagings) - 1; i >= 0; i-- {
+		rollbackErr = errors.Join(rollbackErr, stagings[i].rollback())
+	}
+	return rollbackErr
+}
+
+func stageSidecarTargets(folder string, targets []sidecarTarget) error {
+	staging, err := prepareSidecarTargets(folder, targets)
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(item.Folder, ".vfast-sidecar-*.tmp")
-	if err != nil {
-		return err
+	defer staging.cleanup()
+	return staging.commit()
+}
+
+var sidecarRename = os.Rename
+
+func stageSidecarBackup(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
 	}
-	defer os.Remove(file.Name())
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".vfast-sidecar-backup-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	backup := file.Name()
 	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
+		_ = file.Close()
+		_ = os.Remove(backup)
+		return "", err
+	}
+	if err := sidecarChmod(file, info.Mode().Perm()); err != nil {
+		_ = file.Close()
+		_ = os.Remove(backup)
+		return "", err
 	}
 	if err := file.Close(); err != nil {
-		return err
+		_ = os.Remove(backup)
+		return "", err
 	}
-	if err := os.Rename(file.Name(), path); err != nil {
-		return err
+	return backup, nil
+}
+
+func rollbackSidecarTargets(targets []stagedSidecarTarget, replaced []int) error {
+	var rollbackErr error
+	for i := len(replaced) - 1; i >= 0; i-- {
+		target := &targets[replaced[i]]
+		if target.backup == "" {
+			if err := os.Remove(target.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				rollbackErr = errors.Join(rollbackErr, err)
+			}
+			continue
+		}
+		if err := sidecarRename(target.backup, target.path); err != nil {
+			rollbackErr = errors.Join(rollbackErr, err)
+			continue
+		}
+		target.backup = ""
 	}
-	item.NFOPath = path
-	return s.store.UpsertItems(ctx, []model.Item{item})
+	return rollbackErr
+}
+
+func (s *Scanner) sidecarWritePath(item model.Item) string {
+	path := normalizePath(item.NFOPath)
+	extension := strings.ToLower(filepath.Ext(path))
+	if path != "" && (extension == ".nfo" || extension == ".json") && pathWithin(item.Folder, path) {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return path
+		}
+	}
+	return s.sidecarPath(item)
 }
 
 func (s *Scanner) sidecarPath(item model.Item) string {
 	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
 	entries, _ := os.ReadDir(item.Folder)
 	for _, format := range []string{s.primary, "nfo", "json"} {
+		fallback := ""
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), "."+format) {
 				continue
 			}
 			base := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-			if strings.EqualFold(base, stem) || strings.EqualFold(base, "movie") {
+			if strings.EqualFold(base, stem) {
 				return filepath.Join(item.Folder, entry.Name())
 			}
+			if fallback == "" && strings.EqualFold(base, "movie") {
+				fallback = filepath.Join(item.Folder, entry.Name())
+			}
+		}
+		if fallback != "" {
+			return fallback
 		}
 	}
 	if s.primary == sidecar.SourceJSON {
@@ -163,16 +727,19 @@ func (s *Scanner) sidecarPath(item model.Item) string {
 }
 
 type candidate struct {
-	root      string
-	folder    string
-	video     dirEntry
-	docs      []dirEntry
-	images    []dirEntry
-	subtitles []dirEntry
+	root        string
+	folder      string
+	video       dirEntry
+	docs        []dirEntry
+	images      []dirEntry
+	extrafanart []dirEntry
+	subtitles   []dirEntry
+	incomplete  bool
 }
 
 type scanOutcome struct {
 	item    model.Item
+	meta    *sidecar.Metadata
 	changed bool
 	added   bool
 	warning *Warning
@@ -180,15 +747,25 @@ type scanOutcome struct {
 
 // ScanLibrary 扫描一个库并写入变更。
 //
-// onProgress 可以为 nil；它会在发现阶段与处理阶段被调用。
+// onProgress 可以为 nil；它会串行收到递增的扫描进度。
 func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(Progress)) (Result, error) {
 	started := time.Now()
-	progress := func(phase string, processed, total int) {
-		if onProgress != nil {
-			onProgress(Progress{LibraryID: lib.ID, Phase: phase, Processed: processed, Total: total})
+	var progressMu sync.Mutex
+	var last Progress
+	progress := func(phase string, processed, total, percent int) {
+		if onProgress == nil {
+			return
 		}
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		current := Progress{LibraryID: lib.ID, Phase: phase, Processed: processed, Total: total, Percent: percent}
+		if current == last || percent < last.Percent || processed < last.Processed {
+			return
+		}
+		last = current
+		onProgress(current)
 	}
-	progress("discover", 0, 0)
+	progress("discover", 0, 0, 0)
 
 	state, err := s.store.LibraryState(ctx, lib.ID)
 	if err != nil {
@@ -196,30 +773,46 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	}
 
 	var candidates []candidate
-	for _, root := range lib.Roots {
+	incompleteDirs := make(map[string]struct{})
+	var warnings []Warning
+	const discoverPercent, ingestPercent = 20, 90
+	for rootIndex, root := range lib.Roots {
 		root = normalizePath(root)
-		result, err := walkRoot(ctx, root, s.workers)
+		var reportRoot func(int)
+		if onProgress != nil {
+			reportRoot = func(percent int) {
+				progress("discover", 0, 0, discoverPercent*(100*rootIndex+percent)/(100*len(lib.Roots)))
+			}
+		}
+		result, err := walkRoot(ctx, root, s.workers, reportRoot)
 		if err != nil {
 			return Result{}, fmt.Errorf("walk %s: %w", root, err)
 		}
 		for folder, videos := range result.media {
 			for _, video := range videos {
 				candidates = append(candidates, candidate{
-					root:      root,
-					folder:    folder,
-					video:     video,
-					docs:      result.documents[folder],
-					images:    result.images[folder],
-					subtitles: result.subtitles[folder],
+					root:        root,
+					folder:      folder,
+					video:       video,
+					docs:        result.documents[folder],
+					images:      result.images[folder],
+					extrafanart: result.images[filepath.Join(folder, "extrafanart")],
+					subtitles:   result.subtitles[folder],
+					incomplete:  result.hasIncompleteWithin(folder),
 				})
 			}
 		}
+		for _, path := range result.incompletePaths() {
+			incompleteDirs[path] = struct{}{}
+			warnings = append(warnings, Warning{Path: path, Reason: "子目录不可读，已保留该范围内的既有条目"})
+		}
+		progress("discover", 0, 0, discoverPercent*(rootIndex+1)/len(lib.Roots))
 	}
 	// 固定顺序让增量结果可复现，也便于测试。
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].video.path < candidates[j].video.path })
 
 	total := len(candidates)
-	progress("ingest", 0, total)
+	progress("ingest", 0, total, discoverPercent)
 
 	seen := make(map[string]struct{}, total)
 	for _, c := range candidates {
@@ -229,13 +822,16 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	var (
 		mu       sync.Mutex
 		outcomes []scanOutcome
-		warnings []Warning
 		done     atomic.Int64
 		now      = time.Now().Unix()
 	)
 
 	jobs := make(chan candidate)
 	var wg sync.WaitGroup
+	processedCandidate := func() {
+		processed := int(done.Add(1))
+		progress("ingest", processed, total, discoverPercent+(ingestPercent-discoverPercent)*processed/total)
+	}
 	worker := func() {
 		defer wg.Done()
 		for c := range jobs {
@@ -243,11 +839,14 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 				return
 			}
 			id := itemID(c.video.path)
-			fingerprint := fingerprint(c)
 			existing, exists := state[id]
-			if exists && existing.Fingerprint == fingerprint {
-				done.Add(1)
-				progress("ingest", int(done.Load()), total)
+			fingerprint := s.fingerprint(c, existing.NFOPath)
+			if c.incomplete && exists {
+				processedCandidate()
+				continue
+			}
+			if exists && existing.Fingerprint == fingerprint && !s.needsEmittedSidecars(c, existing.SidecarState) {
+				processedCandidate()
 				continue
 			}
 			outcome := s.build(ctx, lib, c, fingerprint, exists, existing.UpdatedAt, now)
@@ -257,8 +856,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 				warnings = append(warnings, *outcome.warning)
 			}
 			mu.Unlock()
-			done.Add(1)
-			progress("ingest", int(done.Load()), total)
+			processedCandidate()
 		}
 	}
 
@@ -302,10 +900,30 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	sort.Strings(changedIDs)
 	stats.Errors = len(warnings)
 	stats.Skipped += total - len(outcomes)
+	var emitStagings []*sidecarStaging
+	for _, outcome := range outcomes {
+		if !outcome.changed || outcome.meta == nil {
+			continue
+		}
+		targets, err := s.emittedSidecarTargets(outcome.item, outcome.meta)
+		if err != nil {
+			cleanupSidecarStagings(emitStagings)
+			return Result{}, fmt.Errorf("prepare emitted sidecars: %w", err)
+		}
+		staging, err := prepareSidecarTargets(outcome.item.Folder, targets)
+		if err != nil {
+			cleanupSidecarStagings(emitStagings)
+			return Result{}, fmt.Errorf("write emitted sidecars: %w", err)
+		}
+		emitStagings = append(emitStagings, staging)
+	}
 
 	var stale []string
-	for id := range state {
+	for id, existing := range state {
 		if _, ok := seen[id]; !ok {
+			if pathInAny(existing.Path, incompleteDirs) {
+				continue
+			}
 			stale = append(stale, id)
 		}
 	}
@@ -313,28 +931,52 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	sort.Strings(stale)
 
 	if err := ctx.Err(); err != nil {
+		cleanupSidecarStagings(emitStagings)
 		return Result{}, err
 	}
 	const scanUpsertBatch = 100
+	progress("index", total, total, ingestPercent)
 	sort.Slice(changed, func(i, j int) bool { return changed[i].ID < changed[j].ID })
 	for start := 0; start < len(changed); start += scanUpsertBatch {
 		if err := ctx.Err(); err != nil {
+			cleanupSidecarStagings(emitStagings)
 			return Result{}, err
 		}
 		end := min(start+scanUpsertBatch, len(changed))
 		if err := s.store.UpsertItems(ctx, changed[start:end]); err != nil {
+			cleanupSidecarStagings(emitStagings)
 			return Result{}, err
 		}
+		progress("index", total, total, ingestPercent+(98-ingestPercent)*end/len(changed))
 	}
 	if err := s.store.DeleteItems(ctx, stale); err != nil {
+		cleanupSidecarStagings(emitStagings)
 		return Result{}, err
 	}
+	for _, staging := range emitStagings {
+		if err := staging.commit(); err != nil {
+			rollbackErr := rollbackSidecarStagings(emitStagings)
+			cleanupSidecarStagings(emitStagings)
+			return Result{}, errors.Join(fmt.Errorf("commit emitted sidecars: %w", err), rollbackErr)
+		}
+	}
+	cleanupSidecarStagings(emitStagings)
+	emitStates := make(map[string]string)
+	for _, outcome := range outcomes {
+		if !outcome.changed || outcome.meta == nil {
+			continue
+		}
+		if state := s.emittedSidecarState(outcome.item); state != "" {
+			emitStates[outcome.item.ID] = state
+		}
+	}
+	s.updateSidecarStates(ctx, emitStates)
 
 	stats.Elapsed = time.Since(started).Milliseconds()
 	if err := s.store.RecordScanRun(ctx, lib.ID, started, time.Now(), stats); err != nil {
 		s.log.Warn("record scan run failed", "library", lib.ID, "error", err)
 	}
-	progress("done", total, total)
+	progress("done", total, total, 99)
 	return Result{
 		Stats:      stats,
 		Warnings:   warnings,
@@ -352,7 +994,7 @@ func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerpri
 		now = previousUpdatedAt + 1
 	}
 	stem := strings.TrimSuffix(filepath.Base(c.video.path), filepath.Ext(c.video.path))
-	meta, _, sidecarErr := readMetadata(c, stem, s.primary)
+	meta, doc, sidecarErr := readMetadata(c, stem, s.primary)
 	var warning *Warning
 	if sidecarErr != nil {
 		warning = &Warning{Path: c.video.path, Reason: sidecarErr.Error()}
@@ -364,9 +1006,12 @@ func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerpri
 
 	images := buildImages(c)
 	item := buildItem(lib, c, meta, stem, images, now)
+	if doc.path != "" {
+		item.NFOPath = normalizePath(doc.path)
+	}
 	s.populateStreams(ctx, &item, c, stem)
 	item.Fingerprint = fingerprint
-	return scanOutcome{item: item, changed: true, added: !exists, warning: warning}
+	return scanOutcome{item: item, meta: meta, changed: true, added: !exists, warning: warning}
 }
 
 func (s *Scanner) populateStreams(ctx context.Context, item *model.Item, c candidate, stem string) {
@@ -571,7 +1216,9 @@ func buildImages(c candidate) []model.Image {
 		indexByType[kind] = index + 1
 		out = append(out, newImage(entry, kind, index, "folder"))
 	}
-	if extra := listImages(filepath.Join(c.folder, "extrafanart")); len(extra) > 0 {
+	if len(c.extrafanart) > 0 {
+		extra := append([]dirEntry(nil), c.extrafanart...)
+		sort.Slice(extra, func(i, j int) bool { return extra[i].path < extra[j].path })
 		for index, entry := range extra {
 			out = append(out, newImage(entry, model.ImageExtraFanart, index, "extrafanart"))
 		}
@@ -612,15 +1259,37 @@ func newImage(entry dirEntry, kind string, index int, source string) model.Image
 	return record
 }
 
-// fingerprint 由媒体文件、全部 sidecar 与目录图片的 (size, mtime) 决定。
+// fingerprint 由媒体文件、权威 sidecar 与目录图片的 (size, mtime) 决定。
 //
 // 不读取文件内容，代价恒定。sidecar 写出采用原子替换，mtime 变化本身
 // 就足以触发重新解析。
 func fingerprint(c candidate) string {
-	entries := make([]dirEntry, 0, 1+len(c.docs)+len(c.images)+len(c.subtitles))
+	return fingerprintWithDocs(c, c.docs)
+}
+
+func (s *Scanner) fingerprint(c candidate, nfoPath string) string {
+	docs := c.docs
+	if len(docs) > 0 {
+		selected := normalizePath(s.sidecarWritePath(model.Item{
+			Path: c.video.path, Folder: c.folder, NFOPath: nfoPath,
+		}))
+		docs = nil
+		for _, doc := range c.docs {
+			if normalizePath(doc.path) == selected {
+				docs = []dirEntry{doc}
+				break
+			}
+		}
+	}
+	return fingerprintWithDocs(c, docs)
+}
+
+func fingerprintWithDocs(c candidate, docs []dirEntry) string {
+	entries := make([]dirEntry, 0, 1+len(docs)+len(c.images)+len(c.extrafanart)+len(c.subtitles))
 	entries = append(entries, c.video)
-	entries = append(entries, c.docs...)
+	entries = append(entries, docs...)
 	entries = append(entries, c.images...)
+	entries = append(entries, c.extrafanart...)
 	entries = append(entries, c.subtitles...)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 
@@ -629,6 +1298,15 @@ func fingerprint(c candidate) string {
 		fmt.Fprintf(hash, "%s|%d|%d\n", normalizePath(entry.path), entry.size, entry.mtime)
 	}
 	return hex.EncodeToString(hash.Sum(nil))
+}
+
+func pathInAny(path string, roots map[string]struct{}) bool {
+	for root := range roots {
+		if pathWithin(root, path) {
+			return true
+		}
+	}
+	return false
 }
 
 // displayName 把文件名主干中的点、下划线替换为空格并合并连续空白。

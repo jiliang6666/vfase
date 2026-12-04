@@ -197,6 +197,31 @@ func TestConcurrentIndexMutationsCoalesce(t *testing.T) {
 	}
 }
 
+func TestCurrentMutationsDropsSupersededRevisions(t *testing.T) {
+	current := model.Item{ID: "item", Name: "Newest", ChangeRevision: 7}
+	ix := index.Build([]model.Item{current}, nil)
+	older := model.Item{ID: "item", Name: "Older", ChangeRevision: 6}
+	newer := model.Item{ID: "item", Name: "Newest again", ChangeRevision: 7}
+	filtered := currentMutations(ix, []index.Mutation{
+		{Upsert: &older},
+		{Upsert: &newer},
+	})
+	if len(filtered) != 0 {
+		t.Fatalf("superseded revisions were not dropped: %+v", filtered)
+	}
+
+	base := index.Build([]model.Item{{ID: "item", Name: "Base", ChangeRevision: 5}}, nil)
+	revisionSix := model.Item{ID: "item", Name: "Six", ChangeRevision: 6}
+	revisionFive := model.Item{ID: "item", Name: "Five", ChangeRevision: 5}
+	filtered = currentMutations(base, []index.Mutation{
+		{Upsert: &revisionSix},
+		{Upsert: &revisionFive},
+	})
+	if len(filtered) != 1 || filtered[0].Upsert == nil || filtered[0].Upsert.ChangeRevision != 6 {
+		t.Fatalf("same-batch revision ordering = %+v", filtered)
+	}
+}
+
 func mustJSONString(t *testing.T, v string) string {
 	t.Helper()
 	b, err := json.Marshal(v)

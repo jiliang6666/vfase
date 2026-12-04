@@ -42,31 +42,31 @@ func (s *Server) handleNativeResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	libraryID := strings.TrimSpace(query.Get("library"))
-	resume, err := s.users.Resume(r.Context(), userID, 500)
+	filtered := make([]nativeResumeItem, 0, limit)
+	total := 0
+	err := s.users.VisitResume(r.Context(), userID, func(data model.UserData) (bool, error) {
+		item, exists := ix.Item(data.ItemID)
+		if !exists {
+			return true, nil
+		}
+		if libraryID != "" && item.LibraryID != libraryID {
+			return true, nil
+		}
+		if itemType != "" && !strings.EqualFold(item.Type, itemType) {
+			return true, nil
+		}
+		total++
+		if len(filtered) < limit {
+			filtered = append(filtered, nativeResumeItem{
+				Item: viewItem(item), UserData: data,
+				ProgressPct: nativeProgressPercent(item, data),
+			})
+		}
+		return true, nil
+	})
 	if err != nil {
 		respondError(w, CodeInternal)
 		return
-	}
-	filtered := make([]nativeResumeItem, 0, len(resume))
-	for _, data := range resume {
-		item, exists := ix.Item(data.ItemID)
-		if !exists {
-			continue
-		}
-		if libraryID != "" && item.LibraryID != libraryID {
-			continue
-		}
-		if itemType != "" && !strings.EqualFold(item.Type, itemType) {
-			continue
-		}
-		filtered = append(filtered, nativeResumeItem{
-			Item: viewItem(item), UserData: data,
-			ProgressPct: nativeProgressPercent(item, data),
-		})
-	}
-	total := len(filtered)
-	if len(filtered) > limit {
-		filtered = filtered[:limit]
 	}
 	respondOK(w, map[string]any{"items": filtered, "total": total})
 }

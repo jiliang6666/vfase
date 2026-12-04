@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vfast/internal/catalog"
@@ -24,6 +25,7 @@ type ScanTask struct {
 	Phase      string             `json:"phase,omitempty"`
 	Processed  int                `json:"processed"`
 	Total      int                `json:"total"`
+	Percent    int                `json:"percent"`
 	StartedAt  int64              `json:"started_at"`
 	FinishedAt int64              `json:"finished_at,omitempty"`
 	Stats      *catalog.ScanStats `json:"stats,omitempty"`
@@ -37,6 +39,7 @@ type LibraryScanProgress struct {
 	Phase     string `json:"phase"`
 	Processed int    `json:"processed"`
 	Total     int    `json:"total"`
+	Percent   int    `json:"percent"`
 	Error     string `json:"error,omitempty"`
 }
 
@@ -113,36 +116,88 @@ func (s *Server) startScan(libraryID string) (*ScanTask, int) {
 
 // runScan 在后台执行一次扫描并持续更新任务快照与 SSE 事件。
 //
-// 全库扫描会顺序遍历启用库；单库扫描只处理目标库。扫描完成后按
+// 全库扫描并发处理启用的库；单库扫描只处理目标库。扫描完成后按
 // Analysis.AutoNew 配置把新增或变化的条目加入分析队列。
 func (s *Server) runScan(ctx context.Context, libraryID, taskID string, libraries []scanner.Library) {
-	lastPublish := time.Now()
-	report := func(libID string, progress scanner.Progress) {
-		s.tasks.mu.Lock()
-		task, ok := s.tasks.tasks[taskID]
-		value := s.tasks.libraryProgress[libID]
-		if ok && value.TaskID == taskID {
-			task.Phase = progress.Phase
-			task.Processed = progress.Processed
-			task.Total = progress.Total
-			if task.LibraryID == "" {
-				task.LibraryID = libID
-			}
-			value.Status = "running"
-			value.Phase = progress.Phase
-			if value.Phase == "done" {
-				value.Phase = "index"
-			}
-			value.Processed = max(value.Processed, progress.Processed)
-			value.Total = progress.Total
-			s.tasks.libraryProgress[libID] = value
-			if time.Since(lastPublish) >= 200*time.Millisecond || progress.Processed == progress.Total {
-				s.events.Publish("scan.progress", cloneTask(task))
-				lastPublish = time.Now()
+	started := time.Now()
+	lastPublish := started
+	percentTotal := 0
+	libraryCount := max(1, len(libraries))
+	scanPhase := func() string {
+		phase := "index"
+		for _, library := range libraries {
+			switch s.tasks.libraryProgress[library.ID].Phase {
+			case "discover":
+				return "discover"
+			case "ingest":
+				phase = "ingest"
 			}
 		}
-		s.tasks.mu.Unlock()
+		return phase
 	}
+	report := func(libID string, progress scanner.Progress) {
+		s.tasks.mu.Lock()
+		defer s.tasks.mu.Unlock()
+		task := s.tasks.tasks[taskID]
+		value := s.tasks.libraryProgress[libID]
+		phase := progress.Phase
+		if phase == "done" {
+			phase = "index"
+		}
+		phaseChanged := value.Phase != phase
+		task.Processed += progress.Processed - value.Processed
+		task.Total += progress.Total - value.Total
+		percentTotal += progress.Percent - value.Percent
+		task.Percent = percentTotal / libraryCount
+		value.Status, value.Phase = "running", phase
+		value.Processed, value.Total, value.Percent = progress.Processed, progress.Total, progress.Percent
+		s.tasks.libraryProgress[libID] = value
+		if phaseChanged {
+			task.Phase = scanPhase()
+		}
+		if time.Since(lastPublish) >= 200*time.Millisecond || phaseChanged || progress.Percent == 99 {
+			s.events.Publish("scan.progress", cloneTask(task))
+			lastPublish = time.Now()
+		}
+	}
+
+	type libraryResult struct {
+		result scanner.Result
+		err    error
+	}
+	results := make([]libraryResult, len(libraries))
+	finished := make([]bool, len(libraries))
+	var finishedMu sync.Mutex
+	var workers sync.WaitGroup
+	var nextLibrary atomic.Int64
+	const maxConcurrentLibraryScans = 4
+	for range min(maxConcurrentLibraryScans, len(libraries)) {
+		workers.Go(func() {
+			for ctx.Err() == nil {
+				position := int(nextLibrary.Add(1)) - 1
+				if position >= len(libraries) {
+					return
+				}
+				library := libraries[position]
+				result, err := s.scanner.ScanLibrary(ctx, library, func(progress scanner.Progress) {
+					report(library.ID, progress)
+				})
+				finishedMu.Lock()
+				results[position] = libraryResult{result: result, err: err}
+				finished[position] = true
+				finishedMu.Unlock()
+				if err != nil {
+					s.tasks.mu.Lock()
+					value := s.tasks.libraryProgress[library.ID]
+					value.Status, value.Phase, value.Error = "failed", "done", err.Error()
+					s.tasks.libraryProgress[library.ID] = value
+					s.tasks.tasks[taskID].Phase = scanPhase()
+					s.tasks.mu.Unlock()
+				}
+			}
+		})
+	}
+	workers.Wait()
 
 	var (
 		aggregate  catalog.ScanStats
@@ -150,25 +205,23 @@ func (s *Server) runScan(ctx context.Context, libraryID, taskID string, librarie
 		changedIDs []string
 		removedIDs []string
 		scanErr    error
+		succeeded  int
 	)
-	for _, lib := range libraries {
-		if err := ctx.Err(); err != nil {
-			scanErr = err
-			break
+	for position, entry := range results {
+		if !finished[position] {
+			continue
 		}
-		result, err := s.scanner.ScanLibrary(ctx, lib, func(progress scanner.Progress) {
-			report(lib.ID, progress)
-		})
-		if err != nil {
-			scanErr = err
-			break
+		if entry.err != nil {
+			scanErr = errors.Join(scanErr, entry.err)
+		} else {
+			succeeded++
 		}
+		result := entry.result
 		aggregate.Added += result.Stats.Added
 		aggregate.Updated += result.Stats.Updated
 		aggregate.Removed += result.Stats.Removed
 		aggregate.Skipped += result.Stats.Skipped
 		aggregate.Errors += result.Stats.Errors
-		aggregate.Elapsed += result.Stats.Elapsed
 		warnings = append(warnings, result.Warnings...)
 		changedIDs = append(changedIDs, result.ChangedIDs...)
 		removedIDs = append(removedIDs, result.RemovedIDs...)
@@ -179,36 +232,45 @@ func (s *Server) runScan(ctx context.Context, libraryID, taskID string, librarie
 		}
 	}
 	s.evictItemCaches(removedIDs)
-	indexFailed := false
-	if scanErr == nil {
-		scanErr = s.ReloadIndex(ctx)
-		indexFailed = scanErr != nil
+	var indexErr error
+	if ctx.Err() == nil && len(libraries) > 0 {
+		indexErr = s.ReloadIndex(ctx)
 	}
+	cancelErr := ctx.Err()
+	publishErr := errors.Join(indexErr, cancelErr)
+	scanErr = errors.Join(scanErr, publishErr)
 
+	aggregate.Elapsed = time.Since(started).Milliseconds()
 	s.tasks.mu.Lock()
 	task := s.tasks.tasks[taskID]
 	delete(s.tasks.running, libraryID)
+	percentTotal = 0
 	for _, library := range libraries {
 		progress := s.tasks.libraryProgress[library.ID]
 		switch {
-		case scanErr == nil || (!indexFailed && progress.Phase == "index"):
-			progress.Status = "succeeded"
+		case progress.Status == "failed":
 		case progress.Status == "pending":
 			progress.Status = "skipped"
 			progress.Error = "扫描任务中断，本库未执行。"
-		default:
+		case publishErr != nil:
 			progress.Status = "failed"
-			progress.Error = scanErr.Error()
+			progress.Error = publishErr.Error()
+		default:
+			progress.Status = "succeeded"
+			progress.Percent = 100
 		}
 		progress.Phase = "done"
 		s.tasks.libraryProgress[library.ID] = progress
+		percentTotal += progress.Percent
 	}
+	task.Percent = percentTotal / libraryCount
 	if scanErr != nil {
 		task.Status = "failed"
 		task.Code = CodeScanFailed
 		task.Error = scanErr.Error()
 	} else {
 		task.Status = "succeeded"
+		task.Percent = 100
 	}
 	task.Phase = "done"
 	task.FinishedAt = time.Now().Unix()
@@ -219,10 +281,10 @@ func (s *Server) runScan(ctx context.Context, libraryID, taskID string, librarie
 
 	if scanErr != nil {
 		s.events.Publish("scan.failed", snapshot)
-		return
+	} else {
+		s.events.Publish("scan.finished", snapshot)
 	}
-	s.events.Publish("scan.finished", snapshot)
-	if s.currentSettings().Analysis.AutoNew && len(changedIDs) > 0 {
+	if ctx.Err() == nil && indexErr == nil && s.currentSettings().Analysis.AutoNew && len(changedIDs) > 0 {
 		s.enqueueAnalysis(changedIDs)
 	}
 }

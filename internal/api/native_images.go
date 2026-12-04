@@ -58,6 +58,20 @@ func (s *Server) handleNativeItemImageUpload(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		respondError(w, CodeInvalidParam)
+		return
+	}
+	if nativeImageConfigMIME(format) != mediaType {
+		respondError(w, CodeUnsupportedMedia)
+		return
+	}
+	if config.Width <= 0 || config.Height <= 0 ||
+		int64(config.Width)*int64(config.Height) > nativeImageMaxPixels {
+		respondError(w, CodeInvalidParam)
+		return
+	}
 	decoded, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		respondError(w, CodeInvalidParam)
@@ -123,13 +137,28 @@ func (s *Server) handleNativeItemImageUpload(w http.ResponseWriter, r *http.Requ
 		respondError(w, CodeInternal)
 		return
 	}
-	if err := s.scanner.PersistItem(r.Context(), item); err != nil {
+	stored, err := s.scanner.PersistItemWithRevision(r.Context(), item)
+	if err != nil {
 		respondError(w, CodeInternal)
 		return
 	}
+	item = stored
 	s.thumbnails.EvictItem(item.ID)
 	s.applyItemMutation(index.Mutation{Upsert: &item})
 	respondOK(w, imageValue)
+}
+
+func nativeImageConfigMIME(format string) string {
+	switch strings.ToLower(format) {
+	case "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "gif":
+		return "image/gif"
+	default:
+		return ""
+	}
 }
 
 // nativeImageFilename 保留上传格式的扩展名，避免把 PNG/GIF 字节写成 .jpg
@@ -209,10 +238,12 @@ func (s *Server) handleNativeItemImageDelete(w http.ResponseWriter, r *http.Requ
 		respondError(w, CodeInternal)
 		return
 	}
-	if err := s.scanner.PersistItem(r.Context(), item); err != nil {
+	stored, err := s.scanner.PersistItemWithRevision(r.Context(), item)
+	if err != nil {
 		respondError(w, CodeInternal)
 		return
 	}
+	item = stored
 	s.thumbnails.EvictItem(item.ID)
 	s.applyItemMutation(index.Mutation{Upsert: &item})
 	respondOK(w, map[string]any{

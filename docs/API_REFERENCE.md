@@ -94,7 +94,7 @@
 
 ## 管理台统计与影片记录
 
-`GET /api/v1/overview?user_id=<id>` 返回全库规模、媒体库明细、影片年份/年代、类型、标签、厂商、演员 Top 10、评分和时长分布，以及所选用户的收藏、已看、续播、累计播放和影片累计观看时长 `watched_milliseconds`。`items` 是全部条目数，`movies` 只统计 `Movie`；`years`、`decades`、`ratings`、`runtimes` 也只统计影片；`watched_milliseconds` 只汇总所选用户 `Movie` 条目的观看时长。省略 `user_id` 时使用默认用户。
+`GET /api/v1/overview?user_id=<id>` 返回全库规模、媒体库明细、影片年份/年代、类型、标签、厂商、演员 Top 10、评分和时长分布，以及所选用户的收藏、已看、续播、累计播放和影片累计观看时长 `watched_milliseconds`。`items` 是全部条目数，`playable_items` 是可播放的视频条目数（影片与分集，不含剧集容器），`titles` 是影片与剧集标题数（同一剧集的分集只计一次），因此 `titles` 不大于 `playable_items`。`movies` 只统计 `Movie`；`years`、`decades`、`ratings`、`runtimes` 也只统计影片；`watched_milliseconds` 只汇总所选用户 `Movie` 条目的观看时长。省略 `user_id` 时使用默认用户。
 
 `GET /api/v1/users` 返回可写入观看记录的用户，包括本地用户和 Jellyfin 历史同步用户：
 
@@ -130,7 +130,7 @@
 
 `GET /health` 的 `data` 包含 `status`、`items`、`people`、`analyzed`、`last_scan_at`。`GET /api/v1/status` 还返回 `version`、`uptime_seconds`、`libraries`、`types` 和 `index_version`。时间戳使用 Unix 秒。
 
-`GET /api/v1/libraries` 返回 `data.items`，每项含 `id`、`name`、`enabled`、`roots`、`items`。单库统计返回 `library_id`、`items`、`movies`、`series`、`episodes`。
+`GET /api/v1/libraries` 返回 `data.items`，每项含 `id`、`name`、`enabled`、`roots`、`items`。单库统计返回 `library_id`、`items`、`playable_items`、`titles`、`movies`、`series`、`episodes`。
 
 ### 媒体库配置
 
@@ -150,12 +150,13 @@
     "status": "running",
     "phase": "ingest",
     "processed": 12,
-    "total": 40
+    "total": 40,
+    "percent": 41
   }
 }
 ```
 
-`status` 为 `pending`、`running`、`succeeded`、`failed` 或 `skipped`；`phase` 为 `discover`、`ingest`、`index` 或 `done`。扫描失败时可能包含 `error`。未扫描过的库不出现在快照中；重启会清空快照。管理台在媒体库页每 3 秒刷新此快照，并在扫描结束后自动刷新统计。
+`status` 为 `pending`、`running`、`succeeded`、`failed` 或 `skipped`；`phase` 为 `discover`、`ingest`、`index` 或 `done`。`processed` 和 `total` 是视频数，在发现阶段可为 0。`percent` 从 0 开始，在发现、处理和更新索引阶段逐步增加，索引更新成功后达到 100。扫描失败时包含 `error`。未扫描过的库不出现在快照中；重启会清空快照。管理台在媒体库页每秒刷新此快照，并在扫描结束后自动刷新统计。
 
 `PUT` 请求体包含 `name`、`enabled`、`roots` 三个字段，路径中的 ID 是目标库 ID：
 
@@ -205,7 +206,7 @@ curl -X DELETE 'http://127.0.0.1:8090/api/v1/library-settings/japan' \
 - 删除不存在的媒体库返回 404 / `1700`。仅停用媒体库时已有索引仍保留，且其根目录仍参与全局唯一性校验。
 - 从 `roots` 移除某个根目录后再扫描该库，只为剩余根目录建立可见索引；被移除根目录下的媒体文件本身不会被删除。
 
-`POST /api/v1/scan` 接受空请求体或 JSON。省略库标识时扫描全部启用库；`library_id` 是 `library` 的兼容别名，两者同时提供时优先 `library`。非空请求体要求 `Content-Type: application/json`，上限 1 MiB。
+`POST /api/v1/scan` 接受空请求体或 JSON。省略库标识时并发扫描全部启用库，最多同时处理 4 个库。单个库失败时，其余媒体库继续扫描，成功的库会更新索引，任务整体报告失败。`library_id` 是 `library` 的兼容别名，两者同时提供时优先 `library`。非空请求体要求 `Content-Type: application/json`，上限 1 MiB。
 
 ```bash
 curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
@@ -214,7 +215,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
   -d '{"library":"japan"}'
 ```
 
-成功返回 HTTP 200 和任务对象，包含 `id`、`status`、`phase`、`processed`、`total`、`started_at`；结束后还可能包含 `finished_at`、`stats`、`warnings` 或 `error`。用 `GET /api/v1/scan/{taskId}` 查询。任务存在于当前进程内，重启后不保留。
+成功返回 HTTP 200 和任务对象，包含 `id`、`status`、`phase`、`processed`、`total`、`percent`、`started_at`。全库任务的 `processed` 和 `total` 汇总各库的视频数，`percent` 是各库进度的平均值；全库任务的 `library_id` 为空，单库扫描时为该库 ID。结束后还可能包含 `finished_at`、`stats`、`warnings` 或 `error`。用 `GET /api/v1/scan/{taskId}` 查询。任务存在于当前进程内，重启后不保留。
 
 ## 条目与人物
 
@@ -233,7 +234,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 列表 `data` 包含 `items`，有下一页时包含 `next_cursor`。条目增加 `metadata_status`（`complete` 或 `incomplete`），缺少字段时附带 `missing_fields`。详情返回同一条目视图。
 
-`GET /api/v1/items/{id}/related?limit=20` 返回 `item`、`cast`、`similar_items`、`similar_people`。`GET /api/v1/items/{id}/similar?limit=20` 返回 `item` 和 `items`；每个候选包含 `item`、`score`、`visual_score`、`rhythm_score`、`audio_score`、`tag_score`、`genre_score`、`cast_score`，以及可选的 `duplicate`、`phash_distance`、`reasons`。相似查询默认 20，最大 200；无可用特征时使用元数据回退。
+`GET /api/v1/items/{id}/related?limit=20` 返回 `item`、`cast`、`similar_items`、`similar_people`，`limit` 为 1–200、默认 20。`GET /api/v1/items/{id}/similar?limit=20` 返回 `item` 和 `items`；每个候选包含 `item`、`score`、`visual_score`、`rhythm_score`、`audio_score`、`tag_score`、`genre_score`、`cast_score`，以及可选的 `duplicate`、`phash_distance`、`reasons`。相似查询默认 20，最大 200；无可用特征时使用元数据回退。相关接口的非法或越界 `limit` 返回 HTTP 400 / `1001`。
 
 `/similar` 接受可选参数 `library_id`，值取自 `GET /api/v1/libraries` 返回的 `id`。指定后仅对该媒体库的候选评分、排序并应用 `limit`，原条目可以来自其他库。参数留空或省略时搜索整个索引。未知 ID 返回 HTTP 404 和 `1700`，指定库没有候选时 `data.items` 返回 `[]`。
 
@@ -241,9 +242,9 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 每个候选的 `recommendation` 对象包含 `id`、`source_item_id`、`item_id` 和从 `1` 起算的 `rank`，同一次响应的候选共用一个 `id`。从推荐入口播放时保留所选候选的对象，并在播放 `start` 上报中原样回传。
 
-`GET /api/v1/people` 接受 `q`、`library`、`limit`、`cursor`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}/items` 返回 `person` 和 `items`，默认最多 200 条；`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`co_actors`、`similar_people`，`limit` 默认 20。
+`GET /api/v1/people` 接受 `q`、`library`、`limit`、`cursor`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}/items` 返回 `person` 和 `items`，`limit` 为 1–200、默认 200；`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`co_actors`、`similar_people`，`limit` 为 1–200、默认 20。非法或越界 `limit` 返回 HTTP 400 / `1001`。
 
-`GET /api/v1/changes?since=<unix>` 返回 `updated_at` 严格大于 `since` 的条目，按更新时间升序；省略 `since` 时为 0。`GET /api/v1/incomplete?limit=50` 返回缺失字段最多的条目。四个聚合接口返回 `data.items`，每项为 `{"value":"...","count":1}`，按计数降序排列。
+`GET /api/v1/changes` 返回当前仍存在的条目增量与已提交的 `next_revision` 水位。新客户端应把上一次的 `next_revision` 作为 `after_revision`，它基于每次写入唯一递增的 `change_revision`，同一秒内多次更新不会漏报或重复；传入超前游标时 `next_revision` 不会倒退。旧参数 `since=<unix>` 仍兼容，语义为 `updated_at >= since`，可能重复返回同一秒的条目但不会漏报。`GET /api/v1/incomplete?limit=50` 返回缺失字段最多的条目。四个聚合接口返回 `data.items`，每项为 `{"value":"...","count":1}`，按计数降序排列。
 
 ## 播放、HLS 与字幕
 
@@ -298,7 +299,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 `PUT /api/v1/items/{id}/metadata` 部分更新条目元数据，支持 `name`、`original_title`、`sort_name`、`overview`、`production_year`、`premiere_date`、`community_rating`、`official_rating`、`runtime_ticks`、`genres`、`tags`、`studios`、`provider_ids` 和 `people`。未知字段返回 1003；年份、评分、片长越界返回 1002。成功时先原子写 sidecar、更新 `catalog.db`，再热替换内存索引，返回更新后的条目视图。
 
-`POST /api/v1/items/{id}/images/{type}?index=0` 接受原始 JPEG、PNG 或 GIF 字节，请求体上限 20 MiB；按上传格式写入条目目录的约定文件名（如 `poster.jpg`、`poster.png`），校验路径必须位于媒体库根目录内，然后更新图片索引；替换为不同扩展名时会清理旧图片文件。`DELETE` 使用相同路径与参数，删除对应文件并移除索引记录；文件已不存在时仍保持幂等成功。上传成功返回图片元数据，删除成功返回 `{"deleted":true,"item_id":"...","type":"...","index":0,"path":"..."}`。
+`POST /api/v1/items/{id}/images/{type}?index=0` 接受原始 JPEG、PNG 或 GIF 字节，请求体上限 20 MiB；服务先读取图片头校验 MIME 与实际格式、宽高和 200,000,000 像素预算，再进行完整解码。按上传格式写入条目目录的约定文件名（如 `poster.jpg`、`poster.png`），校验路径必须位于媒体库根目录内，然后更新图片索引；替换为不同扩展名时会清理旧图片文件。`DELETE` 使用相同路径与参数，删除对应文件并移除索引记录；文件已不存在时仍保持幂等成功。上传成功返回图片元数据，删除成功返回 `{"deleted":true,"item_id":"...","type":"...","index":0,"path":"..."}`。
 
 `GET /api/v1/items/resume?user_id=<id>&limit=50` 返回 `{"items":[{"item":{...},"user_data":{...},"progress_pct":42}],"total":1}`。`library` 与 `type` 可进一步过滤；`limit` 为 1–200。`PUT /api/v1/items/{id}/user-data` 接受 `user_id`、`playback_position_ticks`、`played`、`is_favorite`、`play_count`、`last_played_date`、`rating`，未提交字段保持原值，成功返回更新后的 `user_data`。个人评分规则与影片接口相同。
 

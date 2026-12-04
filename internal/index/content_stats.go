@@ -1,0 +1,131 @@
+package index
+
+import (
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"vfast/internal/model"
+)
+
+// ContentStats 是面向媒体库内容的规模统计。
+type ContentStats struct {
+	// PlayableItems 是可播放的视频条目数：电影和分集，不包含剧集容器。
+	PlayableItems int `json:"playable_items"`
+	// Titles 是电影与剧集标题数；同一剧集的分集只计一次。
+	Titles int `json:"titles"`
+}
+
+var (
+	namedEpisodePattern    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s\d{1,2}e\d{1,3}|ep?[-_. ]?\d{1,3})(?:[^0-9]|$)`)
+	numberedEpisodePattern = regexp.MustCompile(`(?:^|[\s._-])\d{1,3}\s*[-–—]\s*`)
+	chineseEpisodePattern  = regexp.MustCompile(`第\s*\d{1,3}\s*[集话話]`)
+)
+
+// ContentSummary 返回全索引的可播放条目与标题数。
+func (ix *Index) ContentSummary() ContentStats {
+	return ix.contentSummary("")
+}
+
+// ContentSummaryForLibrary 返回单个媒体库的可播放条目与标题数。
+func (ix *Index) ContentSummaryForLibrary(libraryID string) ContentStats {
+	return ix.contentSummary(strings.TrimSpace(libraryID))
+}
+
+func (ix *Index) contentSummary(libraryID string) ContentStats {
+	summary := ContentStats{}
+	titleKeys := make(map[string]struct{})
+	ix.ForEachItem(func(item *model.Item) bool {
+		if libraryID != "" && item.LibraryID != libraryID {
+			return true
+		}
+		if playableType(item.Type) {
+			summary.PlayableItems++
+		}
+		if key, ok := contentTitleKey(item); ok {
+			titleKeys[key] = struct{}{}
+		}
+		return true
+	})
+	summary.Titles = len(titleKeys)
+	return summary
+}
+
+func playableType(itemType string) bool {
+	return strings.EqualFold(itemType, model.TypeMovie) ||
+		strings.EqualFold(itemType, model.TypeEpisode)
+}
+
+// contentTitleKey 为内容标题生成归并键。
+//
+// 新索引中的 Episode 使用 Series 字段归并；旧库把分集写成了 Movie，
+// 因此同目录下带集号的文件按目录归并，避免一部剧被重复计数。
+func contentTitleKey(item *model.Item) (string, bool) {
+	switch {
+	case strings.EqualFold(item.Type, model.TypeSeries):
+		return "series:" + seriesIdentity(item, false), true
+	case strings.EqualFold(item.Type, model.TypeEpisode):
+		return "series:" + seriesIdentity(item, true), true
+	case strings.EqualFold(item.Type, model.TypeMovie):
+		if legacyEpisode(item) {
+			if folder := contentFolder(item); folder != "" {
+				return "series:" + normalizeContentValue(folder), true
+			}
+		}
+		return "movie:" + item.ID, true
+	default:
+		return "", false
+	}
+}
+
+func seriesIdentity(item *model.Item, episode bool) string {
+	if series := normalizeContentValue(item.Series); series != "" {
+		return series
+	}
+	if !episode {
+		if name := normalizeContentValue(item.Name); name != "" {
+			return name
+		}
+	}
+	if folder := contentFolder(item); folder != "" {
+		return normalizeContentValue(folder)
+	}
+	if name := normalizeContentValue(item.Name); name != "" {
+		return name
+	}
+	return item.ID
+}
+
+func legacyEpisode(item *model.Item) bool {
+	if !strings.EqualFold(item.Type, model.TypeMovie) {
+		return false
+	}
+	for _, value := range []string{item.Name, filepath.Base(item.Path)} {
+		if episodeMarker(value) {
+			return true
+		}
+	}
+	return false
+}
+
+func episodeMarker(value string) bool {
+	value = strings.TrimSpace(value)
+	return value != "" &&
+		(namedEpisodePattern.MatchString(value) ||
+			numberedEpisodePattern.MatchString(value) ||
+			chineseEpisodePattern.MatchString(value))
+}
+
+func contentFolder(item *model.Item) string {
+	if folder := strings.TrimSpace(item.Folder); folder != "" {
+		return filepath.Clean(folder)
+	}
+	if path := strings.TrimSpace(item.Path); path != "" {
+		return filepath.Clean(filepath.Dir(path))
+	}
+	return ""
+}
+
+func normalizeContentValue(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}

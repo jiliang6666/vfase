@@ -23,10 +23,7 @@ func (s *Server) jellyfinRefreshTask() jellyfinTask {
 	}
 	if running != nil {
 		task.State = "Running"
-		progress := 0.0
-		if running.Total > 0 {
-			progress = min(100.0, float64(running.Processed)/float64(running.Total)*100)
-		}
+		progress := float64(running.Percent)
 		task.CurrentProgressPercentage = &progress
 		task.LastExecutionResult = &jellyfinTaskResult{
 			StartTimeUtc: time.Unix(running.StartedAt, 0).UTC().Format(time.RFC3339),

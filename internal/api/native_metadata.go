@@ -51,10 +51,12 @@ func (s *Server) handleNativeItemMetadata(w http.ResponseWriter, r *http.Request
 		respondError(w, CodeInternal)
 		return
 	}
-	if err := s.scanner.WriteItemMetadata(r.Context(), updated, sidecarMetadata(updated)); err != nil {
+	stored, err := s.scanner.WriteItemMetadataWithRevision(r.Context(), updated, sidecarMetadata(updated))
+	if err != nil {
 		respondError(w, CodeInternal)
 		return
 	}
+	updated = stored
 	s.applyItemMutation(index.Mutation{Upsert: &updated})
 	respondOK(w, viewItem(updated))
 }

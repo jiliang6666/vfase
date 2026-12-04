@@ -75,9 +75,84 @@ func (ix *Index) Changes(since int64) []model.Item {
 	})
 	changed := make([]model.Item, 0, len(ix.updatedOrder)-start)
 	for _, ordinal := range ix.updatedOrder[start:] {
+		if ix.removed.contains(ordinal) {
+			continue
+		}
 		changed = append(changed, ix.items[ordinal])
 	}
 	return changed
+}
+
+// ChangesInclusive returns items updated at or after the supplied Unix second.
+// Legacy clients that only understand seconds get duplicates rather than
+// silently missing another write in the same second.
+func (ix *Index) ChangesInclusive(since int64) []model.Item {
+	if ix == nil {
+		return []model.Item{}
+	}
+	changed := make([]model.Item, 0)
+	for position, item := range ix.items {
+		if ix.removed.contains(position) {
+			continue
+		}
+		if item.UpdatedAt >= since {
+			changed = append(changed, item)
+		}
+	}
+	sort.Slice(changed, func(i, j int) bool {
+		if changed[i].UpdatedAt != changed[j].UpdatedAt {
+			return changed[i].UpdatedAt < changed[j].UpdatedAt
+		}
+		return changed[i].ID < changed[j].ID
+	})
+	return changed
+}
+
+// ChangesAfterRevision returns items whose monotonic change revision is
+// strictly greater than revision. The revision is unique per item write, so
+// repeated updates in the same second cannot be skipped.
+func (ix *Index) ChangesAfterRevision(revision int64) []model.Item {
+	if ix == nil {
+		return []model.Item{}
+	}
+	changed := make([]model.Item, 0)
+	for position, item := range ix.items {
+		if ix.removed.contains(position) {
+			continue
+		}
+		if itemChangeRevision(item) > revision {
+			changed = append(changed, item)
+		}
+	}
+	sort.Slice(changed, func(i, j int) bool {
+		left, right := itemChangeRevision(changed[i]), itemChangeRevision(changed[j])
+		if left != right {
+			return left < right
+		}
+		return changed[i].ID < changed[j].ID
+	})
+	return changed
+}
+
+// LatestChangeRevision returns the greatest revision visible in this snapshot.
+func (ix *Index) LatestChangeRevision() int64 {
+	if ix == nil {
+		return 0
+	}
+	latest := int64(0)
+	for position, item := range ix.items {
+		if ix.removed.contains(position) {
+			continue
+		}
+		if revision := itemChangeRevision(item); revision > latest {
+			latest = revision
+		}
+	}
+	return latest
+}
+
+func itemChangeRevision(item model.Item) int64 {
+	return item.ChangeRevision
 }
 
 // Incomplete 返回至少缺失一个元数据字段的条目。

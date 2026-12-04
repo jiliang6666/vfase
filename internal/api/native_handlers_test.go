@@ -260,6 +260,47 @@ func TestNativeItemMetadata(t *testing.T) {
 	}
 }
 
+const preservedSidecarNFO = `<movie>
+  <title>Preserved title</title>
+  <plot>Original overview</plot>
+  <tagline>preserved tagline</tagline>
+  <dateadded>2024-01-02 03:04:05</dateadded>
+  <format>BluRay</format>
+  <actor><name>Preserved Actor</name><role>Lead</role><thumb>https://example.com/actor.jpg</thumb><order>0</order></actor>
+  <customtag>keep-me</customtag>
+</movie>`
+
+func TestNativeMetadataUpdatePreservesSidecarExtensions(t *testing.T) {
+	env := newTestEnv(t)
+	nfoPath := filepath.Join(env.root, "API-001", "API-001.nfo")
+	if err := os.WriteFile(nfoPath, []byte(preservedSidecarNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.scan(t)
+	items := env.srv.currentIndex().AllItems()
+	if len(items) != 1 {
+		t.Fatalf("items = %d", len(items))
+	}
+	resp, envelope := doRequest(t, http.MethodPut,
+		env.server.URL+"/api/v1/items/"+items[0].ID+"/metadata",
+		"admin-token", `{"overview":"Native overview"}`)
+	if resp.StatusCode != http.StatusOK || envelope.Code != CodeOK {
+		t.Fatalf("metadata update = %d/%+v", resp.StatusCode, envelope)
+	}
+	data, err := os.ReadFile(nfoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wanted := range []string{
+		"Native overview", "preserved tagline", "2024-01-02 03:04:05",
+		"BluRay", "https://example.com/actor.jpg", "<customtag>keep-me</customtag>",
+	} {
+		if !strings.Contains(string(data), wanted) {
+			t.Fatalf("native update lost %q:\n%s", wanted, data)
+		}
+	}
+}
+
 func TestNativeItemImages(t *testing.T) {
 	env := newNativeTestEnv(t)
 	item := env.addItem(t, model.Item{ID: "image-1"})
@@ -355,6 +396,39 @@ func TestNativeResume(t *testing.T) {
 	if err := json.Unmarshal(envelope.Data, &result); err != nil || len(result.Items) != 1 ||
 		result.Items[0].Item.ID != episode.ID || result.Total != 1 {
 		t.Fatalf("filtered resume = %+v, err=%v", result, err)
+	}
+}
+
+func TestNativeResumeScansPastFiveHundred(t *testing.T) {
+	env := newNativeTestEnv(t)
+	movie := env.addItem(t, model.Item{ID: "resume-tail", RuntimeTicks: 1000})
+	for i := 0; i < 520; i++ {
+		if err := env.srv.users.PutUserData(context.Background(), model.UserData{
+			UserID: userstore.DefaultUserID, ItemID: fmt.Sprintf("missing-%03d", i),
+			PlaybackPositionTicks: 1, UpdatedAt: int64(2_000 - i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.srv.users.PutUserData(context.Background(), model.UserData{
+		UserID: userstore.DefaultUserID, ItemID: movie.ID,
+		PlaybackPositionTicks: 1, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, envelope := nativeDo(t, http.MethodGet, env.server.URL+"/api/v1/items/resume?limit=1", "", nil)
+	if envelope.Code != CodeOK {
+		t.Fatalf("resume = %+v", envelope)
+	}
+	var result struct {
+		Items []nativeResumeItem `json:"items"`
+		Total int                `json:"total"`
+	}
+	if err := json.Unmarshal(envelope.Data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 1 || result.Items[0].Item.ID != movie.ID || result.Total != 1 {
+		t.Fatalf("resume past 500 = %+v", result)
 	}
 }
 

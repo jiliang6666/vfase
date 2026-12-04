@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 )
 
 // jsonSchemaVersion 是当前支持的 JSON sidecar 信封版本。
@@ -20,9 +22,124 @@ var ErrUnsupportedSchemaVersion = errors.New("sidecar: 不支持的 JSON schema_
 
 // jsonEnvelope 是 JSON sidecar 的固定信封。
 type jsonEnvelope struct {
-	SchemaVersion int       `json:"schema_version"`
-	Type          string    `json:"type"`
-	Item          *Metadata `json:"item"`
+	SchemaVersion int                        `json:"schema_version"`
+	Type          string                     `json:"type"`
+	Item          *Metadata                  `json:"item"`
+	ExtraJSON     map[string]json.RawMessage `json:"-"`
+}
+
+var knownMetadataJSONFields = func() map[string]struct{} {
+	fields := make(map[string]struct{})
+	typ := reflect.TypeOf(Metadata{})
+	for i := 0; i < typ.NumField(); i++ {
+		name := strings.Split(typ.Field(i).Tag.Get("json"), ",")[0]
+		if name != "" && name != "-" {
+			fields[name] = struct{}{}
+		}
+	}
+	fields["actor"] = struct{}{}
+	fields["director"] = struct{}{}
+	fields["writer"] = struct{}{}
+	return fields
+}()
+
+var knownEnvelopeJSONFields = map[string]struct{}{
+	"schema_version": {},
+	"type":           {},
+	"item":           {},
+}
+
+var knownPersonJSONFields = map[string]struct{}{
+	"name":  {},
+	"role":  {},
+	"thumb": {},
+	"order": {},
+}
+
+// UnmarshalJSON 保留 JSON sidecar 顶层扩展字段。
+func (e *jsonEnvelope) UnmarshalJSON(data []byte) error {
+	type envelopeAlias jsonEnvelope
+	var decoded envelopeAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*e = jsonEnvelope(decoded)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for key := range knownEnvelopeJSONFields {
+		delete(raw, key)
+	}
+	if len(raw) == 0 {
+		e.ExtraJSON = nil
+	} else {
+		e.ExtraJSON = raw
+	}
+	return nil
+}
+
+// MarshalJSON 写回顶层扩展字段；标准字段始终使用当前信封值。
+func (e jsonEnvelope) MarshalJSON() ([]byte, error) {
+	type envelopeAlias jsonEnvelope
+	data, err := json.Marshal(envelopeAlias(e))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range e.ExtraJSON {
+		if _, known := knownEnvelopeJSONFields[key]; known {
+			continue
+		}
+		fields[key] = append(json.RawMessage(nil), value...)
+	}
+	return json.Marshal(fields)
+}
+
+// UnmarshalJSON 保留人物对象中无法映射的扩展字段。
+func (p *PersonRef) UnmarshalJSON(data []byte) error {
+	type personAlias PersonRef
+	var decoded personAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*p = PersonRef(decoded)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for key := range knownPersonJSONFields {
+		delete(raw, key)
+	}
+	if len(raw) == 0 {
+		p.ExtraJSON = nil
+	} else {
+		p.ExtraJSON = raw
+	}
+	return nil
+}
+
+// MarshalJSON 写回人物扩展字段；标准字段始终使用当前模型值。
+func (p PersonRef) MarshalJSON() ([]byte, error) {
+	type personAlias PersonRef
+	data, err := json.Marshal(personAlias(p))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range p.ExtraJSON {
+		if _, known := knownPersonJSONFields[key]; known {
+			continue
+		}
+		fields[key] = append(json.RawMessage(nil), value...)
+	}
+	return json.Marshal(fields)
 }
 
 // UnmarshalJSON 在标准 snake_case 字段之外，兼容手写 sidecar 常见的
@@ -47,7 +164,39 @@ func (m *Metadata) UnmarshalJSON(data []byte) error {
 	if len(m.Writer) == 0 {
 		m.Writer = aux.WriterAlias
 	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for key := range knownMetadataJSONFields {
+		delete(raw, key)
+	}
+	if len(raw) == 0 {
+		m.ExtraJSON = nil
+	} else {
+		m.ExtraJSON = raw
+	}
 	return nil
+}
+
+// MarshalJSON 保留解析时发现的未知 item 字段；已知字段始终使用当前模型值。
+func (m Metadata) MarshalJSON() ([]byte, error) {
+	type metadataAlias Metadata
+	data, err := json.Marshal(metadataAlias(m))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for key, value := range m.ExtraJSON {
+		if _, known := knownMetadataJSONFields[key]; known {
+			continue
+		}
+		fields[key] = append(json.RawMessage(nil), value...)
+	}
+	return json.Marshal(fields)
 }
 
 // ParseJSON 解析 JSON sidecar 信封。
@@ -66,6 +215,7 @@ func ParseJSON(data []byte) (*Metadata, error) {
 	if m == nil {
 		m = &Metadata{}
 	}
+	m.ExtraEnvelopeJSON = cloneRawMessageMap(envelope.ExtraJSON)
 	m.Source = SourceJSON
 	if err := m.Normalize(); err != nil {
 		return nil, err
@@ -89,6 +239,7 @@ func WriteJSON(m *Metadata) ([]byte, error) {
 		SchemaVersion: jsonSchemaVersion,
 		Type:          jsonItemType,
 		Item:          item,
+		ExtraJSON:     cloneRawMessageMap(item.ExtraEnvelopeJSON),
 	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)

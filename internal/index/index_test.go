@@ -1,17 +1,61 @@
 package index
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"vfast/internal/model"
 )
+
+func TestBuildWithFeaturesContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ix, err := BuildWithFeaturesContext(ctx, []model.Item{{ID: "x"}}, nil, nil)
+	if !errors.Is(err, context.Canceled) || ix != nil {
+		t.Fatalf("build = %+v, err=%v", ix, err)
+	}
+}
+
+type cancelAfterContext struct {
+	context.Context
+	calls atomic.Int32
+	after int32
+}
+
+func (c *cancelAfterContext) Err() error {
+	if c.calls.Add(1) >= c.after {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestBuildWithFeaturesContextCancelsMidBuild(t *testing.T) {
+	items := make([]model.Item, 1_000)
+	for i := range items {
+		items[i] = model.Item{
+			ID:        fmt.Sprintf("cancel-%04d", i),
+			Name:      fmt.Sprintf("Cancel %04d", i),
+			LibraryID: "lib",
+			Type:      model.TypeMovie,
+		}
+	}
+	ctx := &cancelAfterContext{Context: context.Background(), after: 8}
+	ix, err := BuildWithFeaturesContext(ctx, items, nil, nil)
+	if !errors.Is(err, context.Canceled) || ix != nil {
+		t.Fatalf("mid-build cancel returned index=%+v err=%v", ix, err)
+	}
+	if ctx.calls.Load() < 8 {
+		t.Fatalf("context was not checked during build: %d", ctx.calls.Load())
+	}
+}
 
 // testLibraries 是合成数据使用的媒体库。
 var testLibraries = []string{"lib-a", "lib-b", "lib-c", "lib-d"}
@@ -724,6 +768,24 @@ func TestChanges(t *testing.T) {
 		if changes[i-1].UpdatedAt > changes[i].UpdatedAt {
 			t.Fatalf("Changes 未按 updated_at 升序")
 		}
+	}
+}
+
+func TestChangesRevisionAndLegacyInclusive(t *testing.T) {
+	items := []model.Item{
+		{ID: "same-a", Name: "A", UpdatedAt: 1_700_000_000, ChangeRevision: 10},
+		{ID: "same-b", Name: "B", UpdatedAt: 1_700_000_000, ChangeRevision: 11},
+	}
+	ix := Build(items, nil)
+	if got := ix.ChangesInclusive(1_700_000_000); len(got) != 2 {
+		t.Fatalf("inclusive changes = %d, want 2", len(got))
+	}
+	got := ix.ChangesAfterRevision(10)
+	if len(got) != 1 || got[0].ID != "same-b" {
+		t.Fatalf("revision changes = %+v", got)
+	}
+	if latest := ix.LatestChangeRevision(); latest != 11 {
+		t.Fatalf("latest revision = %d", latest)
 	}
 }
 

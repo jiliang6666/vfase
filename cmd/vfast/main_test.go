@@ -36,6 +36,20 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
+type scanScheduledWriter struct {
+	lockedBuffer
+	once   sync.Once
+	signal func()
+}
+
+func (w *scanScheduledWriter) Write(data []byte) (int, error) {
+	n, err := w.lockedBuffer.Write(data)
+	if strings.Contains(w.String(), "startup scan scheduled") {
+		w.once.Do(w.signal)
+	}
+	return n, err
+}
+
 func writeServerConfig(t *testing.T, dataDir, mediaRoot string, scanOnStart bool) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.json")
@@ -198,17 +212,45 @@ func TestRunGracefulShutdown(t *testing.T) {
 	dataDir, root := setupServerDirs(t)
 	configPath := writeServerConfig(t, dataDir, root, false)
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(80 * time.Millisecond)
-		cancel()
-	}()
+	defer cancel()
 	var out, errOut lockedBuffer
-	if code := run(ctx, []string{"-config", configPath, "-log-level", "debug"}, &out, &errOut); code != 0 {
-		t.Fatalf("graceful exit = %d, stderr=%s", code, errOut.String())
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-config", configPath, "-log-level", "debug"}, &out, &errOut)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(out.String(), "vfast listening") {
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not start listening: stdout=%s stderr=%s", out.String(), errOut.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("graceful exit = %d, stderr=%s", code, errOut.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not shut down")
 	}
 	output := out.String()
 	if !strings.Contains(output, "vfast listening") || !strings.Contains(output, "shutting down") {
 		t.Fatalf("output = %q", output)
+	}
+}
+
+func TestRunStartupCancelled(t *testing.T) {
+	dataDir, root := setupServerDirs(t)
+	configPath := writeServerConfig(t, dataDir, root, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out, errOut lockedBuffer
+	if code := run(ctx, []string{"-config", configPath}, &out, &errOut); code != 0 {
+		t.Fatalf("startup cancel exit = %d, stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "startup canceled") {
+		t.Fatalf("output = %q", out.String())
 	}
 }
 
@@ -229,17 +271,39 @@ func TestRunListenConflict(t *testing.T) {
 	if !strings.Contains(out.String(), "http server failed") {
 		t.Fatalf("output = %q", out.String())
 	}
+	if strings.Contains(out.String(), "vfast listening") {
+		t.Fatalf("listening logged before bind failure: %q", out.String())
+	}
+}
+
+func TestRunRequiredStoreFailureDoesNotListen(t *testing.T) {
+	dataDir, root := setupServerDirs(t)
+	if err := os.Mkdir(filepath.Join(dataDir, "users.db"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := writeServerConfig(t, dataDir, root, false)
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"-config", configPath}, &out, &errOut); code != 1 {
+		t.Fatalf("required store failure exit = %d, stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "initialize required stores failed") {
+		t.Fatalf("missing required store error: %q", out.String())
+	}
+	if strings.Contains(out.String(), "vfast listening") {
+		t.Fatalf("listening with required store unavailable: %q", out.String())
+	}
 }
 
 func TestRunScanOnStart(t *testing.T) {
 	dataDir, root := setupServerDirs(t)
 	configPath := writeServerConfig(t, dataDir, root, true)
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(250 * time.Millisecond)
-		cancel()
-	}()
-	var out, errOut bytes.Buffer
+	defer cancel()
+	var out scanScheduledWriter
+	out.signal = cancel
+	timer := time.AfterFunc(10*time.Second, cancel)
+	defer timer.Stop()
+	var errOut lockedBuffer
 	if code := run(ctx, []string{"-config", configPath}, &out, &errOut); code != 0 {
 		t.Fatalf("scan-on-start exit = %d, stderr=%s", code, errOut.String())
 	}

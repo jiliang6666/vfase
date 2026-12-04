@@ -10,6 +10,12 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS change_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO change_state(id, value) VALUES(1, 0);
+
 CREATE TABLE IF NOT EXISTS libraries (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -54,6 +60,7 @@ CREATE TABLE IF NOT EXISTS items (
   tags TEXT,
   fingerprint TEXT NOT NULL,
   sidecar_state TEXT,
+  change_revision INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_type       ON items(type);

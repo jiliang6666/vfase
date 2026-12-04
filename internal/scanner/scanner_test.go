@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,9 +87,24 @@ func TestScanIncremental(t *testing.T) {
 
 	scanner := New(store, "nfo", 2, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
 	lib := Library{ID: "japan", Name: "日本", Roots: []string{root}}
-	result, err := scanner.ScanLibrary(context.Background(), lib, nil)
+	var updates []Progress
+	result, err := scanner.ScanLibrary(context.Background(), lib, func(progress Progress) {
+		updates = append(updates, progress)
+	})
 	if err != nil {
 		t.Fatalf("scan: %v", err)
+	}
+	sawDiscovery := false
+	for position, progress := range updates {
+		if position > 0 && (progress.Percent < updates[position-1].Percent || progress.Processed < updates[position-1].Processed) {
+			t.Fatalf("scan progress decreased: %+v", updates)
+		}
+		if progress.Phase == "discover" && progress.Percent > 0 && progress.Percent < 20 {
+			sawDiscovery = true
+		}
+	}
+	if len(updates) == 0 || updates[0].Percent != 0 || !sawDiscovery || updates[len(updates)-1].Percent != 99 {
+		t.Fatalf("missing progress while discovering a single subdirectory: %+v", updates)
 	}
 	if result.Stats.Added != 1 || result.Stats.Updated != 0 || result.Stats.Removed != 0 {
 		t.Fatalf("unexpected stats: %+v", result.Stats)
@@ -210,6 +226,188 @@ func TestScanWithoutNFO(t *testing.T) {
 	}
 }
 
+func TestScanUnreadableSubtreePreservesOnlyThatSubtree(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed for root")
+	}
+	dir, store := setup(t)
+	root := filepath.Join(dir, "media")
+	readable := filepath.Join(root, "readable")
+	locked := filepath.Join(root, "locked")
+	for _, folder := range []string{readable, locked} {
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, filepath.Base(folder)+".mkv"), []byte("video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scanner := New(store, "nfo", 2, quietLogger())
+	lib := Library{ID: "lib", Roots: []string{root}}
+	if result, err := scanner.ScanLibrary(context.Background(), lib, nil); err != nil || result.Stats.Added != 2 {
+		t.Fatalf("initial scan = %+v, %v", result.Stats, err)
+	}
+	if err := os.Remove(filepath.Join(readable, "readable.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o755)
+
+	result, err := scanner.ScanLibrary(context.Background(), lib, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Stats.Removed != 1 || result.Stats.Errors == 0 || len(result.Warnings) == 0 {
+		t.Fatalf("locked scan = %+v warnings=%+v", result.Stats, result.Warnings)
+	}
+	snapshot, err := store.LoadSnapshot(context.Background())
+	if err != nil || len(snapshot.Items) != 1 || !strings.HasSuffix(snapshot.Items[0].Folder, "locked") {
+		t.Fatalf("snapshot after locked scan = %+v, %v", snapshot.Items, err)
+	}
+
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	result, err = scanner.ScanLibrary(context.Background(), lib, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Stats.Added != 0 || result.Stats.Removed != 0 || result.Stats.Skipped != 1 {
+		t.Fatalf("recovered scan = %+v", result.Stats)
+	}
+	snapshot, err = store.LoadSnapshot(context.Background())
+	if err != nil || len(snapshot.Items) != 1 {
+		t.Fatalf("snapshot after recovery = %+v, %v", snapshot.Items, err)
+	}
+}
+
+func TestScanExtrafanartChangesRefreshFingerprint(t *testing.T) {
+	dir, store := setup(t)
+	root := filepath.Join(dir, "media")
+	folder := filepath.Join(root, "ART-001")
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "ART-001.mkv"), []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "ART-001.nfo"), []byte(sampleNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scanner := New(store, "nfo", 1, quietLogger())
+	lib := Library{ID: "lib", Roots: []string{root}}
+	if result, err := scanner.ScanLibrary(context.Background(), lib, nil); err != nil || result.Stats.Added != 1 {
+		t.Fatalf("initial scan = %+v, %v", result.Stats, err)
+	}
+	if result, err := scanner.ScanLibrary(context.Background(), lib, nil); err != nil || result.Stats.Skipped != 1 {
+		t.Fatalf("unchanged scan = %+v, %v", result.Stats, err)
+	}
+
+	extraDir := filepath.Join(folder, "extrafanart")
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(extraDir, "01.png")
+	writePNG(t, first)
+	result, err := scanner.ScanLibrary(context.Background(), lib, nil)
+	if err != nil || result.Stats.Updated != 1 {
+		t.Fatalf("extra add scan = %+v, %v", result.Stats, err)
+	}
+	snapshot, err := store.LoadSnapshot(context.Background())
+	if err != nil || len(snapshot.Items) != 1 || countImages(snapshot.Items[0].Images, model.ImageExtraFanart) != 1 {
+		t.Fatalf("images after add = %+v, %v", snapshot.Items, err)
+	}
+
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(first, future, future); err != nil {
+		t.Fatal(err)
+	}
+	result, err = scanner.ScanLibrary(context.Background(), lib, nil)
+	if err != nil || result.Stats.Updated != 1 {
+		t.Fatalf("extra modify scan = %+v, %v", result.Stats, err)
+	}
+
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	result, err = scanner.ScanLibrary(context.Background(), lib, nil)
+	if err != nil || result.Stats.Updated != 1 {
+		t.Fatalf("extra delete scan = %+v, %v", result.Stats, err)
+	}
+	snapshot, err = store.LoadSnapshot(context.Background())
+	if err != nil || len(snapshot.Items) != 1 || countImages(snapshot.Items[0].Images, model.ImageExtraFanart) != 0 {
+		t.Fatalf("images after delete = %+v, %v", snapshot.Items, err)
+	}
+}
+
+func TestScanUnreadableExtrafanartKeepsExistingImages(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are bypassed for root")
+	}
+	dir, store := setup(t)
+	root := filepath.Join(dir, "media")
+	folder := filepath.Join(root, "ART-002")
+	extraDir := filepath.Join(folder, "extrafanart")
+	if err := os.MkdirAll(extraDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "ART-002.mkv"), []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nfo := filepath.Join(folder, "ART-002.nfo")
+	if err := os.WriteFile(nfo, []byte(sampleNFO), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writePNG(t, filepath.Join(extraDir, "01.png"))
+	scanner := New(store, "nfo", 1, quietLogger())
+	lib := Library{ID: "lib", Roots: []string{root}}
+	if result, err := scanner.ScanLibrary(context.Background(), lib, nil); err != nil || result.Stats.Added != 1 {
+		t.Fatalf("initial scan = %+v, %v", result.Stats, err)
+	}
+	if err := os.Chmod(extraDir, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(extraDir, 0o755)
+	if err := os.WriteFile(nfo, []byte(sampleNFO+"\n<!-- changed -->\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(nfo, future, future); err != nil {
+		t.Fatal(err)
+	}
+	result, err := scanner.ScanLibrary(context.Background(), lib, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Stats.Updated != 0 || result.Stats.Errors == 0 {
+		t.Fatalf("unreadable extrafanart scan = %+v warnings=%+v", result.Stats, result.Warnings)
+	}
+	snapshot, err := store.LoadSnapshot(context.Background())
+	if err != nil || len(snapshot.Items) != 1 || countImages(snapshot.Items[0].Images, model.ImageExtraFanart) != 1 {
+		t.Fatalf("images with unreadable extrafanart = %+v, %v", snapshot.Items, err)
+	}
+
+	if err := os.Chmod(extraDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	result, err = scanner.ScanLibrary(context.Background(), lib, nil)
+	if err != nil || result.Stats.Updated != 1 {
+		t.Fatalf("recovered extrafanart scan = %+v, %v", result.Stats, err)
+	}
+}
+
+func countImages(images []model.Image, kind string) int {
+	count := 0
+	for _, image := range images {
+		if image.Type == kind {
+			count++
+		}
+	}
+	return count
+}
+
 func TestScanConcurrentWalkAndBatchedUpsert(t *testing.T) {
 	dir, store := setup(t)
 	root := filepath.Join(dir, "media")
@@ -258,27 +456,27 @@ func TestScanConcurrentWalkAndBatchedUpsert(t *testing.T) {
 		t.Fatalf("snapshot count = %d, err=%v", len(snapshot.Items), err)
 	}
 
-	seqRes, err := walkRoot(context.Background(), root, 1)
+	seqRes, err := walkRoot(context.Background(), root, 1, nil)
 	if err != nil || len(seqRes.media) != 106 {
 		t.Fatalf("sequential walkRoot = %d, err=%v", len(seqRes.media), err)
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := walkRoot(canceled, root, 4); err == nil {
+	if _, err := walkRoot(canceled, root, 4, nil); err == nil {
 		t.Fatal("canceled walkRoot should fail")
 	}
-	if _, err := walkRoot(canceled, root, 1); err == nil {
+	if _, err := walkRoot(canceled, root, 1, nil); err == nil {
 		t.Fatal("canceled sequential walkRoot should fail")
 	}
 	// Trigger workers=1 sequential subtree failure branch with pre-canceled context inside walkSubTree.
 	singleDirRoot := filepath.Join(dir, "single")
 	_ = os.MkdirAll(filepath.Join(singleDirRoot, "sub"), 0o755)
-	if err := walkSubTree(canceled, singleDirRoot, newWalkResult()); err == nil {
+	if err := walkSubTree(canceled, singleDirRoot, newWalkResult(), 1, func(float64) {}); err == nil {
 		t.Fatal("canceled walkSubTree should fail")
 	}
 	fileAsRoot := filepath.Join(dir, "not-dir")
 	_ = os.WriteFile(fileAsRoot, []byte("x"), 0o644)
-	if _, err := walkRoot(context.Background(), fileAsRoot, 4); err == nil {
+	if _, err := walkRoot(context.Background(), fileAsRoot, 4, nil); err == nil {
 		t.Fatal("non-dir root should fail")
 	}
 	if os.Geteuid() != 0 {
@@ -288,7 +486,7 @@ func TestScanConcurrentWalkAndBatchedUpsert(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(unreadable, "x.mkv"), []byte("x"), 0o644)
 		if err := os.Chmod(unreadable, 0); err == nil {
 			defer os.Chmod(unreadable, 0o755)
-			if res, err := walkRoot(context.Background(), permRoot, 4); err != nil || len(res.media) != 0 {
+			if res, err := walkRoot(context.Background(), permRoot, 4, nil); err != nil || len(res.media) != 0 {
 				t.Fatalf("unreadable subdir should be skipped: %+v, err=%v", res, err)
 			}
 		}

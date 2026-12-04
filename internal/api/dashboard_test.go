@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	"vfast/internal/index"
 	"vfast/internal/model"
 	"vfast/internal/userstore"
 )
@@ -112,6 +113,71 @@ func TestOverviewAndMovieRecords(t *testing.T) {
 		updated.UserData.PlaybackPositionTicks != 1200000000 || updated.UserData.IsFavorite ||
 		updated.UserData.LastPlayedDate != "2026-02-03T04:05:06Z" {
 		t.Fatalf("updated movie = %+v, %v", updated, err)
+	}
+}
+
+func TestContentStatisticsEndpoints(t *testing.T) {
+	env := newTestEnv(t)
+	env.srv.index.Store(index.Build([]model.Item{
+		{ID: "legacy-1", LibraryID: "lib", Type: model.TypeMovie, Name: "第 01 集", Folder: "/tv/show", Path: "/tv/show/第 01 集.mkv"},
+		{ID: "legacy-2", LibraryID: "lib", Type: model.TypeMovie, Name: "第 02 集", Folder: "/tv/show", Path: "/tv/show/第 02 集.mkv"},
+		{ID: "standalone", LibraryID: "lib", Type: model.TypeMovie, Name: "Standalone", Folder: "/movies/standalone", Path: "/movies/standalone/Standalone.mkv"},
+		{ID: "series", LibraryID: "lib", Type: model.TypeSeries, Name: "Typed Show", Folder: "/tv/typed"},
+		{ID: "episode-1", LibraryID: "lib", Type: model.TypeEpisode, Series: "Typed Show", Name: "Pilot", Folder: "/tv/typed/Season 1", Path: "/tv/typed/Season 1/E01.mkv"},
+		{ID: "episode-2", LibraryID: "lib", Type: model.TypeEpisode, Series: "Typed Show", Name: "Second", Folder: "/tv/typed/Season 1", Path: "/tv/typed/Season 1/E02.mkv"},
+		{ID: "movie", LibraryID: "lib", Type: model.TypeMovie, Name: "Movie", Folder: "/movies/movie", Path: "/movies/movie/Movie.mkv"},
+	}, nil))
+
+	_, body := doRequest(t, http.MethodGet, env.server.URL+"/api/v1/status", "read-token", "")
+	var status struct {
+		Items         int `json:"items"`
+		PlayableItems int `json:"playable_items"`
+		Titles        int `json:"titles"`
+	}
+	if err := json.Unmarshal(body.Data, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Items != 7 || status.PlayableItems != 6 || status.Titles != 4 {
+		t.Fatalf("status content stats = %+v", status)
+	}
+
+	_, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/overview", "read-token", "")
+	var overview overviewData
+	if err := json.Unmarshal(body.Data, &overview); err != nil {
+		t.Fatal(err)
+	}
+	if overview.Items != 7 || overview.PlayableItems != 6 || overview.Titles != 4 ||
+		len(overview.Libraries) != 1 || overview.Libraries[0].PlayableItems != 6 ||
+		overview.Libraries[0].Titles != 4 {
+		t.Fatalf("overview content stats = %+v", overview)
+	}
+
+	_, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/libraries/lib/stats", "read-token", "")
+	var library struct {
+		Items         int `json:"items"`
+		PlayableItems int `json:"playable_items"`
+		Titles        int `json:"titles"`
+	}
+	if err := json.Unmarshal(body.Data, &library); err != nil {
+		t.Fatal(err)
+	}
+	if library.Items != 7 || library.PlayableItems != 6 || library.Titles != 4 {
+		t.Fatalf("library content stats = %+v", library)
+	}
+
+	_, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/settings", "admin-token", "")
+	var settings struct {
+		Runtime struct {
+			Items         int `json:"items"`
+			PlayableItems int `json:"playable_items"`
+			Titles        int `json:"titles"`
+		} `json:"runtime"`
+	}
+	if err := json.Unmarshal(body.Data, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings.Runtime.Items != 7 || settings.Runtime.PlayableItems != 6 || settings.Runtime.Titles != 4 {
+		t.Fatalf("settings content stats = %+v", settings.Runtime)
 	}
 }
 

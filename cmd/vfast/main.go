@@ -3,10 +3,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +21,8 @@ import (
 	"vfast/internal/catalog"
 	"vfast/internal/config"
 )
+
+var shutdownTimeout = 10 * time.Second
 
 // main 解析进程信号并调用可测试的 run 入口。
 func main() {
@@ -39,6 +43,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	logLevel := flags.String("log-level", "info", "日志级别：debug/info/warn/error")
 	showVer := flags.Bool("version", false, "打印版本并退出")
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintf(stderr, "vfast: unknown command or unexpected argument %q\n", flags.Arg(0))
+		flags.Usage()
 		return 2
 	}
 
@@ -67,16 +79,54 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer store.Close()
-	if err := store.Migrate(context.Background()); err != nil {
+	if err := store.Migrate(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			logger.Info("startup canceled")
+			return 0
+		}
 		logger.Error("migrate catalog failed", "error", err)
 		return 1
 	}
 
-	server := api.New(cfg, store, logger)
-	defer server.Close()
-	if err := server.ReloadIndex(context.Background()); err != nil {
+	server := api.NewContext(ctx, cfg, store, logger)
+	serverClosed := false
+	defer func() {
+		if serverClosed {
+			return
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := server.CloseContext(closeCtx); err != nil {
+			logger.Warn("server cleanup incomplete", "error", err)
+		}
+	}()
+	if err := server.StartupError(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			logger.Info("startup canceled")
+			return 0
+		}
+		logger.Error("initialize required stores failed", "error", err)
+		return 1
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			logger.Info("startup canceled")
+			return 0
+		}
+		logger.Error("startup canceled", "error", err)
+		return 1
+	}
+	if err := server.ReloadIndex(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			logger.Info("startup canceled")
+			return 0
+		}
 		logger.Error("load index failed", "error", err)
 		return 1
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		logger.Info("startup canceled")
+		return 0
 	}
 	if err := server.ResumeAnalysis(ctx); err != nil {
 		logger.Warn("resume analysis jobs failed", "error", err)
@@ -104,10 +154,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		logger.Error("http server failed", "error", err)
+		return 1
+	}
+	defer listener.Close()
 	errCh := make(chan error, 1)
-	logger.Info("vfast listening", "addr", cfg.Listen, "version", api.Version)
+	logger.Info("vfast listening", "addr", listener.Addr().String(), "version", api.Version)
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
@@ -120,10 +176,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		logger.Info("shutting down")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("graceful shutdown incomplete", "error", err)
+	shutdownErr := httpServer.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		logger.Warn("graceful shutdown incomplete", "error", shutdownErr)
+		_ = httpServer.Close()
+	}
+	cleanupErr := server.CloseContext(shutdownCtx)
+	serverClosed = true
+	if cleanupErr != nil {
+		logger.Warn("server cleanup incomplete", "error", cleanupErr)
+	}
+	if shutdownErr != nil || cleanupErr != nil {
+		return 1
 	}
 	return 0
 }

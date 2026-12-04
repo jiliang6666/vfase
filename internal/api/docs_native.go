@@ -62,7 +62,7 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	userID := query("user_id", "string", "用户 ID；省略时使用默认用户。UserId 是兼容别名。")
 	limit := query("limit", "integer", "返回数量；默认 50，最大 500，非正数使用默认值。")
 	cursor := query("cursor", "string", "上一页返回的 next_cursor；原样传回并进行 URL 编码。")
-	relationLimit := query("limit", "integer", "返回数量；默认 20。")
+	relationLimit := query("limit", "integer", "返回数量 1–200；默认 20。")
 	notFound := nativeDocError(CodeNotFound, "目标资源不存在。")
 	personalRating := body("rating", "number|null", "个人评分，1 至 5 星，每半星一档。null 清除评分，省略时保留原值。", false)
 
@@ -70,10 +70,10 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	details["GET /admin"] = apiDocDetail{Responses: []apiDocResponse{{
 		Status: http.StatusOK, ContentType: "text/html; charset=utf-8", Description: "返回内嵌管理页面 HTML；页面本身无需认证，页面操作 API 时需要令牌。",
 	}}}
-	set("GET", "/api/v1/status", "运行时间、索引规模、各条目类型数和版本；时间戳为 Unix 秒。",
-		`{"version":"0.1.0-dev","uptime_seconds":12,"items":0,"people":0,"libraries":0,"types":{},"analyzed":0,"index_version":1,"last_scan_at":0}`)
-	set("GET", "/api/v1/overview", "全库条目、影片和观看行为统计。watched_milliseconds 为所选用户的影片累计观看毫秒数。playback_metrics 为服务启动以来直放、Remux、转码的协商次数和平均协商毫秒数。",
-		`{"items":0,"movies":0,"series":0,"episodes":0,"people":0,"actors":0,"tags":0,"studios":0,"genres":0,"favorites":0,"played":0,"resume":0,"plays":0,"watched_milliseconds":0,"sessions":0,"recent_7d":0,"recent_30d":0,"with_overview":0,"with_images":0,"total_hours":0,"average_rating":0,"user_id":"<user-id>","libraries":[],"years":[],"decades":[],"top_genres":[],"top_tags":[],"top_studios":[],"top_actors":[],"ratings":[],"runtimes":[]}`, userID)
+	set("GET", "/api/v1/status", "运行时间、索引规模、各条目类型数和版本；时间戳为 Unix 秒。playable_items 是可播放的视频条目数（影片与分集），titles 是影片与剧集标题数（同一剧集只计一次），因此 titles 不大于 playable_items。",
+		`{"version":"0.1.0-dev","uptime_seconds":12,"items":0,"playable_items":0,"titles":0,"people":0,"libraries":0,"types":{},"analyzed":0,"index_version":1,"last_scan_at":0}`)
+	set("GET", "/api/v1/overview", "全库条目、影片和观看行为统计。playable_items 是可播放的视频条目数（影片与分集），titles 是影片与剧集标题数（同一剧集只计一次）。watched_milliseconds 为所选用户的影片累计观看毫秒数。playback_metrics 为服务启动以来直放、Remux、转码的协商次数和平均协商毫秒数。",
+		`{"items":0,"playable_items":0,"titles":0,"movies":0,"series":0,"episodes":0,"people":0,"actors":0,"tags":0,"studios":0,"genres":0,"favorites":0,"played":0,"resume":0,"plays":0,"watched_milliseconds":0,"sessions":0,"recent_7d":0,"recent_30d":0,"with_overview":0,"with_images":0,"total_hours":0,"average_rating":0,"user_id":"<user-id>","libraries":[],"years":[],"decades":[],"top_genres":[],"top_tags":[],"top_studios":[],"top_actors":[],"ratings":[],"runtimes":[]}`, userID)
 	set("GET", "/api/v1/users", "可记录观看数据的本地用户和导入用户；source 为 local 或 jellyfin。",
 		`{"items":[{"id":"<user-id>","name":"vfast","source":"local"}]}`)
 	set("GET", "/api/v1/movies", "影片与所选用户的数据，含总数、偏移、每条进度和筛选结果的 summary。user_data.watched_milliseconds 为该影片累计观看毫秒数；user_data.rating 为个人星级，未评分时省略。",
@@ -142,11 +142,11 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodeJellyfinSource, "源服务连接、认证或源数据读取失败。"))
 
 	set("GET", "/api/v1/libraries", "已配置媒体库及每库条目数；空配置时 items 可能为 null。", `{"items":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"],"items":0}]}`)
-	set("GET", "/api/v1/libraries/{id}/stats", "单库全部条目和影片、剧集、单集数量。", `{"library_id":"library","items":0,"movies":0,"series":0,"episodes":0}`, id)
+	set("GET", "/api/v1/libraries/{id}/stats", "单库全部条目和影片、剧集、单集数量。playable_items 是可播放的视频条目数，titles 是影片与剧集标题数（同一剧集只计一次）。", `{"library_id":"library","items":0,"playable_items":0,"titles":0,"movies":0,"series":0,"episodes":0}`, id)
 	addErrors("GET", "/api/v1/libraries/{id}/stats", nativeDocError(CodeLibraryNotFound, "媒体库不存在。"))
 	libResult := `{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"]}]}`
-	set("GET", "/api/v1/library-settings", "当前媒体库配置和最近一次扫描的进程内快照。scan_progress 以媒体库 ID 为键，包含 task_id、status、phase、processed、total 和出错时的 error。status 可为 pending、running、succeeded、failed、skipped，phase 可为 discover、ingest、index、done。未扫描过的库不出现在快照中，重启会清空快照。",
-		`{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"]}],"scan_progress":{"library":{"task_id":"<task-id>","status":"running","phase":"ingest","processed":12,"total":30}}}`)
+	set("GET", "/api/v1/library-settings", "当前媒体库配置和最近一次扫描的进程内快照。scan_progress 以媒体库 ID 为键，包含 task_id、status、phase、processed、total、percent（0–100）和出错时的 error。status 可为 pending、running、succeeded、failed、skipped，phase 可为 discover、ingest、index、done。未扫描过的库不出现在快照中，重启会清空快照。",
+		`{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"]}],"scan_progress":{"library":{"task_id":"<task-id>","status":"running","phase":"ingest","processed":12,"total":30,"percent":48}}}`)
 	setBody("PUT", "/api/v1/library-settings/{id}", "保存后返回全部媒体库配置；条目索引需再次扫描更新。", libResult,
 		`{"name":"媒体库","enabled":true,"roots":["/media"]}`, false,
 		path("id", "媒体库 ID，只允许字母、数字、下划线和连字符。"),
@@ -165,9 +165,9 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	addErrors("DELETE", "/api/v1/library-settings/{id}",
 		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"), nativeDocError(CodeConflict, "正在扫描时不能删除媒体库。"))
 	setBody("POST", "/api/v1/scan", "异步扫描任务，status 初始为 running；通过扫描任务状态接口查询进展。",
-		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"started_at":1760000000}`,
+		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"percent":0,"started_at":1760000000}`,
 		`{"library":"library"}`, false,
-		body("library", "string", "媒体库 ID；省略或空字符串扫描全部启用的库。", false),
+		body("library", "string", "媒体库 ID；省略或空字符串并发扫描全部启用的库。", false),
 		body("library_id", "string", "library 的兼容别名；两者同时提供时优先 library。", false))
 	scanDetail := details["POST /api/v1/scan"]
 	scanDetail.RequestHeaders[0].Description = "请求体为空时可省略；有请求体时必须为 application/json。"
@@ -180,8 +180,8 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	scanDetail.Responses = append(scanDetail.Responses, nativeDocError(CodeUnsupportedMedia, "有请求体时 Content-Type 不是 application/json。"))
 	details["POST /api/v1/scan"] = scanDetail
 	addErrors("POST", "/api/v1/scan", nativeDocError(CodeLibraryNotFound, "媒体库不存在。"), nativeDocError(CodeScanRunning, "相关媒体库已有扫描在进行。"))
-	set("GET", "/api/v1/scan/{taskId}", "当前进程内的扫描状态、阶段、进度；完成时可能含 stats、warnings 或 error。",
-		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"started_at":1760000000}`, path("taskId", "启动扫描返回的任务 ID。"))
+	set("GET", "/api/v1/scan/{taskId}", "当前进程内的扫描状态、阶段和整体百分比（0–100）；完成时可能含 stats、warnings 或 error。",
+		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"percent":12,"started_at":1760000000}`, path("taskId", "启动扫描返回的任务 ID。"))
 	addErrors("GET", "/api/v1/scan/{taskId}", nativeDocError(CodeScanNotFound, "扫描任务不存在或服务已重启。"))
 	set("GET", "/api/v1/items", "条目视图数组；有下一页时返回 next_cursor，with_total=true 且总数非零时返回 total。",
 		`{"items":[]}`,
@@ -202,7 +202,7 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		`{"id":"<item-id>","library_id":"library","root_path":"/media","type":"Movie","name":"Example","path":"/media/Example.mkv","folder":"/media","fingerprint":"<fingerprint>","updated_at":1760000000,"metadata_status":"incomplete","missing_fields":["overview"]}`, id)
 	addErrors("GET", "/api/v1/items/{id}", notFound)
 	set("GET", "/api/v1/items/{id}/related", "返回 item、cast、similar_items 和 similar_people。", `{"item":{},"cast":[],"similar_items":[],"similar_people":[]}`, id, relationLimit)
-	addErrors("GET", "/api/v1/items/{id}/related", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+	addErrors("GET", "/api/v1/items/{id}/related", notFound, nativeDocError(CodeInvalidParam, "limit 不是 1–200 的整数。"))
 	set("GET", "/api/v1/items/{id}/similar", "item 为当前条目；items 包含候选 item、得分、播放归因对象 recommendation，以及可选重复标记和原因。",
 		`{"item":{},"items":[{"item":{},"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1},"score":0.9,"visual_score":0.9,"rhythm_score":0.8,"audio_score":0.7,"tag_score":1,"genre_score":1,"cast_score":1,"rating_score":0.875,"feedback_score":0.62}]}`,
 		id, query("library_id", "string", "只在指定媒体库内筛选和排序候选，当前条目可来自其他库；省略或为空时搜索整个索引。"),
@@ -242,7 +242,7 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		RequestExampleFile: "poster.jpg",
 		Parameters: []apiDocParameter{id, path("type", "图片类型，例如 Primary、Backdrop；不区分大小写。"),
 			query("index", "integer", "同类型图片的非负序号，默认 0。"),
-			body("原始请求体", "binary", "直接发送 JPEG、PNG 或 GIF 文件的原始字节，文件上限 20 MB。", true)},
+			body("原始请求体", "binary", "直接发送 JPEG、PNG 或 GIF 文件的原始字节，文件上限 20 MB；解码前校验格式、宽高与 200,000,000 像素预算。", true)},
 		RequestHeaders: []apiDocHeader{{
 			Name: "Content-Type", Required: true, Description: "image/jpeg、image/png 或 image/gif。", Example: "image/jpeg",
 		}},
@@ -250,7 +250,7 @@ func nativeAPIDetails() map[string]apiDocDetail {
 			Status: 200, ContentType: "application/json", Description: "保存成功，返回图片路径、ETag、宽高和序号。",
 			Example: `{"code":0,"data":{"item_id":"<item-id>","type":"Primary","index":0,"path":"/media/poster.png","etag":"<etag>","width":320,"height":180},"message":"ok"}`,
 		}, nativeDocError(CodeUnsupportedMedia, "Content-Type 不是 JPEG、PNG 或 GIF。"),
-			nativeDocError(CodeInvalidParam, "图片二进制无法解码或图片序号非法。"),
+			nativeDocError(CodeInvalidParam, "图片二进制无法解码、宽高非法、像素超限或图片序号非法。"),
 			nativeDocError(CodeBodyTooLarge, "图片超过 20MB。"),
 			nativeDocError(CodeForbidden, "目标路径不在媒体库根目录内。"),
 			notFound},
@@ -467,17 +467,20 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	set("GET", "/api/v1/people/{id}", "人物 ID、姓名、可选简介与出生日期等资料。", `{"id":"<person-id>","name":"Example","updated_at":1760000000}`, id)
 	addErrors("GET", "/api/v1/people/{id}", notFound)
 	set("GET", "/api/v1/people/{id}/items", "人物资料及其参演的条目。", `{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[]}`,
-		id, query("limit", "integer", "返回数量，默认 200。"))
-	addErrors("GET", "/api/v1/people/{id}/items", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+		id, query("limit", "integer", "返回数量 1–200，默认 200。"))
+	addErrors("GET", "/api/v1/people/{id}/items", notFound, nativeDocError(CodeInvalidParam, "limit 不是 1–200 的整数。"))
 	set("GET", "/api/v1/people/{id}/related", "人物资料、作品、合作演员及相似人物；co_actors 含 person 和共同作品数 count。",
 		`{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[],"co_actors":[],"similar_people":[]}`, id, relationLimit)
-	addErrors("GET", "/api/v1/people/{id}/related", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+	addErrors("GET", "/api/v1/people/{id}/related", notFound, nativeDocError(CodeInvalidParam, "limit 不是 1–200 的整数。"))
 	for _, dimension := range []string{"genres", "tags", "studios", "years"} {
 		set("GET", "/api/v1/"+dimension, "聚合值及条目数，按数量降序排列。", `{"items":[{"value":"Example","count":1}]}`)
 	}
-	set("GET", "/api/v1/changes", "按更新时间升序返回更新时间严格大于 since 的条目。",
-		`{"items":[]}`, query("since", "integer", "Unix 秒；省略或 0 返回全部当前条目。"))
-	addErrors("GET", "/api/v1/changes", nativeDocError(CodeInvalidParam, "since 不是整数。"))
+	set("GET", "/api/v1/changes", "返回当前条目的增量；after_revision 按 change_revision 精确升序，since 为兼容的包含式 Unix 秒边界。",
+		`{"items":[],"next_revision":12}`,
+		query("since", "integer", "Unix 秒；按 updated_at >= since 返回，省略或 0 返回全部当前条目。"),
+		query("after_revision", "integer", "上次响应的 next_revision；返回 change_revision 严格更大的条目。"))
+	addErrors("GET", "/api/v1/changes",
+		nativeDocError(CodeInvalidParam, "since 或 after_revision 不是合法整数。"))
 	set("GET", "/api/v1/incomplete", "元数据不完整条目，按缺失字段数量降序排列。",
 		`{"items":[]}`, query("limit", "integer", "返回数量，默认 50。"))
 	addErrors("GET", "/api/v1/incomplete", nativeDocError(CodeInvalidParam, "limit 不是整数。"))

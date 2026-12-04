@@ -17,6 +17,7 @@ const (
 	nativeReportBodyLimit   = 1 << 20
 	nativeLookupBodyLimit   = 1 << 20
 	nativeImageBodyLimit    = 20 << 20
+	nativeImageMaxPixels    = 200_000_000
 
 	nativeMaxPlaybackPositionTicks int64 = 7 * 24 * 3600 * 10_000_000
 )

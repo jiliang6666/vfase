@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,15 +50,55 @@ func TestLibraryScanProgressReportsIndexFailure(t *testing.T) {
 	}
 	progress := readLibraryProgress(t, env)
 	for _, id := range []string{"lib", "empty"} {
-		if got := progress[id]; got != (LibraryScanProgress{TaskID: task.ID, Status: "failed", Phase: "done", Error: failed.Error}) {
+		if got := progress[id]; got != (LibraryScanProgress{TaskID: task.ID, Status: "failed", Phase: "done", Percent: 99, Error: failed.Error}) {
 			t.Fatalf("%s reported success without an updated index: %+v", id, got)
 		}
+	}
+}
+
+func TestFailedScanReloadsCommittedBatches(t *testing.T) {
+	env := newTestEnv(t)
+	for i := 0; i < 120; i++ {
+		folder := filepath.Join(env.root, fmt.Sprintf("PARTIAL-%03d", i))
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, fmt.Sprintf("PARTIAL-%03d.mkv", i)), []byte("video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := env.store.DB().ExecContext(t.Context(), `
+CREATE TRIGGER inject_partial_scan_failure
+BEFORE INSERT ON items
+WHEN (SELECT COUNT(*) FROM items) >= 100
+BEGIN
+  SELECT RAISE(ABORT, 'injected partial scan failure');
+END`); err != nil {
+		t.Fatal(err)
+	}
+	task, code := env.srv.StartScan("lib")
+	if code != CodeOK {
+		t.Fatalf("start scan: %d", code)
+	}
+	waitTask(t, env, task.ID, "failed")
+	var committed int
+	if err := env.store.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM items`).Scan(&committed); err != nil {
+		t.Fatal(err)
+	}
+	if committed == 0 || committed >= 121 {
+		t.Fatalf("expected a partially committed catalog, got %d", committed)
+	}
+	if indexed := env.srv.currentIndex().Stats().Items; indexed != committed {
+		t.Fatalf("indexed items = %d, committed = %d", indexed, committed)
 	}
 }
 
 func TestLibraryScanProgressTracksGlobalAndSingleScans(t *testing.T) {
 	env := newTestEnv(t)
 	emptyRoot, pausedRoot := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(emptyRoot, "second.mp4"), []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	disabled := false
 	for _, library := range []config.Library{
 		{ID: "empty", Name: "Empty", Roots: []string{emptyRoot}},
@@ -85,10 +126,11 @@ func TestLibraryScanProgressTracksGlobalAndSingleScans(t *testing.T) {
 	for {
 		progress := readLibraryProgress(t, env)
 		first, next := progress["lib"], progress["empty"]
-		if len(progress) != 2 || first.TaskID != task.ID || next != (LibraryScanProgress{TaskID: task.ID, Status: "pending", Phase: "discover"}) {
-			t.Fatalf("queued snapshot: %+v", progress)
+		if len(progress) != 2 || first.TaskID != task.ID || next.TaskID != task.ID {
+			t.Fatalf("global snapshot: %+v", progress)
 		}
-		if first == (LibraryScanProgress{TaskID: task.ID, Status: "running", Phase: "ingest", Processed: 1, Total: 1}) {
+		if first.Processed == 1 && next.Processed == 1 &&
+			first.Percent >= 90 && first.Percent <= 100 && next.Percent >= 90 && next.Percent <= 100 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -99,10 +141,13 @@ func TestLibraryScanProgressTracksGlobalAndSingleScans(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitTask(t, env, task.ID, "succeeded")
+	finished := waitTask(t, env, task.ID, "succeeded")
+	if finished.Percent != 100 || finished.Processed != 2 || finished.Total != 2 || finished.LibraryID != "" {
+		t.Fatalf("global task progress: %+v", finished)
+	}
 	completed := readLibraryProgress(t, env)
-	if completed["lib"] != (LibraryScanProgress{TaskID: task.ID, Status: "succeeded", Phase: "done", Processed: 1, Total: 1}) ||
-		completed["empty"] != (LibraryScanProgress{TaskID: task.ID, Status: "succeeded", Phase: "done"}) {
+	if completed["lib"] != (LibraryScanProgress{TaskID: task.ID, Status: "succeeded", Phase: "done", Processed: 1, Total: 1, Percent: 100}) ||
+		completed["empty"] != (LibraryScanProgress{TaskID: task.ID, Status: "succeeded", Phase: "done", Processed: 1, Total: 1, Percent: 100}) {
 		t.Fatalf("completed snapshot: %+v", completed)
 	}
 
@@ -113,7 +158,7 @@ func TestLibraryScanProgressTracksGlobalAndSingleScans(t *testing.T) {
 	waitTask(t, env, single.ID, "succeeded")
 	progress := readLibraryProgress(t, env)
 	if progress["lib"] != completed["lib"] ||
-		progress["empty"] != (LibraryScanProgress{TaskID: single.ID, Status: "succeeded", Phase: "done"}) {
+		progress["empty"] != (LibraryScanProgress{TaskID: single.ID, Status: "succeeded", Phase: "done", Processed: 1, Total: 1, Percent: 100}) {
 		t.Fatalf("single scan snapshot: %+v", progress)
 	}
 
@@ -140,7 +185,7 @@ func TestLibraryScanProgressTracksGlobalAndSingleScans(t *testing.T) {
 	}
 }
 
-func TestLibraryScanProgressDistinguishesFailureAndSkippedLibraries(t *testing.T) {
+func TestLibraryScanProgressContinuesWhenOneLibraryFails(t *testing.T) {
 	env := newTestEnv(t)
 	for _, library := range []config.Library{
 		{ID: "broken", Name: "Broken", Roots: []string{filepath.Join(t.TempDir(), "missing")}},
@@ -156,14 +201,14 @@ func TestLibraryScanProgressDistinguishesFailureAndSkippedLibraries(t *testing.T
 	}
 	failed := waitTask(t, env, task.ID, "failed")
 	progress := readLibraryProgress(t, env)
-	if progress["lib"] != (LibraryScanProgress{TaskID: task.ID, Status: "succeeded", Phase: "done", Processed: 1, Total: 1}) ||
+	if progress["lib"] != (LibraryScanProgress{TaskID: task.ID, Status: "succeeded", Phase: "done", Processed: 1, Total: 1, Percent: 100}) ||
 		progress["broken"] != (LibraryScanProgress{TaskID: task.ID, Status: "failed", Phase: "done", Error: failed.Error}) ||
-		progress["later"].TaskID != task.ID || progress["later"].Status != "skipped" || progress["later"].Phase != "done" ||
-		progress["later"].Error == "" || failed.Error == "" {
+		progress["later"] != (LibraryScanProgress{TaskID: task.ID, Status: "succeeded", Phase: "done", Percent: 100}) ||
+		failed.Percent <= 0 || failed.Percent >= 100 || failed.Error == "" {
 		t.Fatalf("failed snapshot: task=%+v progress=%+v", failed, progress)
 	}
-	if env.srv.currentIndex().Stats().Items != 0 {
-		t.Fatal("scan failure published a partial index")
+	if env.srv.currentIndex().Stats().Items != 1 {
+		t.Fatal("successful library was not indexed")
 	}
 	if err := os.Mkdir(env.srv.currentLibraries()[1].Roots[0], 0o755); err != nil {
 		t.Fatal(err)

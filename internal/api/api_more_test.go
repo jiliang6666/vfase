@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -172,6 +173,66 @@ func TestItemFiltersAndCursor(t *testing.T) {
 	}
 }
 
+func TestChangesRevisionCursor(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+	addSecondItem(t, env)
+
+	items := env.srv.currentIndex().AllItems()
+	if len(items) < 2 {
+		t.Fatalf("items = %d", len(items))
+	}
+	before := int64(0)
+	var targetID string
+	var beforeUpdatedAt int64
+	for _, item := range items {
+		if item.ChangeRevision > before {
+			before = item.ChangeRevision
+			targetID = item.ID
+			beforeUpdatedAt = item.UpdatedAt
+		}
+	}
+	resp, envelope := doRequest(t, http.MethodPut,
+		env.server.URL+"/api/v1/items/"+targetID+"/metadata", "admin-token", `{"overview":"same-second update"}`)
+	if resp.StatusCode != http.StatusOK || envelope.Code != 0 {
+		t.Fatalf("metadata update = %d %+v", resp.StatusCode, envelope)
+	}
+
+	_, envelope = doRequest(t, http.MethodGet,
+		fmt.Sprintf("%s/api/v1/changes?after_revision=%d", env.server.URL, before), "read-token", "")
+	var revisionPayload struct {
+		Items        []map[string]interface{} `json:"items"`
+		NextRevision int64                    `json:"next_revision"`
+	}
+	if err := json.Unmarshal(envelope.Data, &revisionPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(revisionPayload.Items) != 1 || revisionPayload.Items[0]["id"] != targetID ||
+		revisionPayload.NextRevision <= before {
+		t.Fatalf("revision changes = %+v", revisionPayload)
+	}
+	committedRevision := revisionPayload.NextRevision
+	aheadRevision := committedRevision + 100
+	_, envelope = doRequest(t, http.MethodGet,
+		fmt.Sprintf("%s/api/v1/changes?after_revision=%d", env.server.URL, aheadRevision), "read-token", "")
+	revisionPayload = struct {
+		Items        []map[string]interface{} `json:"items"`
+		NextRevision int64                    `json:"next_revision"`
+	}{}
+	if err := json.Unmarshal(envelope.Data, &revisionPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(revisionPayload.Items) != 0 || revisionPayload.NextRevision != committedRevision {
+		t.Fatalf("ahead cursor regressed watermark: %+v, want %d", revisionPayload, committedRevision)
+	}
+
+	_, envelope = doRequest(t, http.MethodGet,
+		fmt.Sprintf("%s/api/v1/changes?since=%d", env.server.URL, beforeUpdatedAt), "read-token", "")
+	if !strings.Contains(string(envelope.Data), targetID) {
+		t.Fatalf("legacy inclusive changes missed update: %s", envelope.Data)
+	}
+}
+
 func TestPeopleAndValues(t *testing.T) {
 	env := newTestEnv(t)
 	env.scan(t)
@@ -238,6 +299,32 @@ func TestPeopleAndValues(t *testing.T) {
 	_, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/people/"+alice.ID+"/related?limit=x", "read-token", "")
 	if body.Code != CodeInvalidParam {
 		t.Fatalf("person related bad limit = %d", body.Code)
+	}
+	_, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/items?limit=1", "read-token", "")
+	items := decodeItems(t, body.Data)
+	if len(items) != 1 {
+		t.Fatalf("item list = %s", body.Data)
+	}
+	itemID := items[0]["id"].(string)
+	for _, endpoint := range []string{
+		"/api/v1/items/" + itemID + "/related",
+		"/api/v1/people/" + alice.ID + "/items",
+		"/api/v1/people/" + alice.ID + "/related",
+	} {
+		for _, limit := range []string{"-1", "0", "201"} {
+			_, body = doRequest(t, http.MethodGet,
+				env.server.URL+endpoint+"?limit="+limit, "read-token", "")
+			if body.Code != CodeInvalidParam {
+				t.Fatalf("%s?limit=%s = %d, want %d", endpoint, limit, body.Code, CodeInvalidParam)
+			}
+		}
+		for _, limit := range []string{"1", "200"} {
+			_, body = doRequest(t, http.MethodGet,
+				env.server.URL+endpoint+"?limit="+limit, "read-token", "")
+			if body.Code != CodeOK {
+				t.Fatalf("%s?limit=%s = %d %s", endpoint, limit, body.Code, body.Data)
+			}
+		}
 	}
 
 	for _, kind := range []string{"genres", "tags", "studios", "years"} {

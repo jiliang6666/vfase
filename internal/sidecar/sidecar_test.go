@@ -2,6 +2,7 @@ package sidecar
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -164,6 +165,43 @@ func TestParseNFOSample(t *testing.T) {
 	}
 	if !reflect.DeepEqual(m.Extra, wantExtra) {
 		t.Errorf("Extra = %#v, want %#v", m.Extra, wantExtra)
+	}
+}
+
+func TestJSONUnknownFieldsPreserved(t *testing.T) {
+	raw := `{
+		"schema_version": 1,
+		"type": "Movie",
+		"item": {
+			"title": "Old title",
+			"custom_object": {"enabled": true},
+			"custom_list": [1, 2, 3]
+		}
+	}`
+	meta, err := ParseJSON([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.Title = "New title"
+	data, err := WriteJSON(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Item map[string]json.RawMessage `json:"item"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := envelope.Item["custom_object"]; !ok {
+		t.Fatalf("custom_object missing: %s", data)
+	}
+	if _, ok := envelope.Item["custom_list"]; !ok {
+		t.Fatalf("custom_list missing: %s", data)
+	}
+	var title string
+	if err := json.Unmarshal(envelope.Item["title"], &title); err != nil || title != "New title" {
+		t.Fatalf("title = %q, err=%v", title, err)
 	}
 }
 
@@ -336,6 +374,42 @@ func TestJSONSingularPeopleAliases(t *testing.T) {
 	}
 	if len(m.Writer) != 1 || m.Writer[0].Name != "编剧甲" {
 		t.Errorf("Writer = %#v", m.Writer)
+	}
+}
+
+func TestJSONNestedAndEnvelopeExtensionsRoundTrip(t *testing.T) {
+	raw := `{
+		"schema_version": 1,
+		"type": "Movie",
+		"client_extension": {"owner": "example"},
+		"item": {
+			"title": "扩展字段",
+			"custom_flag": {"enabled": true},
+			"actors": [{"name": "演员甲", "custom_person": {"rank": 3}}]
+		}
+	}`
+	meta, err := ParseJSON([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseJSON() error = %v", err)
+	}
+	data, err := WriteJSON(meta)
+	if err != nil {
+		t.Fatalf("WriteJSON() error = %v", err)
+	}
+	for _, wanted := range []string{"client_extension", "custom_flag", "custom_person"} {
+		if !strings.Contains(string(data), wanted) {
+			t.Fatalf("extension %q lost after round trip:\n%s", wanted, data)
+		}
+	}
+	roundTrip, err := ParseJSON(data)
+	if err != nil {
+		t.Fatalf("ParseJSON(written) error = %v", err)
+	}
+	if len(roundTrip.ExtraEnvelopeJSON) == 0 ||
+		len(roundTrip.ExtraJSON) == 0 ||
+		len(roundTrip.Actor) != 1 ||
+		len(roundTrip.Actor[0].ExtraJSON) == 0 {
+		t.Fatalf("extensions mismatch:\nmeta = %#v\nroundTrip = %#v", meta, roundTrip)
 	}
 }
 
