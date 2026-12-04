@@ -31,6 +31,12 @@ func main() {
 				return
 			}
 			fmt.Fprint(w, `{"Items":[{"Id":"fixture-item","Name":"ABC-123 API 测试","Path":"/old-media/ABC-123.mkv","Type":"Movie","UserData":{"Played":true,"PlayCount":4,"PlaybackPositionTicks":234500000,"IsFavorite":true,"LastPlayedDate":"2025-01-02T03:04:05Z"}}],"TotalRecordCount":1}`)
+		case "/jellyfin/Persons":
+			if query := r.URL.Query(); query.Get("UserId") != sourceUser || query.Get("IsFavorite") != "true" || query.Get("EnableUserData") != "true" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			fmt.Fprint(w, `{"Items":[{"Id":"fixture-person","Name":"API Actor","UserData":{"IsFavorite":true}}],"TotalRecordCount":1}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

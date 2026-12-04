@@ -94,7 +94,7 @@
 
 ## 管理台统计与影片记录
 
-`GET /api/v1/overview?user_id=<id>` 返回全库规模、媒体库明细、影片年份/年代、类型、标签、厂商、演员 Top 10、评分和时长分布，以及所选用户的收藏、已看、续播、累计播放和影片累计观看时长 `watched_milliseconds`。`items` 是全部条目数，`playable_items` 是可播放的视频条目数（影片与分集，不含剧集容器），`titles` 是影片与剧集标题数（同一剧集的分集只计一次），因此 `titles` 不大于 `playable_items`。`movies` 只统计 `Movie`；`years`、`decades`、`ratings`、`runtimes` 也只统计影片；`watched_milliseconds` 只汇总所选用户 `Movie` 条目的观看时长。省略 `user_id` 时使用默认用户。
+`GET /api/v1/overview?user_id=<id>` 返回全库规模、媒体库明细、影片年份/年代、类型、标签、厂商、演员 Top 10、评分和时长分布，以及所选用户的收藏、已看、续播、累计播放和影片累计观看时长 `watched_milliseconds`。`favorite_actors` 是所选用户收藏的演员名称列表（按名称排序），`favorite_actor_count` 为其数量；`favorite_movies` 是收藏的影片名称列表（按名称排序），`favorite_movie_count` 为其数量；两个列表最多各返回 200 个名称，计数仍是完整数量。`items` 是全部条目数，`playable_items` 是可播放的视频条目数（影片与分集，不含剧集容器），`titles` 是影片与剧集标题数（同一剧集的分集只计一次），因此 `titles` 不大于 `playable_items`。`movies` 只统计 `Movie`；`years`、`decades`、`ratings`、`runtimes` 也只统计影片；`watched_milliseconds` 只汇总所选用户 `Movie` 条目的观看时长。省略 `user_id` 时使用默认用户。
 
 `GET /api/v1/users` 返回可写入观看记录的用户，包括本地用户和 Jellyfin 历史同步用户：
 
@@ -102,7 +102,7 @@
 {"items":[{"id":"7f1b6d8d8b8f4a49a6f7666508f0ad14","name":"vfast","source":"local"}]}
 ```
 
-`GET /api/v1/movies` 支持 `user_id`、`library`、`q`、`year`、`genre`、`studio`、`tag`、`watched`、`favorite`、`resume`、`rating`、`min_rating`、`max_rating`、`sort`、`order`、`limit`、`offset`。响应包含分页信息、汇总和每部影片的 `user_data`、`progress_pct`、`remaining_seconds`；`user_data.watched_milliseconds` 是所选用户在该影片上的累计观看时长。
+`GET /api/v1/movies` 支持 `user_id`、`library`、`q`、`year`、`genre`、`studio`、`tag`、`watched`、`status`、`favorite`、`resume`、`rating`、`min_rating`、`max_rating`、`sort`、`order`、`limit`、`offset`。`status` 取 `watched`（已看完）、`resume`（未看完且进度大于 0）、`unplayed`（未播放），其他值返回 400 / `1001`。响应包含分页信息、汇总和每部影片的 `user_data`、`progress_pct`、`remaining_seconds`；汇总中的 `watched`、`resume`、`unplayed`、`favorites` 分别对应当前筛选结果。`user_data.watched_milliseconds` 是所选用户在该影片上的累计观看时长。
 
 `user_data.watched_milliseconds` 与概览的 `watched_milliseconds` 都是毫秒整数，没有记录时返回 `0`，不会省略或返回 `null`。统计合并 native `POST /api/v1/playback/report` 与 Jellyfin `/Sessions/Playing`、`/Sessions/Playing/Progress`、`/Sessions/Playing/Stopped` 的播放上报，并按用户、条目逐段累加。只有“前一采样未暂停、位置字段存在、位移为合理前向移动”的区间才按服务器收包时间折算；允许 1 秒短抖动，超过 60 秒的缺报、明显拖动或没有位置证据的区间不计。该值只由播放上报采样产生，单独写入 `playback_position_ticks` 不会回填观看时长。逐段明细与按影片、演员的汇总见[播放区间统计与明细](#播放区间统计与明细)。
 
@@ -497,7 +497,7 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 
 仅选择 `user_profiles` 时可在扫描前同步，无需请求源媒体列表。同步影片和单集数据时须先扫描 vfast 媒体库。如果未选用户资料，vfast 仅在写入媒体记录时添加新用户的 ID 和名称，已有用户档案保持原值。vfast 通过完整路径、同类型的外部 ID，或唯一对应的文件名与标题匹配条目。再次同步时，仅更新所选字段，并保留与上次导入值不同的本地字段。
 
-成功返回 `users`、`matched`、`written`、`unchanged`、`preserved`、`unmatched`、`ambiguous`。同一条目若同时写入和保留不同字段，会同时计入 `written` 和 `preserved`。源数据读取完整后才写入。正在同步或同步期间索引已更新返回 409 / `1202`，源认证、网络或数据错误返回 502 / `1810`。导入的用户可用 vfast 管理员凭据通过 `/Users` 查询，并用返回的用户 ID 查询其播放数据。同步范围是用户及每条媒体的状态快照。
+选择 `favorites` 时还会通过 Jellyfin `Persons` 接口分页拉取该用户收藏的演员，按规范化姓名匹配 vfast 演员并写入同一份用户数据（影片与演员收藏都计入 `favorites`）。成功返回 `users`、`matched`、`written`、`unchanged`、`preserved`、`unmatched`、`ambiguous`，以及演员收藏的 `people_matched`、`people_unmatched`、`people_ambiguous`。同一条目若同时写入和保留不同字段，会同时计入 `written` 和 `preserved`。源数据读取完整后才写入。正在同步或同步期间索引已更新返回 409 / `1202`，源认证、网络或数据错误返回 502 / `1810`。导入的用户可用 vfast 管理员凭据通过 `/Users` 查询，并用返回的用户 ID 查询其播放数据。同步范围是用户及每条媒体、演员的状态快照。
 
 ## Jellyfin 兼容接口
 

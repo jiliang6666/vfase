@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,6 +22,7 @@ func TestJellyfinHistorySync(t *testing.T) {
 	endpoint := env.server.URL + "/api/v1/jellyfin/history-sync"
 	var phase atomic.Int32
 	var calls atomic.Int32
+	actorName := ""
 	lastPlayed := "2025-05-04T12:13:00Z"
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -57,6 +60,19 @@ func TestJellyfinHistorySync(t *testing.T) {
 				t.Errorf("unexpected page: %v", query)
 				w.WriteHeader(http.StatusBadRequest)
 			}
+		case "/proxy/Persons":
+			query := r.URL.Query()
+			if query.Get("UserId") != historyTestUser || query.Get("IsFavorite") != "true" ||
+				query.Get("EnableUserData") != "true" || query.Get("StartIndex") != "" ||
+				query.Get("Limit") != strconv.Itoa(historyPersonLimit) {
+				t.Errorf("unexpected persons query: %v", query)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			jellyfinWriteJSON(w, http.StatusOK, map[string]any{"Items": []historySourcePerson{
+				{ID: "person-local", Name: actorName, UserData: &jellyfinUserData{IsFavorite: true}},
+				{ID: "person-missing", Name: "Missing Actor", UserData: &jellyfinUserData{IsFavorite: true}},
+			}, "TotalRecordCount": 2})
 		default:
 			t.Errorf("unexpected source request: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -90,11 +106,13 @@ func TestJellyfinHistorySync(t *testing.T) {
 		t.Fatalf("profile-only sync before scan: %+v, %d requests", result, calls.Load())
 	}
 	env.scan(t)
+	actorName = env.srv.currentIndex().AllPeople()[0].Name
 	env.srv.historySyncMu.Lock()
 	sync("admin-token", payload, http.StatusConflict)
 	env.srv.historySyncMu.Unlock()
 	result := sync("admin-token", payload, http.StatusOK)
-	if result.Users != 1 || result.Matched != 1 || result.Written != 1 || result.Unmatched != 1 {
+	if result.Users != 1 || result.Matched != 1 || result.Written != 2 || result.Unmatched != 1 ||
+		result.PeopleMatched != 1 || result.PeopleUnmatched != 1 {
 		t.Fatalf("import: %+v", result)
 	}
 	_, raw := jellyfinRequest(t, http.MethodGet, env.server.URL+"/Users", "admin-token", "")
@@ -108,6 +126,7 @@ func TestJellyfinHistorySync(t *testing.T) {
 	}
 	importedID := users[1].ID
 	itemID := env.srv.currentIndex().AllItems()[0].ID
+	personID := env.srv.currentIndex().AllPeople()[0].ID
 	dataURL := env.server.URL + "/UserItems/" + itemID + "/UserData?UserId=" + importedID
 	resp, raw := jellyfinRequest(t, http.MethodGet, dataURL, "admin-token", "")
 	data := decodeJSON[jellyfinUserData](t, raw)
@@ -119,13 +138,28 @@ func TestJellyfinHistorySync(t *testing.T) {
 	if resp.StatusCode == 200 {
 		t.Fatal("read token can access imported data")
 	}
+	resp, raw = jellyfinRequest(t, http.MethodGet,
+		env.server.URL+"/Persons?IsFavorite=true&UserId="+importedID, "admin-token", "")
+	people := decodeJSON[jellyfinItemPage](t, raw)
+	if resp.StatusCode != http.StatusOK || people.TotalRecordCount != 1 ||
+		people.Items[0].ID != personID || people.Items[0].UserData == nil || !people.Items[0].UserData.IsFavorite {
+		t.Fatalf("favorite persons: %d %+v", resp.StatusCode, people)
+	}
+	_, overviewBody := doRequest(t, http.MethodGet, env.server.URL+"/api/v1/overview?user_id="+importedID, "read-token", "")
+	var overview overviewData
+	if err := json.Unmarshal(overviewBody.Data, &overview); err != nil {
+		t.Fatal(err)
+	}
+	if overview.FavoriteActorCount != 1 || len(overview.FavoriteActors) != 1 {
+		t.Fatalf("favorite actors overview: %+v", overview.FavoriteActors)
+	}
 	resp, _ = jellyfinRequest(t, http.MethodPost, env.server.URL+"/Users/AuthenticateByName", "admin-token",
 		`{"Username":"History user","Pw":""}`)
 	if resp.StatusCode != 401 {
 		t.Fatal("imported account can log in without credentials")
 	}
 	result = sync("admin-token", payload, http.StatusOK)
-	if result.Written != 0 || result.Unchanged != 1 {
+	if result.Written != 0 || result.Unchanged != 2 {
 		t.Fatalf("repeat: %+v", result)
 	}
 	phase.Store(1)
@@ -167,6 +201,18 @@ func TestHistorySourceFailures(t *testing.T) {
 		response.Store(test.body)
 		if _, err := client.items(context.Background(), historyTestUser); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Fatalf("source response %s produced %v, want %s", test.body, err, test.want)
+		}
+	}
+	peopleTests := []struct{ body, want string }{
+		{`{`, "无效"},
+		{`{"Items":[],"TotalRecordCount":1}`, "截断"},
+		{`{"Items":[{"Id":"a"},{"Id":"a"}],"TotalRecordCount":2}`, "重复"},
+		{`{"Items":[{"Id":"a"}],"TotalRecordCount":0}`, "无效"},
+	}
+	for _, test := range peopleTests {
+		response.Store(test.body)
+		if _, err := client.favoritePeople(context.Background(), historyTestUser); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("persons response %s produced %v, want %s", test.body, err, test.want)
 		}
 	}
 	source.Close()

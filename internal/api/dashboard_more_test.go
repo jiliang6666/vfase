@@ -121,13 +121,14 @@ func TestSortMoviesAllModes(t *testing.T) {
 func TestDashboardFiltersAndPagination(t *testing.T) {
 	env := newTestEnv(t)
 	items := dashboardItems()
-	env.srv.index.Store(index.Build(items, nil))
+	env.srv.index.Store(index.Build(items, []model.Person{{ID: "alice", Name: items[0].People[0].Name}}))
 	defaultUser := userstore.DefaultUserID
 	otherUser := "u2"
 	for _, value := range []model.UserData{
 		{UserID: defaultUser, ItemID: "m1", IsFavorite: true, PlaybackPositionTicks: 100},
 		{UserID: defaultUser, ItemID: "m2", Played: true, PlayCount: 2},
 		{UserID: defaultUser, ItemID: "m3", IsFavorite: true},
+		{UserID: defaultUser, ItemID: "alice", IsFavorite: true},
 		{UserID: otherUser, ItemID: "m2", IsFavorite: true},
 	} {
 		if err := env.srv.users.PutUserData(context.Background(), value); err != nil {
@@ -140,6 +141,7 @@ func TestDashboardFiltersAndPagination(t *testing.T) {
 	}{
 		{"q=alpha", 1}, {"year=2014", 2}, {"genre=horror", 1}, {"studio=Studio%20A", 1},
 		{"tag=x", 1}, {"library=lib2", 1}, {"favorite=true", 2}, {"resume=true", 1},
+		{"status=watched", 1}, {"status=resume", 1}, {"status=unplayed", 1},
 		{"watched=true", 1}, {"watched=false", 2}, {"limit=1&offset=1", 1},
 		{"limit=-1", 3}, {"limit=999&offset=999", 0}, {"user_id=" + otherUser + "&favorite=true", 1},
 		{"UserId=" + otherUser + "&favorite=true", 1},
@@ -172,6 +174,21 @@ func TestDashboardFiltersAndPagination(t *testing.T) {
 	if overview.UserID != otherUser || overview.Favorites != 1 || overview.Movies != 3 ||
 		len(overview.Years) != 2 || len(overview.Decades) != 1 || len(overview.TopActors) != 2 {
 		t.Fatalf("overview by user = %+v", overview)
+	}
+	_, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/overview?user_id="+defaultUser, "read-token", "")
+	if err := json.Unmarshal(body.Data, &overview); err != nil {
+		t.Fatal(err)
+	}
+	if overview.FavoriteActorCount != 1 || len(overview.FavoriteActors) != 1 ||
+		overview.FavoriteActors[0] != items[0].People[0].Name {
+		t.Fatalf("overview favorite actors = %+v", overview.FavoriteActors)
+	}
+	if overview.FavoriteMovieCount != 2 || len(overview.FavoriteMovies) != 2 {
+		t.Fatalf("overview favorite movies = %+v", overview.FavoriteMovies)
+	}
+	resp, body := doRequest(t, http.MethodGet, env.server.URL+"/api/v1/movies?status=invalid", "read-token", "")
+	if resp.StatusCode != http.StatusBadRequest || body.Code != CodeInvalidParam {
+		t.Fatalf("invalid movie status = %d/%d", resp.StatusCode, body.Code)
 	}
 }
 

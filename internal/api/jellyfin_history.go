@@ -21,6 +21,7 @@ import (
 )
 
 const historyPageSize = 250
+const historyPersonLimit = 10000
 
 type historySource struct {
 	base   *url.URL
@@ -45,12 +46,21 @@ type historySourceItem struct {
 	UserData    *jellyfinUserData
 }
 
+type historySourcePerson struct {
+	ID       string
+	Name     string
+	UserData *jellyfinUserData
+}
+
 type historySyncResult struct {
 	userstore.HistoryChanges
-	Users     int `json:"users"`
-	Matched   int `json:"matched"`
-	Unmatched int `json:"unmatched"`
-	Ambiguous int `json:"ambiguous"`
+	Users           int `json:"users"`
+	Matched         int `json:"matched"`
+	Unmatched       int `json:"unmatched"`
+	Ambiguous       int `json:"ambiguous"`
+	PeopleMatched   int `json:"people_matched"`
+	PeopleUnmatched int `json:"people_unmatched"`
+	PeopleAmbiguous int `json:"people_ambiguous"`
 }
 
 func parseHistorySelection(raw json.RawMessage) (userstore.HistorySelection, error) {
@@ -114,16 +124,20 @@ func (s *Server) handleJellyfinHistorySync(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var matcher historyMatcher
+	var peopleMatcher historyPersonMatcher
 	if selection.IncludesItems() {
 		if ix == nil || ix.Stats().Items == 0 {
 			respondCode(w, CodeConflict, map[string]string{"error": "请先扫描媒体库，并确认用户数据库可用。"})
 			return
 		}
 		matcher = newHistoryMatcherFromIndex(ix)
+		if selection&userstore.HistoryFavorite != 0 {
+			peopleMatcher = newHistoryPersonMatcherFromIndex(ix)
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	imports, result, err := source.read(ctx, matcher, selection)
+	imports, result, err := source.read(ctx, matcher, peopleMatcher, selection)
 	if err != nil {
 		respondCode(w, CodeJellyfinSource, map[string]string{"error": err.Error()})
 		return
@@ -184,7 +198,7 @@ func (source *historySource) get(ctx context.Context, endpoint string, query url
 	return nil
 }
 
-func (source *historySource) read(ctx context.Context, matcher historyMatcher, selection userstore.HistorySelection) ([]userstore.HistoryImport, historySyncResult, error) {
+func (source *historySource) read(ctx context.Context, matcher historyMatcher, peopleMatcher historyPersonMatcher, selection userstore.HistorySelection) ([]userstore.HistoryImport, historySyncResult, error) {
 	var server struct{ ID string }
 	var result historySyncResult
 	if err := source.get(ctx, "System/Info", nil, &server); err != nil {
@@ -223,6 +237,13 @@ func (source *historySource) read(ctx context.Context, matcher historyMatcher, s
 				return nil, result, err
 			}
 			entry.Items = matcher.records(items, &result, selection)
+		}
+		if selection&userstore.HistoryFavorite != 0 {
+			people, err := source.favoritePeople(ctx, sourceID)
+			if err != nil {
+				return nil, result, err
+			}
+			entry.Items = append(entry.Items, peopleMatcher.records(people, &result, selection)...)
 		}
 		imports = append(imports, entry)
 		result.Users++
@@ -266,7 +287,35 @@ func (source *historySource) items(ctx context.Context, userID string) ([]histor
 	}
 }
 
+func (source *historySource) favoritePeople(ctx context.Context, userID string) ([]historySourcePerson, error) {
+	query := url.Values{
+		"UserId": {userID}, "IsFavorite": {"true"}, "EnableUserData": {"true"},
+		"EnableImages": {"false"}, "Limit": {strconv.Itoa(historyPersonLimit)},
+	}
+	var page struct {
+		Items            []historySourcePerson
+		TotalRecordCount *int
+	}
+	if err := source.get(ctx, "Persons", query, &page); err != nil {
+		return nil, err
+	}
+	// Jellyfin 10.11 的 /Persons 忽略 StartIndex，分页只能靠足够大的 Limit 一次读取。
+	if page.Items == nil || page.TotalRecordCount == nil || *page.TotalRecordCount != len(page.Items) {
+		return nil, errors.New("Jellyfin 返回了无效或截断的人物收藏列表，请重试。")
+	}
+	seen := make(map[string]bool, len(page.Items))
+	for _, person := range page.Items {
+		if person.ID == "" || seen[person.ID] {
+			return nil, errors.New("Jellyfin 人物收藏出现重复或缺少 ID，请重试。")
+		}
+		seen[person.ID] = true
+	}
+	return page.Items, nil
+}
+
 type historyMatcher map[string][]string
+
+type historyPersonMatcher map[string][]string
 
 func newHistoryMatcher(items []model.Item) historyMatcher {
 	matcher := make(historyMatcher)
@@ -286,6 +335,24 @@ func newHistoryMatcherFromIndex(ix *index.Index) historyMatcher {
 		return true
 	})
 	return matcher
+}
+
+func newHistoryPersonMatcherFromIndex(ix *index.Index) historyPersonMatcher {
+	matcher := make(historyPersonMatcher)
+	if ix == nil {
+		return matcher
+	}
+	ix.ForEachPerson(func(person *model.Person) bool {
+		if key := normalizeHistoryPersonName(person.Name); key != "" {
+			matcher[key] = append(matcher[key], person.ID)
+		}
+		return true
+	})
+	return matcher
+}
+
+func normalizeHistoryPersonName(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(name), " "))
 }
 
 func (matcher historyMatcher) add(item model.Item) {
@@ -381,6 +448,31 @@ func (matcher historyMatcher) records(items []historySourceItem, result *history
 			if hasHistory {
 				result.Matched++
 			}
+		}
+	}
+	return records
+}
+
+func (matcher historyPersonMatcher) records(people []historySourcePerson, result *historySyncResult, selection userstore.HistorySelection) []model.UserData {
+	var records []model.UserData
+	for _, person := range people {
+		if person.UserData == nil {
+			continue
+		}
+		value := model.UserData{IsFavorite: person.UserData.IsFavorite}
+		if !selection.HasItemData(value) {
+			continue
+		}
+		ids := matcher[normalizeHistoryPersonName(person.Name)]
+		switch len(ids) {
+		case 0:
+			result.PeopleUnmatched++
+		case 1:
+			value.ItemID = ids[0]
+			records = append(records, value)
+			result.PeopleMatched++
+		default:
+			result.PeopleAmbiguous++
 		}
 	}
 	return records

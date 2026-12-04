@@ -38,7 +38,6 @@ const expectedIds = [
   'movieLibrary',
   'movieUser',
   'movieFavoriteFilter',
-  'movieResume',
   'movieRows',
   'movieSearch',
   'movieSort',
@@ -117,6 +116,8 @@ const expectedIds = [
   'overviewTags',
   'overviewStudios',
   'overviewActors',
+  'overviewFavoriteActors',
+  'overviewFavoriteMovies',
   'overviewDecades',
   'overviewRatings',
   'overviewRuntimes',
@@ -703,7 +704,8 @@ function buildDocument(html) {
     add(stats, 'strong', id, {textContent: '—'});
   }
   for (const id of ['overviewLibraries', 'overviewYears', 'overviewGenres', 'overviewTags',
-    'overviewStudios', 'overviewActors', 'overviewDecades', 'overviewRatings', 'overviewRuntimes']) {
+    'overviewStudios', 'overviewActors', 'overviewFavoriteActors', 'overviewFavoriteMovies',
+    'overviewDecades', 'overviewRatings', 'overviewRuntimes']) {
     add(stats, 'div', id);
   }
   add(stats, 'p', 'playbackMetricsEmpty', {textContent: '连接后查看播放协商数据。'});
@@ -748,7 +750,6 @@ function buildDocument(html) {
   add(movies, 'select', 'movieLibrary');
   add(movies, 'select', 'movieWatched');
   add(movies, 'select', 'movieFavoriteFilter');
-  add(movies, 'select', 'movieResume');
   add(movies, 'select', 'movieSort');
   add(movies, 'button', 'refreshMovies', {type: 'button'});
   add(movies, 'div', 'movieSummary');

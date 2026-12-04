@@ -16,6 +16,8 @@ import (
 	"vfast/internal/userstore"
 )
 
+const dashboardFavoriteLimit = 200
+
 type dashboardCount struct {
 	Name  string `json:"name"`
 	Count int    `json:"count"`
@@ -46,6 +48,10 @@ type overviewData struct {
 	Studios             int                    `json:"studios"`
 	Genres              int                    `json:"genres"`
 	Favorites           int                    `json:"favorites"`
+	FavoriteActors      []string               `json:"favorite_actors,omitempty"`
+	FavoriteActorCount  int                    `json:"favorite_actor_count"`
+	FavoriteMovies      []string               `json:"favorite_movies,omitempty"`
+	FavoriteMovieCount  int                    `json:"favorite_movie_count"`
 	Played              int                    `json:"played"`
 	Resume              int                    `json:"resume"`
 	Plays               int                    `json:"plays"`
@@ -145,15 +151,21 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		if behavior, err := s.users.Stats(r.Context()); err == nil {
 			out.Sessions = behavior.Active
 		}
+		if favoriteActors, count, err := s.favoriteActorNames(r, userID); err == nil {
+			out.FavoriteActors = favoriteActors
+			out.FavoriteActorCount = count
+		}
 		movieIDs := make([]string, 0, len(movies))
 		for _, movie := range movies {
 			movieIDs = append(movieIDs, movie.ID)
 		}
 		if userData, err := s.users.UserDataByItemIDs(r.Context(), userID, movieIDs); err == nil {
+			var favoriteMovies []string
 			for _, movie := range movies {
 				data := userData[movie.ID]
 				if data.IsFavorite {
 					out.Favorites++
+					favoriteMovies = append(favoriteMovies, movie.Name)
 				}
 				if data.Played {
 					out.Played++
@@ -164,7 +176,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 				out.Plays += data.PlayCount
 				out.WatchedMilliseconds += data.WatchedMilliseconds
 			}
+			sort.Strings(favoriteMovies)
+			if len(favoriteMovies) > dashboardFavoriteLimit {
+				favoriteMovies = favoriteMovies[:dashboardFavoriteLimit]
+			}
+			out.FavoriteMovies = favoriteMovies
 		}
+		out.FavoriteMovieCount = out.Favorites
 	}
 	for _, library := range s.currentLibraries() {
 		total, _ := ix.Items(index.Query{LibraryIDs: []string{library.ID}, Limit: 1, WithTotal: true})
@@ -179,6 +197,31 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	respondOK(w, out)
+}
+
+func (s *Server) favoriteActorNames(r *http.Request, userID string) ([]string, int, error) {
+	ix := s.currentIndex()
+	if ix == nil || s.users == nil || userID == "" {
+		return nil, 0, nil
+	}
+	data, err := s.users.AllUserData(r.Context(), userID)
+	if err != nil {
+		return nil, 0, err
+	}
+	var names []string
+	count := 0
+	ix.ForEachPerson(func(person *model.Person) bool {
+		if data[person.ID].IsFavorite {
+			count++
+			names = append(names, person.Name)
+		}
+		return true
+	})
+	sort.Strings(names)
+	if len(names) > dashboardFavoriteLimit {
+		names = names[:dashboardFavoriteLimit]
+	}
+	return names, count, nil
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
@@ -357,6 +400,13 @@ func (s *Server) handleMovies(w http.ResponseWriter, r *http.Request) {
 	watched, watchedSet := movieBool(query.Get("watched"))
 	favorite, favoriteSet := movieBool(query.Get("favorite"))
 	_, resumeSet := movieBool(query.Get("resume"))
+	status := strings.ToLower(strings.TrimSpace(query.Get("status")))
+	switch status {
+	case "", "watched", "resume", "unplayed":
+	default:
+		respondError(w, CodeInvalidParam)
+		return
+	}
 	ratingFilter, code := parseRatingFilter(query)
 	if code != CodeOK {
 		respondError(w, code)
@@ -430,6 +480,9 @@ func (s *Server) handleMovies(w http.ResponseWriter, r *http.Request) {
 		if resumeSet && (data.PlaybackPositionTicks <= 0 || data.Played) {
 			continue
 		}
+		if !movieStatusMatches(status, data) {
+			continue
+		}
 		if !ratingFilter.matches(data.Rating) {
 			continue
 		}
@@ -467,12 +520,27 @@ func (s *Server) handleMovies(w http.ResponseWriter, r *http.Request) {
 		}
 		if data.PlaybackPositionTicks > 0 && !data.Played {
 			summary["resume"]++
+		} else if !data.Played {
+			summary["unplayed"]++
 		}
 	}
 	respondOK(w, map[string]any{
 		"items": out, "total": total, "offset": offset, "limit": limit,
 		"user_id": userID, "summary": summary,
 	})
+}
+
+func movieStatusMatches(status string, data model.UserData) bool {
+	switch status {
+	case "watched":
+		return data.Played
+	case "resume":
+		return !data.Played && data.PlaybackPositionTicks > 0
+	case "unplayed":
+		return !data.Played && data.PlaybackPositionTicks <= 0
+	default:
+		return true
+	}
 }
 
 func movieRecord(item model.Item, data model.UserData) map[string]any {

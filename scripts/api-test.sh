@@ -789,7 +789,7 @@ request GET "/api/v1/movies?limit=1" "$READ"
 expect_status 200 "movie page summary"
 expect_code 0 "movie page summary"
 expect_contains '"total":2' "movie page summary total"
-expect_contains '"summary":{"total":2}' "movie page summary counts"
+expect_contains '"summary":{"total":2,"unplayed":2}' "movie page summary counts"
 expect_contains '"limit":1' "movie page summary limit"
 
 request GET "/api/v1/items/$ITEM_ID" "$READ"
@@ -823,6 +823,11 @@ expect_code 0 "movie update"
 expect_contains '"playback_position_ticks":600000000' "movie update position"
 expect_contains '"play_count":3' "movie update play count"
 expect_contains '"is_favorite":true' "movie update favorite"
+request GET '/api/v1/movies?status=resume&limit=10' "$READ"
+expect_status 200 "movie status resume filter"
+expect_code 0 "movie status resume filter"
+expect_contains "$ITEM_ID" "movie status resume item"
+expect_contains '"resume":1' "movie status resume summary"
 request GET '/api/v1/movies?favorite=true&limit=10' "$READ"
 expect_status 200 "movie favorite filter"
 expect_code 0 "movie favorite filter"
@@ -835,6 +840,15 @@ expect_contains '"progress_pct":100' "movie played progress"
 request GET '/api/v1/movies?watched=true&limit=10' "$READ"
 expect_code 0 "movie watched filter"
 expect_contains "$ITEM_ID" "movie watched item"
+request GET '/api/v1/movies?status=watched&limit=10' "$READ"
+expect_code 0 "movie status watched filter"
+expect_contains "$ITEM_ID" "movie status watched item"
+request GET '/api/v1/movies?status=unplayed&limit=10' "$READ"
+expect_code 0 "movie status unplayed filter"
+expect_not_contains "$ITEM_ID" "movie status unplayed item"
+request GET '/api/v1/movies?status=invalid&limit=10' "$READ"
+expect_status 400 "movie status invalid"
+expect_code 1001 "movie status invalid"
 request PUT "/api/v1/movies/$ITEM_ID" "$ADMIN" \
   '{"playback_position_ticks":0,"played":false,"is_favorite":false,"play_count":0,"last_played_date":""}'
 expect_status 200 "movie reset default user"
@@ -1201,7 +1215,11 @@ sync_history_field() {
   request POST "$HISTORY_SYNC" "$ADMIN" "${HISTORY_PAYLOAD%\}},\"fields\":[\"$1\"]}"
   expect_status 200 "history sync $1"
   expect_contains '"matched":1' "history sync $1 matches media across mount paths"
-  expect_contains '"written":1' "history sync $1 writes one item"
+  if [ "$1" = "favorites" ]; then
+    expect_contains '"written":2' "history sync $1 writes movie and actor favorites"
+  else
+    expect_contains '"written":1' "history sync $1 writes one item"
+  fi
 }
 
 expect_history 0 0 false false
@@ -1210,6 +1228,7 @@ expect_history 234500000 0 false false
 sync_history_field play_count
 expect_history 234500000 4 false false
 sync_history_field favorites
+expect_contains '"people_matched":1' "history sync favorites matches actor"
 expect_history 234500000 4 false true
 sync_history_field played
 expect_history 234500000 4 true true
@@ -1218,7 +1237,7 @@ expect_history 234500000 4 true true '2025-01-02T03:04:05Z'
 request POST "$HISTORY_SYNC" "$ADMIN" "$HISTORY_PAYLOAD"
 expect_status 200 "history sync legacy default repeats all fields"
 expect_contains '"written":0' "history sync repeat does not add plays"
-expect_contains '"unchanged":1' "history sync counts unchanged record"
+expect_contains '"unchanged":2' "history sync counts unchanged movie and actor records"
 stop_history_source
 
 request GET "/UserItems/$ITEM_ID/UserData?UserId=7f1b6d8d8b8f4a49a6f7666508f0ad14&api_key=$USER_TOKEN" ""
