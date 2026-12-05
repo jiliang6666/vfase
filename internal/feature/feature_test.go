@@ -126,6 +126,28 @@ func TestAudioVector(t *testing.T) {
 	}
 }
 
+func TestPCM16ToFloat(t *testing.T) {
+	if got := pcm16ToFloat([]byte{0x01}); got != nil {
+		t.Fatalf("odd input = %v", got)
+	}
+	got := pcm16ToFloat([]byte{
+		0x00, 0x80,
+		0xff, 0xff,
+		0x00, 0x00,
+		0x01, 0x00,
+		0xff, 0x7f,
+	})
+	want := []float32{-1, -1.0 / 32768, 0, 1.0 / 32768, 32767.0 / 32768}
+	if len(got) != len(want) {
+		t.Fatalf("samples = %v", got)
+	}
+	for index := range got {
+		if got[index] != want[index] {
+			t.Fatalf("sample %d = %v, want %v", index, got[index], want[index])
+		}
+	}
+}
+
 func TestFrameVectorAndPHash(t *testing.T) {
 	red := testFrame(32, 32, 255, 0, 0)
 	blue := testFrame(32, 32, 0, 0, 255)

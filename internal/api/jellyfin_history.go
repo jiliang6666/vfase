@@ -359,16 +359,19 @@ func (matcher historyMatcher) add(item model.Item) {
 	if item.Type != model.TypeMovie && item.Type != model.TypeEpisode {
 		return
 	}
-	for _, key := range historyKeys(item.Type, item.Path, item.Name, item.ProviderIDs) {
+	for _, key := range historyKeys(item.Type, item.Path, item.RootPath, item.Name, item.ProviderIDs) {
 		matcher[key] = append(matcher[key], item.ID)
 	}
 }
 
-func historyKeys(kind, mediaPath, name string, providers map[string]string) []string {
+func historyKeys(kind, mediaPath, rootPath, name string, providers map[string]string) []string {
 	var keys []string
 	if mediaPath != "" {
 		clean := path.Clean(strings.ReplaceAll(mediaPath, `\`, "/"))
 		keys = append(keys, "path:"+clean)
+		if key := historyRootRelativeKey(clean, rootPath); key != "" {
+			keys = append(keys, key)
+		}
 		if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
 			keys = append(keys, "file:"+strings.ToLower(path.Base(clean))+"\x00"+name)
 		}
@@ -381,32 +384,75 @@ func historyKeys(kind, mediaPath, name string, providers map[string]string) []st
 	return keys
 }
 
+// historyRootRelativeKey 把同一媒体库下的远端根目录和本地根目录归一化。
+// Jellyfin 的路径通常以库根名开头（如 /japan），本地路径则带挂载前缀
+// （如 /media/japan）；去掉各自根名后，相对路径可以稳定地消歧同码重复条目。
+func historyRootRelativeKey(mediaPath, rootPath string) string {
+	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(mediaPath), `\`, "/"))
+	if clean == "" || clean == "." || clean == "/" {
+		return ""
+	}
+	var rootName, relative string
+	if root := strings.TrimSpace(rootPath); root != "" {
+		root = path.Clean(strings.ReplaceAll(root, `\`, "/"))
+		if root == "." || root == "/" {
+			return ""
+		}
+		prefix := strings.TrimSuffix(root, "/") + "/"
+		if !strings.HasPrefix(clean, prefix) {
+			return ""
+		}
+		rootName = path.Base(root)
+		relative = strings.TrimPrefix(clean, prefix)
+	} else {
+		parts := strings.SplitN(strings.TrimPrefix(clean, "/"), "/", 2)
+		if len(parts) != 2 {
+			return ""
+		}
+		rootName, relative = parts[0], parts[1]
+	}
+	if rootName == "" || relative == "" || relative == "." {
+		return ""
+	}
+	return "rootrel:" + strings.ToLower(rootName) + "/" + strings.ToLower(relative)
+}
+
 func (matcher historyMatcher) match(item historySourceItem) (string, bool) {
-	candidates := make(map[string]bool)
-	var fileMatches []string
-	for _, key := range historyKeys(item.Type, item.Path, item.Name, item.ProviderIDs) {
-		matches := matcher[key]
+	var groups [4][]string
+	for _, key := range historyKeys(item.Type, item.Path, "", item.Name, item.ProviderIDs) {
 		switch {
-		case strings.HasPrefix(key, "path:") && len(matches) == 1:
-			return matches[0], false
+		case strings.HasPrefix(key, "path:"):
+			groups[0] = append(groups[0], key)
+		case strings.HasPrefix(key, "rootrel:"):
+			groups[1] = append(groups[1], key)
 		case strings.HasPrefix(key, "file:"):
-			fileMatches = matches
+			groups[2] = append(groups[2], key)
 		default:
+			groups[3] = append(groups[3], key)
+		}
+	}
+	ambiguous := false
+	for _, keys := range groups {
+		candidates := make(map[string]bool)
+		for _, key := range keys {
+			matches := matcher[key]
+			if len(matches) > 1 {
+				ambiguous = true
+			}
 			for _, id := range matches {
 				candidates[id] = true
 			}
 		}
-	}
-	for id := range candidates {
 		if len(candidates) == 1 {
-			return id, false
+			for id := range candidates {
+				return id, false
+			}
 		}
-		return "", true
+		if len(candidates) > 1 {
+			ambiguous = true
+		}
 	}
-	if len(fileMatches) == 1 {
-		return fileMatches[0], false
-	}
-	return "", len(fileMatches) > 1
+	return "", ambiguous
 }
 
 func (matcher historyMatcher) records(items []historySourceItem, result *historySyncResult, selection userstore.HistorySelection) []model.UserData {

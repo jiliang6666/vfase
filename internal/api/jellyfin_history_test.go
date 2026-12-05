@@ -269,3 +269,39 @@ func TestJellyfinHistoryMatching(t *testing.T) {
 		t.Fatalf("selected episode history: %+v %+v", result, records)
 	}
 }
+
+func TestJellyfinHistoryMatchesRootRelativeDuplicates(t *testing.T) {
+	favorite := &jellyfinUserData{IsFavorite: true}
+	matcher := newHistoryMatcher([]model.Item{
+		{
+			ID: "dass-japan", Type: model.TypeMovie, Name: "DASS-414 弓乃りむ",
+			Path: "/media/japan/弓乃りむ/DASS-414/DASS-414-C.mp4", RootPath: "/media/japan",
+			ProviderIDs: map[string]string{"avscrape": "DASS-414"},
+		},
+		{
+			ID: "dass-extend", Type: model.TypeMovie, Name: "DASS-414 弓乃りむ",
+			Path: "/media/extend/弓乃りむ/DASS-414/DASS-414-C.mp4", RootPath: "/media/extend",
+			ProviderIDs: map[string]string{"avscrape": "DASS-414"},
+		},
+		{
+			ID: "mdsr", Type: model.TypeMovie, Name: "2024 05 03 妖女榨汁 淫妖出世",
+			Path: "/media/domestic/共演/MDSR-0001-5 2024.05.03/2024.05.03.mp4", RootPath: "/media/domestic",
+		},
+	})
+	var result historySyncResult
+	records := matcher.records([]historySourceItem{
+		{
+			ID: "jf-dass", Type: "Movie", Name: "DASS-414 弓乃りむ",
+			Path:        "/japan/弓乃りむ/DASS-414/DASS-414-C.mp4",
+			ProviderIDs: map[string]string{"avscrape": "DASS-414"}, UserData: favorite,
+		},
+		{
+			ID: "jf-mdsr", Type: "Movie", Name: "淫妖出世",
+			Path: "/domestic/共演/MDSR-0001-5 2024.05.03/2024.05.03.mp4", UserData: favorite,
+		},
+	}, &result, userstore.HistoryAll)
+	if len(records) != 2 || records[0].ItemID != "dass-japan" || records[1].ItemID != "mdsr" ||
+		result.Matched != 2 || result.Ambiguous != 0 || result.Unmatched != 0 {
+		t.Fatalf("root-relative matching: %+v %+v", result, records)
+	}
+}
