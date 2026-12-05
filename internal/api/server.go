@@ -164,6 +164,7 @@ func NewContext(ctx context.Context, cfg config.Config, store *catalog.Store, lo
 	sc.SetFFprobe(cfg.Analysis.FFprobe)
 	feature.MigrateLegacyTrickplayRaw(filepath.Join(cfg.DataDir, "cache", "trickplay"))
 	transcodeMgr := transcode.NewManager(cfg.Analysis.FFmpeg, cfg.ResolvedTranscodeDir(), runtimeSettings.Playback)
+	transcodeMgr.SetFFprobe(cfg.Analysis.FFprobe)
 	server := &Server{
 		cfg:                 cfg,
 		store:               store,

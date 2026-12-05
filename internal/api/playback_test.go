@@ -546,3 +546,16 @@ func TestJellyfinPlaybackHLSAndSubtitles(t *testing.T) {
 		t.Fatalf("mediaContentType(unknown) = %s", ct)
 	}
 }
+
+func TestAppendAPIKeyToMapURI(t *testing.T) {
+	line := `#EXT-X-MAP:URI="init.mp4"`
+	if got, want := appendAPIKeyToMapURI(line, "secret"), `#EXT-X-MAP:URI="init.mp4?api_key=secret"`; got != want {
+		t.Fatalf("map uri = %q, want %q", got, want)
+	}
+	if got := appendAPIKeyToMapURI(line, ""); got != line {
+		t.Fatalf("empty api key changed map: %q", got)
+	}
+	if got := appendAPIKeyToMapURI("#EXT-X-MAP:URI=", "secret"); got != "#EXT-X-MAP:URI=" {
+		t.Fatalf("malformed map changed: %q", got)
+	}
+}

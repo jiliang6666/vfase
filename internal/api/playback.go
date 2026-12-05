@@ -112,6 +112,21 @@ func appendAPIKeyQuery(rawURL, apiKey string) string {
 	return rawURL + sep + "api_key=" + url.QueryEscape(apiKey)
 }
 
+func appendAPIKeyToMapURI(line, apiKey string) string {
+	const marker = `URI="`
+	start := strings.Index(line, marker)
+	if start < 0 {
+		return line
+	}
+	start += len(marker)
+	end := strings.Index(line[start:], `"`)
+	if end < 0 {
+		return line
+	}
+	uri := line[start : start+end]
+	return line[:start] + appendAPIKeyQuery(uri, apiKey) + line[start+end:]
+}
+
 func parseStreamRequestFromQuery(r *http.Request, defaultPlaySessionID string) (transcode.StreamRequest, error) {
 	q := r.URL.Query()
 	playSessionID := strings.TrimSpace(q.Get("PlaySessionId"))
@@ -271,7 +286,10 @@ func (s *Server) serveHLSFile(w http.ResponseWriter, r *http.Request, itemID, se
 		if apiKey := strings.TrimSpace(r.URL.Query().Get("api_key")); apiKey != "" {
 			lines := strings.Split(playlist, "\n")
 			for index, line := range lines {
-				if strings.HasSuffix(line, ".ts") && !strings.HasPrefix(line, "#") {
+				if strings.HasPrefix(line, "#EXT-X-MAP:") {
+					lines[index] = appendAPIKeyToMapURI(line, apiKey)
+				} else if (strings.HasSuffix(line, ".ts") || strings.HasSuffix(line, ".m4s")) &&
+					!strings.HasPrefix(line, "#") {
 					lines[index] = appendAPIKeyQuery(line, apiKey)
 				}
 			}
@@ -283,11 +301,25 @@ func (s *Server) serveHLSFile(w http.ResponseWriter, r *http.Request, itemID, se
 		_, _ = w.Write([]byte(playlist))
 		return nil
 	}
+	if file == "init.mp4" {
+		initPath, err := sess.InitFile(r.Context())
+		if err != nil {
+			return err
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		http.ServeFile(w, r, initPath)
+		return nil
+	}
 	segPath, err := sess.SegmentFile(r.Context(), file)
 	if err != nil {
 		return err
 	}
-	w.Header().Set("Content-Type", "video/mp2t")
+	contentType := "video/mp2t"
+	if strings.HasSuffix(file, ".m4s") {
+		contentType = "video/mp4"
+	}
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	http.ServeFile(w, r, segPath)
 	return nil

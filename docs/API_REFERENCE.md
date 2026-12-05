@@ -254,7 +254,7 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 - `POST /api/v1/items/{id}/playback`：根据客户端容器/编码与分辨率限制协商 `direct`、`remux`（视频 copy + HLS 封装）或 `transcode`（`qsv` → `vaapi` → `software`），返回 `mode`、`url`、`direct_url`、`hls_url`、`play_session_id`、`media_source`、`streams` 与 `subtitles`。
 - `GET/HEAD /api/v1/items/{id}/stream`：直放视频源文件，支持 `Range`（206）与 `If-Modified-Since`（304）。
-- `GET /api/v1/items/{id}/master.m3u8` 与 `GET /api/v1/items/{id}/hls/{sessionId}/{file}`：返回 HLS Master / VOD `main.m3u8` 与 `seg_XXXXX.ts` 切片，支持按切片序号跳转重启 FFmpeg 与 `-hls_flags temp_file` 原子写出。
+- `GET /api/v1/items/{id}/master.m3u8` 与 `GET /api/v1/items/{id}/hls/{sessionId}/{file}`：返回 HLS Master / VOD `main.m3u8`。H.264 使用 `seg_XXXXX.ts`；HEVC/`hvc1` 使用 fMP4 的 `init.mp4` 与 `seg_XXXXX.m4s`，以兼容 macOS AVPlayer。支持按切片序号跳转重启 FFmpeg 与 `-hls_flags temp_file` 原子写出。
 - `GET /api/v1/items/{id}/subtitles/{index}`：将外挂或内嵌文本字幕转换为 WebVTT，内嵌提取结果按媒体版本和轨道缓存。`{index}.m3u8` 返回文本字幕的 HLS 列表。内嵌 PGS 以 `{index}.sup` 提取供支持位图字幕的客户端使用。Jellyfin 路径相应使用 `Stream.vtt`、`subtitles.m3u8` 和 `Stream.sup`。
 - HLS 可通过 `audio_stream_index`（Jellyfin 为 `AudioStreamIndex`）指定媒体源的绝对音频流编号。切换音轨后，从返回的主列表重新加载变体流。旧变体 URL 不会读到新音轨的分片。
 - `GET /api/v1/playback/status` 与 `DELETE /api/v1/playback/transcodes/{sessionId}`：查看本机硬件转码能力、当前活动会话与空闲回收配额，并支持立即停止指定转码会话。
@@ -578,7 +578,7 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 | POST | `/Items/{id}/PlaybackInfo` | 结合 `DeviceProfile` 与 `EnableDirectPlay`/`EnableDirectStream`/`EnableTranscoding` 返回 `MediaSources`（含 `MediaStreams`、`TranscodingUrl`）与非空 `PlaySessionId` |
 | GET/HEAD | `/Videos/{id}/stream` | 直放媒体文件，支持 `Range` 与 206 |
 | GET | `/Videos/{id}/master.m3u8` | HLS Master 播放列表，按参数分配或复用 `PlaySessionId` 转码会话 |
-| GET | `/Videos/{id}/hls/{sessionId}/{file}` | 返回 `main.m3u8` 或 `seg_XXXXX.ts` TS 切片 |
+| GET | `/Videos/{id}/hls/{sessionId}/{file}` | 返回 `main.m3u8`；H.264 为 `seg_XXXXX.ts`，HEVC 为 `init.mp4` 与 `seg_XXXXX.m4s` |
 | GET | `/Videos/{id}/{sourceId}/Subtitles/{index}/Stream.vtt` | 外挂 `.srt`/`.ass`/`.ssa`/`.vtt` 实时转 WebVTT |
 | GET | `/Videos/{id}/{sourceId}/Subtitles/{index}/subtitles.m3u8` | HLS 字幕播放列表 |
 | POST | `/Sessions/Playing` | 开始播放；同一 `PlaylistItemId` 只增加一次播放次数 |

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -37,7 +38,7 @@ var (
 	// ErrTranscodeFailed 表示 ffmpeg 异常退出或超时未能产出分片。
 	ErrTranscodeFailed = errors.New("transcode failed")
 
-	segmentNameRe = regexp.MustCompile(`^seg_(\d{5})\.ts$`)
+	segmentNameRe = regexp.MustCompile(`^seg_(\d{5})\.(ts|m4s)$`)
 )
 
 // Mode 表示播放模式。
@@ -294,14 +295,22 @@ type Session struct {
 	hwAccelPref  string
 	devicePath   string
 	ffmpegPath   string
+	ffprobePath  string
 	caps         Capabilities
 	closing      chan struct{}
 	backendTried map[string]bool
+
+	mediaMu         sync.Mutex
+	mediaPrepared   bool
+	segmentDuration float64
+	videoLevel      int
+	videoProfile    string
 }
 
 // Manager 管理 HLS 会话生命周期、并发配额与空闲回收。
 type Manager struct {
-	workDir string
+	workDir     string
+	ffprobePath string
 
 	mu        sync.Mutex
 	policy    settings.Playback
@@ -316,12 +325,38 @@ func NewManager(ffmpegPath, workDir string, policy settings.Playback) *Manager {
 		workDir = filepath.Join(os.TempDir(), "vfast-transcode")
 	}
 	return &Manager{
-		workDir:   workDir,
-		policy:    policy,
-		caps:      ProbeCapabilities(ffmpegPath, policy.HardwareDevice),
-		sessions:  make(map[string]*Session),
-		subtitles: newSubtitleCache(filepath.Join(workDir, "subtitles")),
+		workDir:     workDir,
+		ffprobePath: defaultFFprobePath(ffmpegPath),
+		policy:      policy,
+		caps:        ProbeCapabilities(ffmpegPath, policy.HardwareDevice),
+		sessions:    make(map[string]*Session),
+		subtitles:   newSubtitleCache(filepath.Join(workDir, "subtitles")),
 	}
+}
+
+// SetFFprobe 指定用于探测关键帧与编码等级的 ffprobe 可执行文件。
+func (m *Manager) SetFFprobe(path string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ffprobePath = strings.TrimSpace(path)
+}
+
+func defaultFFprobePath(ffmpegPath string) string {
+	ffmpegPath = strings.TrimSpace(ffmpegPath)
+	if ffmpegPath == "" {
+		return ""
+	}
+	dir, name := filepath.Split(ffmpegPath)
+	if strings.HasPrefix(name, "ffmpeg") {
+		candidate := dir + "ffprobe" + strings.TrimPrefix(name, "ffmpeg")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	if resolved, err := exec.LookPath("ffprobe"); err == nil {
+		return resolved
+	}
+	return ""
 }
 
 // UpdatePolicy 在配置变更后更新并发上限、分片时长与硬件加速偏好。
@@ -486,7 +521,12 @@ func (m *Manager) EnsureSession(itemID string, source model.MediaSource, duratio
 
 	if remuxOK {
 		mode = ModeRemux
-		outVideo = "copy"
+		// Keep the actual codec so HLS can declare hvc1 instead of pretending the
+		// stream is AVC. The muxer still uses -c:v copy.
+		outVideo = videoCodec
+		if outVideo == "" {
+			outVideo = "copy"
+		}
 		if req.AllowAudioStreamCopy && codecMatches(audio.Codec, wantedAudio) {
 			outAudio = "copy"
 		}
@@ -544,9 +584,11 @@ func (m *Manager) EnsureSession(itemID string, source model.MediaSource, duratio
 		hwAccelPref:     policy.HWAccel,
 		devicePath:      policy.HardwareDevice,
 		ffmpegPath:      caps.FFmpegPath,
+		ffprobePath:     m.ffprobePath,
 		caps:            caps,
 		closing:         make(chan struct{}),
 		backendTried:    map[string]bool{backend: true},
+		segmentDuration: float64(segSec),
 	}
 	replaced = m.sessions[req.PlaySessionID]
 	m.sessions[req.PlaySessionID] = s
@@ -658,7 +700,7 @@ func MasterPlaylist(mediaPlaylistURL string, subtitleEntries []SubtitlePlaylistE
 	if audioCodec == "copy" {
 		audioCodec = audioStream(session.Source.Streams, session.AudioStreamIdx).Codec
 	}
-	codecs := hlsCodecsTag(session.VideoCodec, audioCodec)
+	codecs := session.hlsCodecsTag(audioCodec)
 	fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d", bandwidth)
 	if codecs != "" {
 		fmt.Fprintf(&b, ",CODECS=%q", codecs)
@@ -702,6 +744,191 @@ func SubtitlePlaylist(vttURI string, durationSeconds float64) string {
 	return b.String()
 }
 
+// PrepareMediaInfo probes the source once for the real segment duration and
+// HEVC codec string. Video stream copy splits at keyframes, so a synthetic
+// 2-second playlist would make seeking land at the wrong media position.
+func (s *Session) PrepareMediaInfo() {
+	s.mediaMu.Lock()
+	defer s.mediaMu.Unlock()
+	if s.mediaPrepared {
+		return
+	}
+	s.mediaPrepared = true
+	if s.segmentDuration <= 0 {
+		s.segmentDuration = float64(s.SegmentSeconds)
+	}
+	if s.segmentDuration <= 0 {
+		s.segmentDuration = 2
+	}
+	if s.Mode != ModeRemux || s.ffprobePath == "" || s.Source.Path == "" {
+		return
+	}
+	info := probeSource(s.ffprobePath, s.Source.Path)
+	if info.level > 0 {
+		s.videoLevel = info.level
+	}
+	if info.profile != "" {
+		s.videoProfile = info.profile
+	}
+	if info.keyframeGap > 0 {
+		requested := float64(s.SegmentSeconds)
+		if requested <= 0 {
+			requested = 2
+		}
+		multiples := math.Ceil(requested / info.keyframeGap)
+		if multiples < 1 {
+			multiples = 1
+		}
+		s.segmentDuration = multiples * info.keyframeGap
+	}
+}
+
+func (s *Session) currentSegmentDuration() float64 {
+	s.PrepareMediaInfo()
+	s.mediaMu.Lock()
+	defer s.mediaMu.Unlock()
+	if s.segmentDuration > 0 {
+		return s.segmentDuration
+	}
+	return 2
+}
+
+func (s *Session) hlsCodecsTag(audioCodec string) string {
+	s.PrepareMediaInfo()
+	s.mediaMu.Lock()
+	defer s.mediaMu.Unlock()
+	return hlsCodecsTagAtLevel(s.VideoCodec, audioCodec, s.videoLevel, s.videoProfile)
+}
+
+func (s *Session) isHEVC() bool {
+	codec := strings.ToLower(strings.TrimSpace(s.VideoCodec))
+	return codec == "hevc" || codec == "h265"
+}
+
+func (s *Session) usesFMP4() bool {
+	return s.isHEVC()
+}
+
+type sourceProbe struct {
+	level       int
+	profile     string
+	keyframeGap float64
+}
+
+func probeSource(ffprobePath, mediaPath string) sourceProbe {
+	var result sourceProbe
+	probeCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if output, err := exec.CommandContext(probeCtx, ffprobePath,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=profile,level",
+		"-of", "json",
+		mediaPath,
+	).Output(); err == nil {
+		var payload struct {
+			Streams []struct {
+				Profile string `json:"profile"`
+				Level   int    `json:"level"`
+			} `json:"streams"`
+		}
+		if json.Unmarshal(output, &payload) == nil && len(payload.Streams) > 0 {
+			result.profile = payload.Streams[0].Profile
+			result.level = payload.Streams[0].Level
+		}
+	}
+	output, err := exec.CommandContext(probeCtx, ffprobePath,
+		"-v", "error",
+		"-read_intervals", "0%+30",
+		"-select_streams", "v:0",
+		"-skip_frame", "nokey",
+		"-show_entries", "frame=pts_time",
+		"-of", "csv=p=0",
+		mediaPath,
+	).Output()
+	if err != nil {
+		return result
+	}
+	var times []float64
+	for _, line := range strings.Split(string(output), "\n") {
+		value, parseErr := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(line, ",")), 64)
+		if parseErr == nil && value >= 0 {
+			times = append(times, value)
+		}
+	}
+	if len(times) < 2 {
+		return result
+	}
+	sort.Float64s(times)
+	var gaps []float64
+	for index := 1; index < len(times); index++ {
+		if gap := times[index] - times[index-1]; gap > 0.001 {
+			gaps = append(gaps, gap)
+		}
+	}
+	if len(gaps) == 0 {
+		return result
+	}
+	sort.Float64s(gaps)
+	result.keyframeGap = gaps[len(gaps)/2]
+	return result
+}
+
+// seekOffset returns the keyframe timestamp at or just before the requested
+// segment. A rounded N*gap accumulates drift and can land one GOP early.
+func (s *Session) seekOffset(startSeg int) float64 {
+	offset := float64(startSeg) * s.currentSegmentDuration()
+	if startSeg <= 0 || s.Mode != ModeRemux || s.ffprobePath == "" || s.Source.Path == "" {
+		return offset
+	}
+	if keyframe, ok := probeKeyframeNear(s.ffprobePath, s.Source.Path, offset); ok {
+		return keyframe + 0.001
+	}
+	return offset + 0.001
+}
+
+func probeKeyframeNear(ffprobePath, mediaPath string, target float64) (float64, bool) {
+	if target < 0 {
+		return 0, false
+	}
+	start := math.Max(0, target-2)
+	probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(probeCtx, ffprobePath,
+		"-v", "error",
+		"-read_intervals", fmt.Sprintf("%.3f%%+6", start),
+		"-select_streams", "v:0",
+		"-skip_frame", "nokey",
+		"-show_entries", "frame=pts_time",
+		"-of", "csv=p=0",
+		mediaPath,
+	).Output()
+	if err != nil {
+		return 0, false
+	}
+	best := -1.0
+	next := -1.0
+	for _, line := range strings.Split(string(output), "\n") {
+		value, parseErr := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(line, ",")), 64)
+		if parseErr != nil || value < 0 {
+			continue
+		}
+		if value <= target+0.1 && value > best {
+			best = value
+		}
+		if value >= target && (next < 0 || value < next) {
+			next = value
+		}
+	}
+	if best >= 0 {
+		return best, true
+	}
+	if next >= 0 {
+		return next, true
+	}
+	return 0, false
+}
+
 // MediaPlaylist 返回完整 VOD 分片列表（已知时长）或实时生成的 index.m3u8。
 func (s *Session) MediaPlaylist(ctx context.Context) (string, error) {
 	select {
@@ -710,7 +937,7 @@ func (s *Session) MediaPlaylist(ctx context.Context) (string, error) {
 	default:
 	}
 	if s.DurationSeconds > 0 {
-		return buildVODPlaylist(s.DurationSeconds, s.SegmentSeconds), nil
+		return buildVODPlaylist(s.DurationSeconds, s.currentSegmentDuration(), s.usesFMP4()), nil
 	}
 	if err := s.ensureRunningFrom(0); err != nil {
 		return "", err
@@ -732,29 +959,43 @@ func (s *Session) MediaPlaylist(ctx context.Context) (string, error) {
 	return "", ErrTranscodeFailed
 }
 
-func buildVODPlaylist(duration float64, segSec int) string {
-	if segSec <= 0 {
-		segSec = 2
+func buildVODPlaylist(duration, segDur float64, fmp4 bool) string {
+	if segDur <= 0 {
+		segDur = 2
 	}
 	var b strings.Builder
 	b.WriteString("#EXTM3U\n")
-	b.WriteString("#EXT-X-VERSION:3\n")
-	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", segSec)
+	if fmp4 {
+		b.WriteString("#EXT-X-VERSION:7\n")
+	} else {
+		b.WriteString("#EXT-X-VERSION:3\n")
+	}
+	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", int(math.Ceil(segDur)))
 	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
 	b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
-	count := int(math.Ceil(duration / float64(segSec)))
+	if fmp4 {
+		b.WriteString("#EXT-X-MAP:URI=\"init.mp4\"\n")
+	}
+	count := int(math.Ceil(duration / segDur))
 	if count < 1 {
 		count = 1
 	}
+	if count > 1 && duration-float64(count-1)*segDur <= 0.001 {
+		count--
+	}
+	ext := ".ts"
+	if fmp4 {
+		ext = ".m4s"
+	}
 	for i := 0; i < count; i++ {
-		d := float64(segSec)
+		d := segDur
 		if i == count-1 {
-			rem := duration - float64(i*segSec)
-			if rem > 0.05 && rem < d {
+			rem := duration - float64(i)*segDur
+			if rem > 0.001 && rem < d {
 				d = rem
 			}
 		}
-		fmt.Fprintf(&b, "#EXTINF:%.6f,\nseg_%05d.ts\n", d, i)
+		fmt.Fprintf(&b, "#EXTINF:%.6f,\nseg_%05d%s\n", d, i, ext)
 	}
 	b.WriteString("#EXT-X-ENDLIST\n")
 	return b.String()
@@ -769,6 +1010,9 @@ func (s *Session) SegmentFile(ctx context.Context, segName string) (string, erro
 	}
 	m := segmentNameRe.FindStringSubmatch(segName)
 	if m == nil {
+		return "", ErrInvalidSegment
+	}
+	if (m[2] == "m4s") != s.usesFMP4() {
 		return "", ErrInvalidSegment
 	}
 	targetSeg, err := strconv.Atoi(m[1])
@@ -796,6 +1040,45 @@ func (s *Session) SegmentFile(ctx context.Context, segName string) (string, erro
 		return "", err
 	}
 	return s.waitForSegmentLocked(ctx, segPath, targetSeg)
+}
+
+// InitFile returns the fMP4 initialization segment, generating it on demand.
+// The init payload is identical across ffmpeg restarts, so the same file is
+// reused for every seek position.
+func (s *Session) InitFile(ctx context.Context) (string, error) {
+	if !s.usesFMP4() {
+		return "", ErrInvalidSegment
+	}
+	select {
+	case <-s.closing:
+		return "", ErrSessionNotFound
+	default:
+	}
+	initPath := filepath.Join(s.Dir, "init.mp4")
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	if info, err := os.Stat(initPath); err == nil && !info.IsDir() && info.Size() > 8 {
+		return initPath, nil
+	}
+	select {
+	case <-s.closing:
+		return "", ErrSessionNotFound
+	default:
+	}
+	if s.cmd == nil || s.cmdDone == nil {
+		if err := s.startFFmpegLocked(0); err != nil {
+			return "", err
+		}
+	} else {
+		select {
+		case <-s.cmdDone:
+			if err := s.startFFmpegLocked(0); err != nil {
+				return "", err
+			}
+		default:
+		}
+	}
+	return s.waitForFileLocked(ctx, initPath, 0)
 }
 
 func (s *Session) ensureSegmentProducingLocked(targetSeg int) error {
@@ -906,6 +1189,37 @@ func (s *Session) waitForSegmentLocked(ctx context.Context, segPath string, targ
 	}
 }
 
+func (s *Session) waitForFileLocked(ctx context.Context, path string, restartSeg int) (string, error) {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Size() > 8 {
+			return path, nil
+		}
+		if s.cmdDone != nil {
+			select {
+			case <-s.cmdDone:
+				if info, err := os.Stat(path); err == nil && !info.IsDir() && info.Size() > 8 {
+					return path, nil
+				}
+				if err := s.startFFmpegLocked(restartSeg); err != nil {
+					return "", err
+				}
+			default:
+			}
+		}
+		if time.Now().After(deadline) {
+			return "", ErrTranscodeFailed
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-s.closing:
+			return "", ErrSessionNotFound
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 func (s *Session) tryFallbackBackendLocked() bool {
 	if s.Mode != ModeTranscode || s.hwAccelPref != "auto" {
 		return false
@@ -933,7 +1247,8 @@ func (s *Session) tryFallbackBackendLocked() bool {
 
 func (s *Session) buildFFmpegArgs(startSeg int) []string {
 	args := []string{"-v", "error", "-y"}
-	offset := float64(startSeg * s.SegmentSeconds)
+	fmp4 := s.usesFMP4()
+	offset := s.seekOffset(startSeg)
 	if s.Mode == ModeTranscode {
 		switch s.Backend {
 		case "qsv":
@@ -947,12 +1262,15 @@ func (s *Session) buildFFmpegArgs(startSeg int) []string {
 		}
 	}
 	if startSeg > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.3f", offset))
+		args = append(args, "-ss", fmt.Sprintf("%.6f", offset))
 	}
 	args = append(args, "-i", s.Source.Path, "-sn")
 
 	if s.Mode == ModeRemux {
 		args = append(args, "-map", "0:v:0", "-map", audioMapSpec(s.AudioStreamIdx), "-c:v", "copy")
+		if fmp4 && s.isHEVC() {
+			args = append(args, "-tag:v", "hvc1", "-bsf:v", "hevc_mp4toannexb")
+		}
 		if s.AudioCodec == "copy" {
 			args = append(args, "-c:a", "copy")
 		} else {
@@ -968,6 +1286,12 @@ func (s *Session) buildFFmpegArgs(startSeg int) []string {
 		}
 	}
 
+	if fmp4 {
+		// Keep absolute media timestamps so a restarted ffmpeg at any segment
+		// still produces the same init section and a continuous HLS timeline.
+		args = append(args, "-start_at_zero", "-copyts", "-avoid_negative_ts", "disabled",
+			"-max_muxing_queue_size", "2048")
+	}
 	args = append(args,
 		"-f", "hls",
 		"-hls_time", strconv.Itoa(s.SegmentSeconds),
@@ -975,13 +1299,20 @@ func (s *Session) buildFFmpegArgs(startSeg int) []string {
 		"-hls_flags", "temp_file",
 		"-start_number", strconv.Itoa(startSeg),
 	)
-	if startSeg > 0 {
-		args = append(args, "-output_ts_offset", fmt.Sprintf("%.3f", offset))
+	if startSeg > 0 && !fmp4 {
+		args = append(args, "-output_ts_offset", fmt.Sprintf("%.6f", offset))
 	}
-	args = append(args,
-		"-hls_segment_filename", filepath.Join(s.Dir, "seg_%05d.ts"),
-		filepath.Join(s.Dir, "index.m3u8"),
-	)
+	if fmp4 {
+		args = append(args,
+			"-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "init.mp4",
+			"-hls_segment_options", "movflags=+frag_discont",
+			"-hls_segment_filename", filepath.Join(s.Dir, "seg_%05d.m4s"),
+		)
+	} else {
+		args = append(args, "-hls_segment_filename", filepath.Join(s.Dir, "seg_%05d.ts"))
+	}
+	args = append(args, filepath.Join(s.Dir, "index.m3u8"))
 	return args
 }
 
@@ -1211,10 +1542,21 @@ func effectiveOutputSize(w, h, maxW, maxH int) (int, int) {
 }
 
 func hlsCodecsTag(videoCodec, audioCodec string) string {
+	return hlsCodecsTagAtLevel(videoCodec, audioCodec, 0, "")
+}
+
+func hlsCodecsTagAtLevel(videoCodec, audioCodec string, level int, profile string) string {
 	var parts []string
 	switch strings.ToLower(videoCodec) {
 	case "hevc", "h265":
-		parts = append(parts, "hvc1.1.6.L120.90")
+		if level <= 0 {
+			level = 120
+		}
+		profileTag := "1.6"
+		if strings.Contains(strings.ToLower(profile), "10") {
+			profileTag = "2.4"
+		}
+		parts = append(parts, fmt.Sprintf("hvc1.%s.L%d.B0", profileTag, level))
 	case "h264", "copy", "":
 		parts = append(parts, "avc1.640028")
 	}

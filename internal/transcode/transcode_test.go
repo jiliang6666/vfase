@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,7 +235,8 @@ printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg_%05d.ts\n' "$start" > "$las
 	// Verify buildFFmpegArgs for vaapi & qsv.
 	vaapiSess := &Session{Mode: ModeTranscode, Backend: "vaapi", VideoCodec: "hevc", AudioCodec: "aac", MaxWidth: 1920, MaxHeight: 1080, MaxBitrate: 3_000_000, SegmentSeconds: 2, AudioStreamIdx: 1, Dir: dir, Source: mkv}
 	vaapiArgs := strings.Join(vaapiSess.buildFFmpegArgs(2), " ")
-	if !strings.Contains(vaapiArgs, "-vaapi_device") || !strings.Contains(vaapiArgs, "hevc_vaapi") || !strings.Contains(vaapiArgs, "-output_ts_offset") {
+	if !strings.Contains(vaapiArgs, "-vaapi_device") || !strings.Contains(vaapiArgs, "hevc_vaapi") ||
+		!strings.Contains(vaapiArgs, "-hls_segment_type fmp4") || strings.Contains(vaapiArgs, "-output_ts_offset") {
 		t.Fatalf("vaapi args = %s", vaapiArgs)
 	}
 
@@ -313,6 +315,99 @@ printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg_%05d.ts\n' "$start" > "$las
 	if classifyTier(ModeTranscode, model.MediaStream{Width: 3840, Height: 2160}, 0, 0) != "4k" ||
 		classifyTier(ModeTranscode, model.MediaStream{Width: 1920, Height: 1080}, 0, 0) != "1080p" {
 		t.Fatal("classifyTier mismatch")
+	}
+}
+
+func TestHEVCRemuxUsesFMP4PlaylistAndInit(t *testing.T) {
+	dir := t.TempDir()
+	ffprobe := filepath.Join(dir, "ffprobe")
+	script := `#!/bin/sh
+case "$*" in
+  *stream=profile,level*) printf '%s' '{"streams":[{"profile":"Main","level":123}]}' ;;
+  *) printf '0.000000\n4.170833\n8.341667\n12.512500\n' ;;
+esac
+`
+	if err := os.WriteFile(ffprobe, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessionDir := filepath.Join(dir, "session")
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sess := &Session{
+		Mode: ModeRemux, VideoCodec: "hevc", AudioCodec: "copy",
+		SegmentSeconds: 2, AudioStreamIdx: 1, Dir: sessionDir,
+		DurationSeconds: 12.5125, ffprobePath: ffprobe,
+		Source: model.MediaSource{
+			Path: "/media/a.mov",
+			Streams: []model.MediaStream{
+				{Index: 0, Type: "Video", Codec: "hevc", Width: 1920, Height: 1080},
+				{Index: 1, Type: "Audio", Codec: "aac"},
+			},
+		},
+	}
+	sess.PrepareMediaInfo()
+	if got := sess.currentSegmentDuration(); math.Abs(got-4.170833) > 0.0001 {
+		t.Fatalf("segment duration = %v", got)
+	}
+	master := MasterPlaylist("main.m3u8", nil, sess)
+	if !strings.Contains(master, "hvc1.1.6.L123.B0") {
+		t.Fatalf("master codecs = %s", master)
+	}
+	playlist, err := sess.MediaPlaylist(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"#EXT-X-VERSION:7", `#EXT-X-MAP:URI="init.mp4"`,
+		"#EXTINF:4.170833,\nseg_00000.m4s", "seg_00002.m4s",
+	} {
+		if !strings.Contains(playlist, want) {
+			t.Fatalf("playlist missing %q:\n%s", want, playlist)
+		}
+	}
+	args := strings.Join(sess.buildFFmpegArgs(3), " ")
+	for _, want := range []string{
+		"-tag:v hvc1", "-hls_segment_type fmp4",
+		"-copyts", "-avoid_negative_ts disabled",
+		"seg_%05d.m4s", "-start_number 3",
+	} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("ffmpeg args missing %q: %s", want, args)
+		}
+	}
+	if strings.Contains(args, "-output_ts_offset") {
+		t.Fatalf("fMP4 must keep absolute timestamps: %s", args)
+	}
+	if got := sess.seekOffset(3); math.Abs(got-12.5135) > 0.001 {
+		t.Fatalf("seek offset = %v", got)
+	}
+
+	initPath := filepath.Join(sessionDir, "init.mp4")
+	if err := os.WriteFile(initPath, []byte("fake-init-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sess.InitFile(context.Background()); err != nil || got != initPath {
+		t.Fatalf("InitFile = %q, %v", got, err)
+	}
+	segPath := filepath.Join(sessionDir, "seg_00003.m4s")
+	if err := os.WriteFile(segPath, []byte("fake-fragment"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sess.SegmentFile(context.Background(), "seg_00003.m4s"); err != nil || got != segPath {
+		t.Fatalf("m4s SegmentFile = %q, %v", got, err)
+	}
+	if _, err := sess.SegmentFile(context.Background(), "seg_00003.ts"); !errors.Is(err, ErrInvalidSegment) {
+		t.Fatalf("ts segment on fMP4 session err = %v", err)
+	}
+
+	fallback := &Session{Mode: ModeRemux, VideoCodec: "hevc", SegmentSeconds: 2,
+		ffprobePath: filepath.Join(dir, "missing-ffprobe")}
+	if got := fallback.currentSegmentDuration(); got != 2 {
+		t.Fatalf("missing ffprobe duration = %v", got)
+	}
+	if got := fallback.seekOffset(3); got != 6 {
+		t.Fatalf("missing ffprobe seek offset = %v", got)
 	}
 }
 
