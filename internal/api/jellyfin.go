@@ -94,6 +94,8 @@ func (s *Server) registerJellyfinRoutes(mux *http.ServeMux) {
 
 	s.jellyfinRoute(mux, "GET /Items", accessRead, s.handleJellyfinItems)
 	s.jellyfinRoute(mux, "GET /Users/{userId}/Items", accessRead, s.handleJellyfinItems)
+	s.jellyfinRoute(mux, "GET /Items/Latest", accessRead, s.handleJellyfinLatest)
+	s.jellyfinRoute(mux, "GET /Users/{userId}/Items/Latest", accessRead, s.handleJellyfinLatest)
 	s.jellyfinRoute(mux, "GET /Shows/{seriesId}/Seasons", accessRead, s.handleJellyfinSeasons)
 	s.jellyfinRoute(mux, "GET /Shows/{seriesId}/Episodes", accessRead, s.handleJellyfinEpisodes)
 	s.jellyfinRoute(mux, "GET /Items/Filters", accessRead, s.handleJellyfinFilters)

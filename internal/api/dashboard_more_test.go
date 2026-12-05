@@ -118,6 +118,18 @@ func TestSortMoviesAllModes(t *testing.T) {
 	}
 }
 
+func TestSortMoviesAddedUsesDateCreated(t *testing.T) {
+	items := []model.Item{
+		{ID: "old", Name: "Old", DateCreated: "2020-01-01T00:00:00Z", UpdatedAt: 300},
+		{ID: "new", Name: "New", DateCreated: "2021-01-01T00:00:00Z", UpdatedAt: 100},
+		{ID: "fallback", Name: "Fallback", UpdatedAt: 1_600_000_000},
+	}
+	sortMovies(items, nil, "added", "desc")
+	if items[0].ID != "new" || items[1].ID != "fallback" || items[2].ID != "old" {
+		t.Fatalf("added desc = %s, %s, %s", items[0].ID, items[1].ID, items[2].ID)
+	}
+}
+
 func TestDashboardFiltersAndPagination(t *testing.T) {
 	env := newTestEnv(t)
 	items := dashboardItems()

@@ -284,6 +284,22 @@ func TestJellyfinHistoryMatchesAnAlternateVersionPath(t *testing.T) {
 	}
 }
 
+func TestJellyfinHistoryMatchesVersionInSameFolder(t *testing.T) {
+	matcher := newHistoryMatcher([]model.Item{
+		{ID: "snos", Type: model.TypeMovie, Name: "SNOS-316",
+			Path: "/media/japan/木村愛心/SNOS-316/SNOS-316.mp4", RootPath: "/media/japan"},
+		{ID: "snos-alt", Type: model.TypeMovie, Name: "SNOS-316",
+			Path: "/media/japan/木村愛心/SNOS-316/SNOS-316-uncensored.mp4", RootPath: "/media/japan"},
+	})
+	id, ambiguous := matcher.match(historySourceItem{
+		Type: "Movie", Name: "SNOS-316",
+		Path: "/japan/木村愛心/SNOS-316/SNOS-316.mp4",
+	})
+	if id != "snos" || ambiguous {
+		t.Fatalf("match version: id=%q ambiguous=%v", id, ambiguous)
+	}
+}
+
 func TestJellyfinHistoryMatchesRootRelativeDuplicates(t *testing.T) {
 	favorite := &jellyfinUserData{IsFavorite: true}
 	matcher := newHistoryMatcher([]model.Item{

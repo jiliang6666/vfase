@@ -541,6 +541,7 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/Items` | 搜索、筛选、排序、offset 分页、按 ID 取详情 |
+| GET | `/Items/Latest` | 最近新增；按 `DateCreated` 倒序，有用户时默认隐藏已看，剧集按 Series 分组 |
 | GET | `/Items/Filters` | Genres、Tags、Years |
 | GET | `/Shows/{seriesId}/Seasons` | 季列表，支持分页 |
 | GET | `/Shows/{seriesId}/Episodes` | 分集列表，可按 `SeasonId` 或季号 `Season` 筛选 |

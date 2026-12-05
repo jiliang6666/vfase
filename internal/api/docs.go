@@ -142,6 +142,7 @@ func apiDocumentation() []apiRouteDoc {
 		{"GET", "/UserItems/Resume", "Jellyfin", "继续观看", "read", "ParentId、Limit、IncludeItemTypes", "", "Items、TotalRecordCount", "已实现"},
 		{"GET", "/Users/{userId}/Items/Resume", "Jellyfin", "10.8 继续观看", "read", "userId、ParentId、Limit", "", "Items、TotalRecordCount", "已实现"},
 		{"GET", "/Items", "Jellyfin", "条目列表与搜索", "read", "Recursive、IncludeItemTypes、StartIndex、Limit、SortBy、SortOrder、SearchTerm、ParentId、Genres、Tags、StudioIds、Years、MinCommunityRating、IsPlayed、IsFavorite、HasOverview、HasSubtitles、Ids、PersonIds、PersonTypes、Person", "", "Items、TotalRecordCount", "已实现"},
+		{"GET", "/Items/Latest", "Jellyfin", "最近新增", "read", "UserId、ParentId、IncludeItemTypes、IsPlayed、Limit、GroupItems", "", "按 DateCreated 倒序；有用户时默认隐藏已看，剧集按 Series 分组", "已实现"},
 		{"GET", "/Items/Filters", "Jellyfin", "筛选选项", "read", "ParentId、IncludeItemTypes", "", "Genres、Tags、Years", "已实现"},
 		{"GET", "/Shows/{seriesId}/Seasons", "Jellyfin", "剧集季目录", "read", "seriesId、UserId、StartIndex、Limit", "", "Items、TotalRecordCount", "已实现"},
 		{"GET", "/Shows/{seriesId}/Episodes", "Jellyfin", "分集目录", "read", "seriesId、SeasonId、Season、UserId、StartIndex、Limit", "", "Items、TotalRecordCount", "已实现"},

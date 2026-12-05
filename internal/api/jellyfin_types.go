@@ -112,6 +112,7 @@ type jellyfinItem struct {
 	MediaStreams            []jellyfinMediaStream `json:"MediaStreams,omitempty"`
 	MediaSources            []jellyfinMediaSource `json:"MediaSources,omitempty"`
 	CanDelete               bool                  `json:"CanDelete"`
+	ChildCount              int                   `json:"ChildCount,omitempty"`
 }
 
 type jellyfinItemPage struct {
@@ -197,8 +198,8 @@ func (s *Server) jellyfinItem(item model.Item, userID string, userData map[strin
 		RunTimeTicks:    item.RuntimeTicks,
 		OriginalTitle:   item.OriginalTitle,
 		SortName:        item.SortName,
-		DateCreated:     item.DateCreated,
-		DateModified:    item.DateModified,
+		DateCreated:     jellyfinTimestamp(item.DateCreated),
+		DateModified:    jellyfinTimestamp(item.DateModified),
 		Container:       item.Container,
 		ProviderIDs:     cloneStringMap(item.ProviderIDs),
 		Tags:            append([]string(nil), item.Tags...),
@@ -352,6 +353,26 @@ func dateString(unix int64) string {
 		return ""
 	}
 	return time.Unix(unix, 0).UTC().Format(time.RFC3339)
+}
+
+// jellyfinTimestamp 把 NFO sidecar 常见的空格日期规范为 Jellyfin 使用的 RFC3339。
+func jellyfinTimestamp(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.UTC().Format(time.RFC3339)
+		}
+	}
+	return value
 }
 
 func containsFold(values []string, wanted string) bool {

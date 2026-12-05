@@ -621,7 +621,7 @@ func sortMovies(items []model.Item, data map[string]model.UserData, sortBy, orde
 		case "year":
 			cmp = compareInt(left.ProductionYear, right.ProductionYear)
 		case "added":
-			cmp = compareInt64(left.UpdatedAt, right.UpdatedAt)
+			cmp = compareInt64(addedAt(left), addedAt(right))
 		case "progress":
 			cmp = compareInt64(data[left.ID].PlaybackPositionTicks, data[right.ID].PlaybackPositionTicks)
 		case "play_count":
@@ -639,6 +639,23 @@ func sortMovies(items []model.Item, data map[string]model.UserData, sortBy, orde
 		}
 		return cmp < 0
 	})
+}
+
+// addedAt 返回条目的入库时间。date_created 缺失或无法解析时才回退 updated_at。
+func addedAt(item model.Item) int64 {
+	value := strings.TrimSpace(item.DateCreated)
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.Unix()
+		}
+	}
+	return item.UpdatedAt
 }
 
 func compareRating(left, right *float64) int {

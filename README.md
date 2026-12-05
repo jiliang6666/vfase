@@ -160,7 +160,7 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 `sort`（name/added/year）、`order`（asc/desc）、`limit`、`cursor`、`with_total=true`。
 多值参数用逗号分隔。
 
-Jellyfin 兼容接口挂在根路径（如 `/System/Info`、`/Items`、`/Users`、`/Sessions`、
+Jellyfin 兼容接口挂在根路径（如 `/System/Info`、`/Items`、`/Items/Latest`、`/Users`、`/Sessions`、
 `/ScheduledTasks`），接受 `X-Emby-Token`、Bearer 或 `?api_key=`，返回 Jellyfin DTO。
 完整清单和 10.8/10.9+ 双路径见 `docs/API_REFERENCE.md`，也可直接在管理页
 「接口文档」中搜索并复制 curl。
