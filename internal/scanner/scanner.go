@@ -869,10 +869,11 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	}
 
 	var (
-		mu       sync.Mutex
-		outcomes []scanOutcome
-		done     atomic.Int64
-		now      = time.Now().Unix()
+		mu                 sync.Mutex
+		outcomes           []scanOutcome
+		dateCreatedUpdates = make(map[string]string)
+		done               atomic.Int64
+		now                = time.Now().Unix()
 	)
 
 	jobs := make(chan candidate)
@@ -896,10 +897,15 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 			}
 			if exists && existing.Fingerprint == fingerprint && existing.MediaMtimeNS == c.video.mtime &&
 				!s.needsEmittedSidecars(c, existing.SidecarState) {
+				if value := migratedDateCreated(c, existing); value != "" {
+					mu.Lock()
+					dateCreatedUpdates[id] = value
+					mu.Unlock()
+				}
 				processedCandidate()
 				continue
 			}
-			outcome := s.build(ctx, lib, c, fingerprint, exists, existing.UpdatedAt, now)
+			outcome := s.build(ctx, lib, c, fingerprint, exists, existing, now)
 			mu.Lock()
 			outcomes = append(outcomes, outcome)
 			if outcome.warning != nil {
@@ -986,6 +992,10 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	}
 	const scanUpsertBatch = 100
 	progress("index", total, total, ingestPercent)
+	if err := s.store.UpdateDateCreated(ctx, dateCreatedUpdates); err != nil {
+		cleanupSidecarStagings(emitStagings)
+		return Result{}, err
+	}
 	sort.Slice(changed, func(i, j int) bool { return changed[i].ID < changed[j].ID })
 	for start := 0; start < len(changed); start += scanUpsertBatch {
 		if err := ctx.Err(); err != nil {
@@ -1037,11 +1047,11 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 }
 
 // build 解析一个候选条目。指纹未变化时调用方已经跳过，因此这里只处理变更。
-func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerprint string, exists bool, previousUpdatedAt, now int64) scanOutcome {
+func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerprint string, exists bool, previous catalog.ItemState, now int64) scanOutcome {
 	_ = ctx
 	// updated_at 必须严格递增，否则同一秒内的两次修改会被 /changes 漏掉。
-	if exists && now <= previousUpdatedAt {
-		now = previousUpdatedAt + 1
+	if exists && now <= previous.UpdatedAt {
+		now = previous.UpdatedAt + 1
 	}
 	stem := strings.TrimSuffix(filepath.Base(c.video.path), filepath.Ext(c.video.path))
 	metadataStem := stem
@@ -1062,7 +1072,7 @@ func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerpri
 	}
 
 	images := buildImages(c)
-	item := buildItem(lib, c, meta, metadataStem, images, now)
+	item := buildItem(lib, c, meta, metadataStem, images, previous.DateCreated, now)
 	if doc.path != "" {
 		item.NFOPath = normalizePath(doc.path)
 	}
@@ -1190,7 +1200,7 @@ func pickSidecar(docs []dirEntry, stem, format string) (dirEntry, bool) {
 // buildItem 把扫描候选、sidecar 元数据与图片合并成领域条目。
 //
 // 元数据缺省时仍保留文件名派生的标题；provider_ids 同名时 JSON 字段优先。
-func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, images []model.Image, now int64) model.Item {
+func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, images []model.Image, previousCreated string, now int64) model.Item {
 	name := displayName(stem)
 	item := model.Item{
 		ID:        c.itemID(),
@@ -1206,8 +1216,14 @@ func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, im
 		Images:    images,
 		Sources:   []model.MediaSource{buildMediaSource(c.itemID(), c.video)},
 	}
-	item.DateCreated = time.Unix(0, c.video.mtime).UTC().Format(time.RFC3339)
-	item.DateModified = item.DateCreated
+	item.DateCreated = itemTime(c.video.created)
+	if item.DateCreated == "" {
+		item.DateCreated = previousCreated
+	}
+	if item.DateCreated == "" {
+		item.DateCreated = time.Unix(now, 0).UTC().Format(time.RFC3339)
+	}
+	item.DateModified = itemTime(c.video.mtime)
 	if c.tv.seriesPath != "" {
 		item.SeriesID, item.SeasonID = c.tv.seriesID, c.tv.seasonID
 		item.SeasonNumber, item.EpisodeNumber = c.tv.seasonNumber, c.tv.episodeNumber
@@ -1216,9 +1232,6 @@ func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, im
 		if c.tv.containerType != "" {
 			item.Type = c.tv.containerType
 			item.Sources, item.Container, item.SizeBytes = nil, "", 0
-			if c.video.mtime == 0 {
-				item.DateCreated, item.DateModified = "", ""
-			}
 			switch item.Type {
 			case model.TypeSeries:
 				item.Name = item.Series
@@ -1283,6 +1296,28 @@ func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, im
 		item.Sources[0].Name = item.Name
 	}
 	return item
+}
+
+func itemTime(nanoseconds int64) string {
+	if nanoseconds <= 0 {
+		return ""
+	}
+	return time.Unix(0, nanoseconds).UTC().Format(time.RFC3339)
+}
+
+// migratedDateCreated 识别旧版把文件修改时间写进 date_created 的条目。
+func migratedDateCreated(c candidate, existing catalog.ItemState) string {
+	if c.video.created <= 0 {
+		return ""
+	}
+	created := itemTime(c.video.created)
+	if created == "" || created == existing.DateCreated {
+		return ""
+	}
+	if existing.DateCreated != itemTime(c.video.mtime) {
+		return ""
+	}
+	return created
 }
 
 // appendPeople 把 sidecar 人物引用转换为带稳定人员 ID 的条目关联。

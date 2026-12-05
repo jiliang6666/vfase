@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -155,6 +156,9 @@ func tvContainer(walk *walkResult, root, folder, identity string, tv tvEpisode) 
 	c := candidate{
 		root: root, folder: folder, identity: identity, tv: tv,
 		video: dirEntry{path: folder}, incomplete: walk.hasIncompleteWithin(folder),
+	}
+	if info, err := os.Stat(folder); err == nil {
+		c.video.created = fileCreatedAt(folder, info)
 	}
 	if tv.document.path != "" {
 		c.docs = []dirEntry{tv.document}

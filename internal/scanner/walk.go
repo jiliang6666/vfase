@@ -50,9 +50,10 @@ var folderImageNames = []struct {
 
 // dirEntry 是遍历过程中的一个文件。
 type dirEntry struct {
-	path  string
-	size  int64
-	mtime int64 // unix 纳秒
+	path    string
+	size    int64
+	mtime   int64 // unix 纳秒
+	created int64 // 文件创建时间，unix 纳秒；文件系统不支持时为 0
 }
 
 // walkResult 是一棵目录树的扫描素材，全部以目录为键。
@@ -199,7 +200,10 @@ func (r *walkResult) mergeFrom(other *walkResult) {
 
 func (r *walkResult) addFile(folder, path, name string, info fs.FileInfo) {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), "."))
-	record := dirEntry{path: path, size: info.Size(), mtime: info.ModTime().UnixNano()}
+	record := dirEntry{
+		path: path, size: info.Size(), mtime: info.ModTime().UnixNano(),
+		created: fileCreatedAt(path, info),
+	}
 	switch {
 	case videoExtensions[ext]:
 		r.media[folder] = append(r.media[folder], record)

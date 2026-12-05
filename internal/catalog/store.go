@@ -211,6 +211,7 @@ type ItemState struct {
 	Fingerprint   string
 	MediaMtimeNS  int64
 	UpdatedAt     int64
+	DateCreated   string
 	Path          string
 	NFOPath       string
 	SidecarState  string
@@ -223,7 +224,8 @@ type ItemState struct {
 // LibraryState 返回某个库内所有条目的指纹与更新时间。
 func (s *Store) LibraryState(ctx context.Context, libraryID string) (map[string]ItemState, error) {
 	rows, err := s.reader().QueryContext(ctx,
-		`SELECT id, fingerprint, media_mtime_ns, updated_at, path, COALESCE(nfo_path, ''), COALESCE(sidecar_state, ''),
+		`SELECT id, fingerprint, media_mtime_ns, updated_at, COALESCE(date_created, ''),
+		        path, COALESCE(nfo_path, ''), COALESCE(sidecar_state, ''),
 		        series_id, season_number, episode_number, type
 		 FROM items WHERE library_id = ?`, libraryID)
 	if err != nil {
@@ -234,7 +236,8 @@ func (s *Store) LibraryState(ctx context.Context, libraryID string) (map[string]
 	for rows.Next() {
 		var id string
 		var item ItemState
-		if err := rows.Scan(&id, &item.Fingerprint, &item.MediaMtimeNS, &item.UpdatedAt, &item.Path, &item.NFOPath, &item.SidecarState,
+		if err := rows.Scan(&id, &item.Fingerprint, &item.MediaMtimeNS, &item.UpdatedAt, &item.DateCreated,
+			&item.Path, &item.NFOPath, &item.SidecarState,
 			&item.SeriesID, &item.SeasonNumber, &item.EpisodeNumber, &item.Type); err != nil {
 			return nil, fmt.Errorf("scan library state: %w", err)
 		}
@@ -268,6 +271,30 @@ func (s *Store) UpdateSidecarStates(ctx context.Context, states map[string]strin
 		return fmt.Errorf("commit sidecar state update: %w", err)
 	}
 	return nil
+}
+
+// UpdateDateCreated 修正已有条目的文件创建时间，不改变内容修订号。
+// 用于从旧版把文件修改时间误写为创建时间的数据。
+func (s *Store) UpdateDateCreated(ctx context.Context, values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin date created update: %w", err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `UPDATE items SET date_created = ? WHERE id = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare date created update: %w", err)
+	}
+	defer stmt.Close()
+	for id, value := range values {
+		if _, err := stmt.ExecContext(ctx, value, id); err != nil {
+			return fmt.Errorf("update date created for %s: %w", id, err)
+		}
+	}
+	return tx.Commit()
 }
 
 var itemChildTables = []string{
