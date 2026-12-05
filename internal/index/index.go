@@ -372,8 +372,7 @@ func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []
 				return nil, err
 			}
 		}
-		if value, ok := ix.features[item.ID]; ok &&
-			value.Valid() && value.Fingerprint == item.Fingerprint {
+		if value, ok := ix.features[item.ID]; ok && value.Matches(item) {
 			ix.stats.Analyzed++
 		}
 	}

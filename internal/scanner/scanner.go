@@ -215,7 +215,16 @@ func (s *Scanner) needsEmittedSidecars(c candidate, cachedState string) bool {
 		return false
 	}
 	item := model.Item{Path: c.video.path, Folder: c.folder}
-	primaryFormat := sidecar.DetectFormat(s.sidecarPath(item))
+	if c.tv.seriesPath != "" {
+		item.Type, item.SeasonNumber, item.NFOPath = c.tv.containerType, c.tv.seasonNumber, c.tv.document.path
+		if item.Type == "" {
+			item.Type = model.TypeEpisode
+		}
+		if item.NFOPath == "" {
+			return false
+		}
+	}
+	primaryFormat := sidecar.DetectFormat(s.sidecarWritePath(item))
 	var cached map[string]sidecarFileState
 	if cachedState != "" {
 		_ = json.Unmarshal([]byte(cachedState), &cached)
@@ -338,6 +347,7 @@ func (s *Scanner) sidecarTargetsFor(item model.Item, meta *sidecar.Metadata, inc
 		return nil, err
 	}
 	merged := mergeSidecarMetadata(existing, meta)
+	applyTVMetadata(merged, item)
 
 	formats := make([]string, 0, 1+len(s.emit))
 	seenFormats := make(map[string]struct{}, 1+len(s.emit))
@@ -423,6 +433,10 @@ func encodeSidecar(format string, meta *sidecar.Metadata) ([]byte, error) {
 
 func (s *Scanner) sidecarPathForFormat(item model.Item, format string) string {
 	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
+	tvStem := tvSidecarStem(item)
+	if tvStem != "" {
+		stem = tvStem
+	}
 	entries, _ := os.ReadDir(item.Folder)
 	fallback := ""
 	for _, entry := range entries {
@@ -433,12 +447,15 @@ func (s *Scanner) sidecarPathForFormat(item model.Item, format string) string {
 		if strings.EqualFold(base, stem) {
 			return filepath.Join(item.Folder, entry.Name())
 		}
-		if fallback == "" && strings.EqualFold(base, "movie") {
+		if tvStem == "" && fallback == "" && strings.EqualFold(base, "movie") {
 			fallback = filepath.Join(item.Folder, entry.Name())
 		}
 	}
 	if fallback != "" {
 		return fallback
+	}
+	if tvStem != "" {
+		return filepath.Join(item.Folder, stem+"."+format)
 	}
 	return filepath.Join(item.Folder, "movie."+format)
 }
@@ -700,6 +717,15 @@ func (s *Scanner) sidecarWritePath(item model.Item) string {
 }
 
 func (s *Scanner) sidecarPath(item model.Item) string {
+	if tvSidecarStem(item) != "" {
+		for _, format := range []string{s.primary, sidecar.SourceNFO, sidecar.SourceJSON} {
+			path := s.sidecarPathForFormat(item, format)
+			if _, err := os.Stat(path); err == nil || !errors.Is(err, os.ErrNotExist) {
+				return path
+			}
+		}
+		return s.sidecarPathForFormat(item, s.primary)
+	}
 	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
 	entries, _ := os.ReadDir(item.Folder)
 	for _, format := range []string{s.primary, "nfo", "json"} {
@@ -730,10 +756,14 @@ type candidate struct {
 	root        string
 	folder      string
 	video       dirEntry
+	identity    string
+	versions    []dirEntry
+	versionBase string
 	docs        []dirEntry
 	images      []dirEntry
 	extrafanart []dirEntry
 	subtitles   []dirEntry
+	tv          tvEpisode
 	incomplete  bool
 }
 
@@ -771,6 +801,15 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	if err != nil {
 		return Result{}, err
 	}
+	movedItems := make(map[string]string)
+	for id, item := range state {
+		if item.Path == "" || itemID(item.Path) == id {
+			continue
+		}
+		if previous := movedItems[item.Path]; previous == "" || id < previous {
+			movedItems[item.Path] = id
+		}
+	}
 
 	var candidates []candidate
 	incompleteDirs := make(map[string]struct{})
@@ -788,12 +827,16 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 		if err != nil {
 			return Result{}, fmt.Errorf("walk %s: %w", root, err)
 		}
+		tvEpisodes, tvContainers := discoverTV(root, result, lib, s.primary, state)
+		candidates = append(candidates, tvContainers...)
 		for folder, videos := range result.media {
 			for _, video := range videos {
 				candidates = append(candidates, candidate{
 					root:        root,
 					folder:      folder,
 					video:       video,
+					identity:    movedItems[normalizePath(video.path)],
+					tv:          tvEpisodes[video.path],
 					docs:        result.documents[folder],
 					images:      result.images[folder],
 					extrafanart: result.images[filepath.Join(folder, "extrafanart")],
@@ -809,14 +852,20 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 		progress("discover", 0, 0, discoverPercent*(rootIndex+1)/len(lib.Roots))
 	}
 	// 固定顺序让增量结果可复现，也便于测试。
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].video.path < candidates[j].video.path })
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].video.path == candidates[j].video.path {
+			return candidates[i].itemID() < candidates[j].itemID()
+		}
+		return candidates[i].video.path < candidates[j].video.path
+	})
+	candidates = groupMediaVersions(candidates, state)
 
 	total := len(candidates)
 	progress("ingest", 0, total, discoverPercent)
 
 	seen := make(map[string]struct{}, total)
 	for _, c := range candidates {
-		seen[itemID(c.video.path)] = struct{}{}
+		seen[c.itemID()] = struct{}{}
 	}
 
 	var (
@@ -838,14 +887,15 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 			if ctx.Err() != nil {
 				return
 			}
-			id := itemID(c.video.path)
+			id := c.itemID()
 			existing, exists := state[id]
 			fingerprint := s.fingerprint(c, existing.NFOPath)
 			if c.incomplete && exists {
 				processedCandidate()
 				continue
 			}
-			if exists && existing.Fingerprint == fingerprint && !s.needsEmittedSidecars(c, existing.SidecarState) {
+			if exists && existing.Fingerprint == fingerprint && existing.MediaMtimeNS == c.video.mtime &&
+				!s.needsEmittedSidecars(c, existing.SidecarState) {
 				processedCandidate()
 				continue
 			}
@@ -921,7 +971,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	var stale []string
 	for id, existing := range state {
 		if _, ok := seen[id]; !ok {
-			if pathInAny(existing.Path, incompleteDirs) {
+			if pathInAny(existing.Path, incompleteDirs) || tvContainerMayBeIncomplete(existing, incompleteDirs) {
 				continue
 			}
 			stale = append(stale, id)
@@ -994,7 +1044,14 @@ func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerpri
 		now = previousUpdatedAt + 1
 	}
 	stem := strings.TrimSuffix(filepath.Base(c.video.path), filepath.Ext(c.video.path))
-	meta, doc, sidecarErr := readMetadata(c, stem, s.primary)
+	metadataStem := stem
+	if c.versionBase != "" {
+		metadataStem = c.versionBase
+	}
+	meta, doc, sidecarErr := readMetadata(c, metadataStem, s.primary)
+	if doc.path == "" && metadataStem != stem {
+		meta, doc, sidecarErr = readMetadata(c, stem, s.primary)
+	}
 	var warning *Warning
 	if sidecarErr != nil {
 		warning = &Warning{Path: c.video.path, Reason: sidecarErr.Error()}
@@ -1005,12 +1062,29 @@ func (s *Scanner) build(ctx context.Context, lib Library, c candidate, fingerpri
 	}
 
 	images := buildImages(c)
-	item := buildItem(lib, c, meta, stem, images, now)
+	item := buildItem(lib, c, meta, metadataStem, images, now)
 	if doc.path != "" {
 		item.NFOPath = normalizePath(doc.path)
 	}
 	s.populateStreams(ctx, &item, c, stem)
+	if c.versionBase != "" {
+		if label, ok := versionLabel(c.versionBase, stem); ok && label != "" {
+			item.Sources[0].Name = label
+		}
+	}
+	for _, version := range c.versions {
+		source := buildMediaSource(item.ID, version)
+		versionStem := strings.TrimSuffix(filepath.Base(version.path), filepath.Ext(version.path))
+		if c.versionBase != "" {
+			if label, ok := versionLabel(c.versionBase, versionStem); ok && label != "" {
+				source.Name = label
+			}
+		}
+		s.populateSourceStreams(ctx, &source, c, versionStem)
+		item.Sources = append(item.Sources, source)
+	}
 	item.Fingerprint = fingerprint
+	item.MediaMtimeNS = c.video.mtime
 	return scanOutcome{item: item, meta: meta, changed: true, added: !exists, warning: warning}
 }
 
@@ -1018,33 +1092,42 @@ func (s *Scanner) populateStreams(ctx context.Context, item *model.Item, c candi
 	if len(item.Sources) == 0 {
 		return
 	}
+	s.populateSourceStreams(ctx, &item.Sources[0], c, stem)
+	if item.RuntimeTicks == 0 {
+		item.RuntimeTicks = item.Sources[0].RuntimeTicks
+	}
+}
+
+func (s *Scanner) populateSourceStreams(ctx context.Context, source *model.MediaSource, c candidate, stem string) {
 	nextIndex := 0
 	if s.ffprobe != "" {
-		if probed, err := ProbeMedia(ctx, s.ffprobe, item.Path); err == nil {
-			if item.RuntimeTicks == 0 && probed.RuntimeTicks > 0 {
-				item.RuntimeTicks = probed.RuntimeTicks
-			}
-			item.Sources[0].Bitrate = probed.Bitrate
+		if probed, err := ProbeMedia(ctx, s.ffprobe, source.Path); err == nil {
+			source.RuntimeTicks = probed.RuntimeTicks
+			source.Bitrate = probed.Bitrate
 			for _, stream := range probed.Streams {
-				stream.ItemID = item.ID
-				stream.SourceID = item.Sources[0].ID
-				item.Sources[0].Streams = append(item.Sources[0].Streams, stream)
+				stream.ItemID = source.ItemID
+				stream.SourceID = source.ID
+				source.Streams = append(source.Streams, stream)
 				if stream.Index >= nextIndex {
 					nextIndex = stream.Index + 1
 				}
 			}
 		}
 	}
-	extSubs := DiscoverExternalSubtitles(stem, c.subtitles, nextIndex)
+	extSubs := DiscoverExternalSubtitles(stem, versionSubtitles(c, stem), nextIndex)
 	for _, sub := range extSubs {
-		sub.ItemID = item.ID
-		sub.SourceID = item.Sources[0].ID
-		item.Sources[0].Streams = append(item.Sources[0].Streams, sub)
+		sub.ItemID = source.ItemID
+		sub.SourceID = source.ID
+		source.Streams = append(source.Streams, sub)
 	}
 }
 
 // readMetadata 按权威格式读取 sidecar，权威格式缺失时回退到另一种格式。
 func readMetadata(c candidate, stem, primary string) (*sidecar.Metadata, dirEntry, error) {
+	if c.tv.seriesPath != "" {
+		meta, err := readTVDocument(c.tv.document)
+		return meta, c.tv.document, err
+	}
 	try := func(format string) (*sidecar.Metadata, dirEntry, bool, error) {
 		doc, ok := pickSidecar(c.docs, stem, format)
 		if !ok {
@@ -1110,7 +1193,7 @@ func pickSidecar(docs []dirEntry, stem, format string) (dirEntry, bool) {
 func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, images []model.Image, now int64) model.Item {
 	name := displayName(stem)
 	item := model.Item{
-		ID:        itemID(c.video.path),
+		ID:        c.itemID(),
 		LibraryID: lib.ID,
 		RootPath:  c.root,
 		Type:      model.TypeMovie,
@@ -1121,22 +1204,37 @@ func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, im
 		SizeBytes: c.video.size,
 		UpdatedAt: now,
 		Images:    images,
-		Sources: []model.MediaSource{{
-			ID:        sourceID(c.video.path),
-			ItemID:    itemID(c.video.path),
-			Name:      name,
-			Container: strings.ToLower(strings.TrimPrefix(filepath.Ext(c.video.path), ".")),
-			Size:      c.video.size,
-			Path:      normalizePath(c.video.path),
-		}},
+		Sources:   []model.MediaSource{buildMediaSource(c.itemID(), c.video)},
 	}
 	item.DateCreated = time.Unix(0, c.video.mtime).UTC().Format(time.RFC3339)
 	item.DateModified = item.DateCreated
+	if c.tv.seriesPath != "" {
+		item.SeriesID, item.SeasonID = c.tv.seriesID, c.tv.seasonID
+		item.SeasonNumber, item.EpisodeNumber = c.tv.seasonNumber, c.tv.episodeNumber
+		item.Series = c.tv.seriesName
+		item.Type = model.TypeEpisode
+		if c.tv.containerType != "" {
+			item.Type = c.tv.containerType
+			item.Sources, item.Container, item.SizeBytes = nil, "", 0
+			if c.video.mtime == 0 {
+				item.DateCreated, item.DateModified = "", ""
+			}
+			switch item.Type {
+			case model.TypeSeries:
+				item.Name = item.Series
+			case model.TypeSeason:
+				item.Name = fmt.Sprintf("Season %d", *item.SeasonNumber)
+				if *item.SeasonNumber == 0 {
+					item.Name = "Specials"
+				}
+			}
+		}
+	}
 
 	if meta != nil {
+		applyTVMetadata(meta, item)
 		if title := strings.TrimSpace(meta.Title); title != "" {
 			item.Name = title
-			item.Sources[0].Name = title
 		}
 		item.OriginalTitle = strings.TrimSpace(meta.OriginalTitle)
 		item.SortName = strings.TrimSpace(meta.SortTitle)
@@ -1181,6 +1279,9 @@ func buildItem(lib Library, c candidate, meta *sidecar.Metadata, stem string, im
 	if item.SortName == "" {
 		item.SortName = item.Name
 	}
+	if len(item.Sources) != 0 {
+		item.Sources[0].Name = item.Name
+	}
 	return item
 }
 
@@ -1205,8 +1306,16 @@ func appendPeople(dst []model.ItemPerson, refs []sidecar.PersonRef, roleType str
 // buildImages 把目录图片转换为带 ETag 的图片记录。
 func buildImages(c candidate) []model.Image {
 	var out []model.Image
+	folderImages := c.images
+	if c.tv.seriesPath != "" {
+		out = tvImages(c)
+		folderImages = nil
+		if c.tv.containerType == "" {
+			return out
+		}
+	}
 	indexByType := map[string]int{}
-	for _, entry := range c.images {
+	for _, entry := range folderImages {
 		base := strings.ToLower(strings.TrimSuffix(filepath.Base(entry.path), filepath.Ext(entry.path)))
 		kind := folderImageKind(base)
 		if kind == "" {
@@ -1268,6 +1377,9 @@ func fingerprint(c candidate) string {
 }
 
 func (s *Scanner) fingerprint(c candidate, nfoPath string) string {
+	if c.tv.seriesPath != "" {
+		return fingerprintWithDocs(c, nil)
+	}
 	docs := c.docs
 	if len(docs) > 0 {
 		selected := normalizePath(s.sidecarWritePath(model.Item{
@@ -1285,8 +1397,9 @@ func (s *Scanner) fingerprint(c candidate, nfoPath string) string {
 }
 
 func fingerprintWithDocs(c candidate, docs []dirEntry) string {
-	entries := make([]dirEntry, 0, 1+len(docs)+len(c.images)+len(c.extrafanart)+len(c.subtitles))
+	entries := make([]dirEntry, 0, 1+len(c.versions)+len(docs)+len(c.images)+len(c.extrafanart)+len(c.subtitles))
 	entries = append(entries, c.video)
+	entries = append(entries, c.versions...)
 	entries = append(entries, docs...)
 	entries = append(entries, c.images...)
 	entries = append(entries, c.extrafanart...)
@@ -1294,6 +1407,9 @@ func fingerprintWithDocs(c candidate, docs []dirEntry) string {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 
 	hash := sha1.New()
+	if tv := c.tv.fingerprint(); tv != "" {
+		fmt.Fprintln(hash, tv)
+	}
 	for _, entry := range entries {
 		fmt.Fprintf(hash, "%s|%d|%d\n", normalizePath(entry.path), entry.size, entry.mtime)
 	}

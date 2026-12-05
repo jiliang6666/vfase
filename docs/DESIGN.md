@@ -682,9 +682,9 @@ CREATE INDEX idx_series_links_series ON series_links(series_id);
   └─ images / people / genres …（共用）
 ```
 
-**多版本的判定**：同一目录下的多个媒体文件，
-或同一 NFO 目录下的多个媒体文件。
-NFO 只有一个（`movie.nfo`）→ 天然是一点多源。
+**多版本的判定**：影片文件使用与父目录相同的名称，可追加以横杠、点、下划线或方括号分隔的版本标签。
+同目录中被识别为同一剧集、同一季、同一集的分集也可共享条目。明确命名为 CD、Part 等连续片段的文件保留独立条目。
+归并后的每个媒体源保留自己的时长、音视频轨和外挂字幕。
 
 **对外接口**：条目详情返回 `media_sources[]`；
 播放协商指定用哪个源（`media_source_id`）；

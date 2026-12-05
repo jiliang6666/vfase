@@ -42,6 +42,9 @@
 | POST | `/api/v1/scan` | 全库、单库、`library_id` 别名、空库 | 只读 Key `1103`、库不存在 `1700`、非法 JSON `1003`、错误 Content-Type `1004`、超限 `1005` |
 | GET | `/api/v1/scan/{taskId}` | 运行中、成功、失败 | 任务不存在 `1300` |
 | POST | `/api/v1/scan`（根目录不可访问） | 任务失败 `1303`，已有条目不被删除 | 恢复后重扫正常 |
+| POST / GET | `/api/v1/plans` 与 `/api/v1/plans/{id}` | 临时库预览、保留源文件、查询已持久化计划 | 读写密钥 `1103`、未知计划 `1400` |
+| POST | `/api/v1/plans/{id}/apply` | 应用计划、重复调用 `1415` | 冲突和未确认步骤跳过 |
+| GET | `/api/v1/operations` | 按计划读取操作审计 | 无管理员权限 |
 
 ## 条目 / 人物 / 聚合
 
@@ -116,10 +119,9 @@
 ## 已知缺口（尚未实现或未覆盖）
 
 - 独立媒体库资源的 `POST/PATCH /api/v1/libraries` 与根目录增删。
-- 文件维护：`/api/v1/plans`、`/operations`。
-- HLS 转码与硬件转码；当前兼容层只提供直放、明确不返回伪造的 `TranscodingUrl`。
+- 特定 NAS 的硬件转码能力需要部署环境验收。
 - 图片拉取已支持 `maxWidth`/`maxHeight` 缩放；人物图片仍只返回原图。
-- SSE 事件里的 `plan.*` 与 `item.changed`（当前只发布扫描事件）。
+- SSE 事件里的 `item.changed`。
 
 ## Jellyfin 兼容层
 
@@ -128,9 +130,12 @@
 - `X-Emby-Token` / `?api_key=`、`/Users/AuthenticateByName`、`/Users/Me`
 - `System/Info`、`System/Configuration`、`Users`、`UserViews`、10.8 Views、`Library/MediaFolders`
 - `Items` 搜索/筛选/排序/UserId、详情、10.8 用户详情、Similar、Ancestors、Filters
+- 剧集发现、两季浏览、同集多个版本合并与无效季 ID
+- 创建和登录本地用户、读写密钥使用导入账号，以及拒绝跨账号会话写入
 - `Persons`、`Persons/{name}`、`Studios`、条目图片与人物图片错误分支
 - `UserData` 读取/写入、收藏/取消、已看/取消、Resume、播放次数幂等
 - `PlaybackInfo`、`Videos/{id}/stream` Range 206、`Sessions/Playing`、Progress、Ping、Stopped、Sessions
+- 影片多版本播放协商、选择指定版本读取视频、未知版本返回 404
 - `ScheduledTasks` 列表/状态/运行/完成、`Videos/ActiveEncodings`
 - `POST /Items/{id}` 元数据写回并核验 NFO、Base64 图片上传、`DELETE /Items/{id}` 真实删除临时媒体
 

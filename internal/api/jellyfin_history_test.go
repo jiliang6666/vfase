@@ -270,6 +270,20 @@ func TestJellyfinHistoryMatching(t *testing.T) {
 	}
 }
 
+func TestJellyfinHistoryMatchesAnAlternateVersionPath(t *testing.T) {
+	matcher := newHistoryMatcher([]model.Item{
+		{ID: "shared", Type: model.TypeMovie, Path: "/movies/Example/Example.mkv", Sources: []model.MediaSource{
+			{Path: "/movies/Example/Example.mkv"},
+			{Path: "/movies/Example/Example - 2160p.mkv"},
+		}},
+	})
+	for _, path := range []string{"/movies/Example/Example.mkv", "/movies/Example/Example - 2160p.mkv"} {
+		if id, ambiguous := matcher.match(historySourceItem{Type: model.TypeMovie, Path: path}); id != "shared" || ambiguous {
+			t.Fatalf("match %s: id=%q ambiguous=%v", path, id, ambiguous)
+		}
+	}
+}
+
 func TestJellyfinHistoryMatchesRootRelativeDuplicates(t *testing.T) {
 	favorite := &jellyfinUserData{IsFavorite: true}
 	matcher := newHistoryMatcher([]model.Item{

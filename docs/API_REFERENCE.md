@@ -48,6 +48,10 @@
 | `DELETE /api/v1/library-settings/{id}` | write 或 admin Bearer | 删除媒体库及其派生索引 |
 | `POST /api/v1/scan` | write 或 admin | 启动异步扫描 |
 | `GET /api/v1/scan/{taskId}` | read | 扫描任务状态 |
+| `POST /api/v1/plans` | admin Bearer | 预览文件维护并保存计划 |
+| `GET /api/v1/plans/{id}` | admin Bearer | 计划、冲突与步骤状态 |
+| `POST /api/v1/plans/{id}/apply` | admin Bearer | 确认执行，重试返回已有结果 |
+| `GET /api/v1/operations` | admin Bearer | 操作审计，可按 `plan_id` 筛选 |
 | `GET /api/v1/items` | read | 条目筛选、排序和游标分页 |
 | `GET /api/v1/items/{id}` | read | 条目详情 |
 | `GET /api/v1/items/{id}/related` | read | 条目关联人物和相似内容 |
@@ -327,7 +331,9 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 `GET /api/v1/analysis/status` 返回 `enabled` 和 `feature_version`；启用时还包含 `queued`、`pending`、`total`、`ok`、`failed`、`last_analyzed_at`。
 
-`POST /api/v1/analysis/backfill` 为缺失、指纹变化或特征版本过期的条目持久化分析任务，返回 `data.queued`，其值是本次成功写入持久化任务表的条目数，不是瞬时内存队列长度。空库返回 `0`；入队后由后台 worker 异步处理，HTTP 成功不表示 ffmpeg 提取已完成。该端点接受读写或管理员 Bearer。
+`POST /api/v1/analysis/backfill` 为缺失、媒体变化或特征版本过期的条目持久化分析任务，返回 `data.queued`，其值是本次成功写入持久化任务表的条目数。现有有效特征会保留，已排队的同指纹条目沿用原任务。后台 worker 或命令行正在分析时跳过本次补跑，返回 `{"queued":0,"skipped":"analysis_running"}`。入队后的 ffmpeg 提取在后台异步执行。该端点接受读写或管理员 Bearer。
+
+“是否已分析”取决于主视频路径、大小、文件修改时间和特征版本。更新 sidecar、图片或字幕后仍可沿用已有特征。索引加载或补跑时，如果旧特征仍有效，且能确认当前媒体文件大小与目录记录一致、修改时间早于上次分析，就会保留该特征的提取结果和分析时间。
 
 ## 访问令牌
 
@@ -476,7 +482,7 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 
 ### 定时任务状态与手动触发
 
-`GET /api/v1/schedules` 接受 read 或更高权限，返回 `scan`、`analysis` 的配置、`status` 和最近 20 条持久化执行记录。`status` 包含 `running`、`last_state`、`last_result`、`last_run_at`、`next_run_at` 及本地时间。扫描任务在扫描真正结束后才写入 `succeeded` 或 `failed`；分析任务成功入队后先写 `queued`，表示等待后台 worker，不表示 ffmpeg 已完成。
+`GET /api/v1/schedules` 接受 read 或更高权限，返回 `scan`、`analysis` 的配置、`status` 和最近 20 条持久化执行记录。`status` 包含 `running`、`last_state`、`last_result`、`last_run_at`、`next_run_at` 及本地时间。扫描任务在扫描真正结束后才写入 `succeeded` 或 `failed`。分析任务入队后写入 `queued`，表示等待后台 worker。正在分析时触发的补跑记为 `skipped`。
 
 `POST /api/v1/schedules/{name}/run` 只接受管理员 Bearer，`name` 为 `scan` 或 `analysis`。同一任务正在运行时返回 409 / `1202`；未知任务返回 404 / `1200`。手动执行与定时执行写入相同历史表，`trigger` 为 `manual` 或 `schedule`。
 
@@ -499,6 +505,13 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 
 选择 `favorites` 时还会通过 Jellyfin `Persons` 接口分页拉取该用户收藏的演员，按规范化姓名匹配 vfast 演员并写入同一份用户数据（影片与演员收藏都计入 `favorites`）。成功返回 `users`、`matched`、`written`、`unchanged`、`preserved`、`unmatched`、`ambiguous`，以及演员收藏的 `people_matched`、`people_unmatched`、`people_ambiguous`。同一条目若同时写入和保留不同字段，会同时计入 `written` 和 `preserved`。源数据读取完整后才写入。正在同步或同步期间索引已更新返回 409 / `1202`，源认证、网络或数据错误返回 502 / `1810`。导入的用户可用 vfast 管理员凭据通过 `/Users` 查询，并用返回的用户 ID 查询其播放数据。同步范围是用户及每条媒体、演员的状态快照。
 
+## 文件维护
+
+创建计划时传入 `library` 和 `steps`。步骤支持按条目 `rename`、跨库或库内 `move`、
+按清理类别 `cleanup`，以及用相对路径 `mkdir`。字段和示例见 [功能清单](REQUIREMENTS.md#52-文件维护计划与执行)。
+预览保存步骤、冲突和受影响字节数。执行前重新校验源、目标和当前媒体库策略，结果写入操作审计。
+重复提交已结束的计划返回 HTTP 200 和 `code: 1415`，步骤状态保留原执行结果。
+
 ## Jellyfin 兼容接口
 
 兼容接口挂在根路径，不使用原生 `{code,data,message}` 信封，直接返回 Jellyfin DTO。
@@ -512,8 +525,9 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 |---|---|---|
 | GET | `/System/Info` | 服务器名称、版本、库与条目数量 |
 | GET | `/System/Configuration` | 10.8 续播阈值：5% / 90% / 300 秒 |
-| GET | `/Users` | 启用的兼容用户列表，管理员还可读取导入的 Jellyfin 用户档案 |
+| GET | `/Users` | 读写或管理员密钥可列出本地与导入用户。用户 Token 仅返回当前用户 |
 | GET | `/Users/Me` | 用户 Token 对应的用户 |
+| POST | `/Users/New` | 管理员提供 `Name`、`Password` 创建本地账号 |
 | POST | `/Users/AuthenticateByName` | 本地兼容账号登录，返回用户 Token |
 | GET | `/UserViews` | 用户可见媒体库 |
 | GET | `/Users/{userId}/Views` | 10.8 媒体库视图 |
@@ -528,6 +542,8 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 |---|---|---|
 | GET | `/Items` | 搜索、筛选、排序、offset 分页、按 ID 取详情 |
 | GET | `/Items/Filters` | Genres、Tags、Years |
+| GET | `/Shows/{seriesId}/Seasons` | 季列表，支持分页 |
+| GET | `/Shows/{seriesId}/Episodes` | 分集列表，可按 `SeasonId` 或季号 `Season` 筛选 |
 | GET | `/Items/{id}` | 条目详情 |
 | GET | `/Users/{userId}/Items/{id}` | 10.8 用户条目详情 |
 | GET | `/Items/{id}/Similar` | 相似条目 |
@@ -573,6 +589,8 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 | DELETE | `/Videos/ActiveEncodings` | 按 `PlaySessionId` 或 `DeviceId` 停止活动转码，返回 204 |
 
 支持直放、HLS Remux（`-c:v copy`）及按 `qsv` → `vaapi` → `software` 自动降级的硬件/软件 HLS 转码与外挂字幕转换，由管理员配置的分辨率并发配额与空闲回收保护。
+
+同电影文件夹中按目录名加版本后缀命名的媒体，以及同一目录中被识别为同季同集的媒体，归成一个条目和多个 `MediaSources`。使用 `MediaSourceId` 选源，收藏与续播保存在共同的条目 ID 下。
 
 ### 自助文档
 

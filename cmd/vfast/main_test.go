@@ -254,6 +254,33 @@ func TestRunStartupCancelled(t *testing.T) {
 	}
 }
 
+func TestRunRejectsUnreadableConfirmedMaintenanceJournal(t *testing.T) {
+	dataDir, root := setupServerDirs(t)
+	configPath := writeServerConfig(t, dataDir, root, false)
+	ctx := context.Background()
+	store, err := catalog.Open(filepath.Join(dataDir, "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx,
+		`INSERT INTO plans (id, library_id, status, summary, created_at)
+		  VALUES ('broken', 'lib', 'applied', 'invalid json', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := run(ctx, []string{"-config", configPath}, &out, &errOut); code != 1 {
+		t.Fatalf("maintenance recovery failure exit = %d, stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if output := out.String(); !strings.Contains(output, "recover file maintenance failed") ||
+		strings.Contains(output, "vfast listening") {
+		t.Fatalf("started without recovering the maintenance journal: %s", output)
+	}
+}
+
 func TestRunListenConflict(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

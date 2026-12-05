@@ -89,43 +89,52 @@ func TestJellyfinItemsCandidateFiltersAndUserDataPage(t *testing.T) {
 		}
 	}
 	libraryID := userstore.PublicLibraryID("lib")
+	token, err := env.srv.users.IssueToken(ctx, userstore.DefaultUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := env.srv.requireJellyfin(accessRead, env.srv.handleJellyfinItems)
+	authenticatedItems := func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("X-Emby-Token", token)
+		items(w, r)
+	}
 
-	page := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+	page := decodeJSON[jellyfinItemPage](t, handlerResponse(t, authenticatedItems,
 		"/Items?IncludeItemTypes=Movie&ParentId="+libraryID+"&Genres=Drama&Limit=1&SortBy=DatePlayed&SortOrder=Descending"))
 	if page.TotalRecordCount != 2 || len(page.Items) != 1 || page.Items[0].ID != "item-b" ||
 		page.Items[0].UserData == nil || !page.Items[0].UserData.Played {
 		t.Fatalf("date-played page = %+v", page)
 	}
 
-	favorites := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+	favorites := decodeJSON[jellyfinItemPage](t, handlerResponse(t, authenticatedItems,
 		"/Items?IncludeItemTypes=Movie&IsFavorite=true&UserId="+userstore.DefaultUserID))
 	if favorites.TotalRecordCount != 1 || len(favorites.Items) != 1 || favorites.Items[0].ID != "item-a" ||
 		favorites.Items[0].UserData == nil || !favorites.Items[0].UserData.IsFavorite {
 		t.Fatalf("favorite items = %+v", favorites)
 	}
-	played := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+	played := decodeJSON[jellyfinItemPage](t, handlerResponse(t, authenticatedItems,
 		"/Items?IncludeItemTypes=Movie&IsPlayed=true&UserId="+userstore.DefaultUserID))
 	if played.TotalRecordCount != 1 || len(played.Items) != 1 || played.Items[0].ID != "item-b" {
 		t.Fatalf("played items = %+v", played)
 	}
-	secondLibrary := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+	secondLibrary := decodeJSON[jellyfinItemPage](t, handlerResponse(t, authenticatedItems,
 		"/Items?IncludeItemTypes=Movie&ParentId="+userstore.PublicLibraryID("lib2")))
 	if secondLibrary.TotalRecordCount != 1 || secondLibrary.Items[0].ID != "item-d" {
 		t.Fatalf("library items = %+v", secondLibrary)
 	}
-	byIDs := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+	byIDs := decodeJSON[jellyfinItemPage](t, handlerResponse(t, authenticatedItems,
 		"/Items?Ids=item-a,item-c&IncludeItemTypes=Movie"))
 	if byIDs.TotalRecordCount != 2 || len(byIDs.Items) != 2 ||
 		byIDs.Items[0].ID != "item-a" || byIDs.Items[1].ID != "item-c" ||
 		byIDs.Items[0].UserData == nil || !byIDs.Items[0].UserData.IsFavorite {
 		t.Fatalf("items by ids = %+v", byIDs)
 	}
-	byIDsFiltered := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+	byIDsFiltered := decodeJSON[jellyfinItemPage](t, handlerResponse(t, authenticatedItems,
 		"/Items?Ids=item-a,item-c&IncludeItemTypes=Movie&Genres=Comedy"))
 	if byIDsFiltered.TotalRecordCount != 1 || len(byIDsFiltered.Items) != 1 || byIDsFiltered.Items[0].ID != "item-c" {
 		t.Fatalf("items by ids with filters = %+v", byIDsFiltered)
 	}
-	pageOnly := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+	pageOnly := decodeJSON[jellyfinItemPage](t, handlerResponse(t, authenticatedItems,
 		"/Items?IncludeItemTypes=Movie&ParentId="+libraryID+"&Limit=1"))
 	if pageOnly.TotalRecordCount != 3 || len(pageOnly.Items) != 1 ||
 		pageOnly.Items[0].ID != "item-a" || pageOnly.Items[0].UserData == nil {

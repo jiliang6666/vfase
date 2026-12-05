@@ -818,7 +818,8 @@ func (ix *Index) applyItemUpdate(item model.Item, state *incrementalState) {
 			ix.stats.Types[item.Type]++
 		}
 	}
-	if old.Fingerprint != item.Fingerprint {
+	if old.Fingerprint != item.Fingerprint || old.Path != item.Path ||
+		old.SizeBytes != item.SizeBytes || old.MediaMtimeNS != item.MediaMtimeNS || old.Type != item.Type {
 		state.similarityDirty = true
 	}
 }
@@ -830,7 +831,7 @@ func (ix *Index) applyItemDelete(itemID string, state *incrementalState) {
 	}
 	item := ix.items[position]
 	featureValue, hadFeature := ix.features[itemID]
-	wasAnalyzed := hadFeature && featureValue.Valid() && featureValue.Fingerprint == item.Fingerprint
+	wasAnalyzed := hadFeature && featureValue.Matches(item)
 	genres := normalizedSetKeys(item.Genres)
 	tags := normalizedSetKeys(item.Tags)
 	studios := normalizedSetKeys(item.Studios)
@@ -992,7 +993,7 @@ func (ix *Index) recomputeAnalyzed() {
 			continue
 		}
 		item := &ix.items[position]
-		if value, ok := ix.features[item.ID]; ok && value.Valid() && value.Fingerprint == item.Fingerprint {
+		if value, ok := ix.features[item.ID]; ok && value.Matches(*item) {
 			analyzed++
 		}
 	}

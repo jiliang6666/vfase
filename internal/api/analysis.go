@@ -234,10 +234,10 @@ func (s *Server) enqueueAnalysis(ids []string) int {
 			continue
 		}
 		item, ok := ix.Item(id)
-		if !ok {
+		if !ok || item.IsTVContainer() {
 			continue
 		}
-		if err := s.analysis.EnqueueJob(s.analysisCtx, item.ID, item.Fingerprint); err != nil {
+		if err := s.analysis.EnqueueJob(s.analysisCtx, item.ID, feature.MediaFingerprintOf(item)); err != nil {
 			s.log.Warn("enqueue analysis job failed", "item_id", id, "error", err)
 			continue
 		}
@@ -257,34 +257,16 @@ func (s *Server) requestAnalysisBackfill(ctx context.Context, retryFailed bool) 
 	if s.analysis == nil {
 		return 0, errors.New("analysis database unavailable")
 	}
+	queued, err := s.queueAnalysisBackfill(ctx, retryFailed)
 	s.startAnalysisWorkers()
-	return s.queueAnalysisBackfill(ctx, retryFailed)
+	return queued, err
 }
 
 func (s *Server) queueAnalysisBackfill(ctx context.Context, retryFailed bool) (int, error) {
 	if s.analysis == nil {
 		return 0, nil
 	}
-	snapshot, err := s.store.LoadSnapshot(ctx)
-	if err != nil {
-		return 0, err
-	}
-	existing, err := s.analysis.LoadAll(ctx)
-	if err != nil {
-		return 0, err
-	}
-	byItem := make(map[string]feature.Feature, len(existing))
-	for _, value := range existing {
-		byItem[value.ItemID] = value
-	}
-	var jobs []featurestore.Job
-	for _, item := range snapshot.Items {
-		value, ok := byItem[item.ID]
-		if !ok || value.Fingerprint != item.Fingerprint || !value.Valid() {
-			jobs = append(jobs, featurestore.Job{ItemID: item.ID, Fingerprint: item.Fingerprint})
-		}
-	}
-	ids, err := s.analysis.EnqueueBackfill(ctx, jobs, retryFailed)
+	ids, err := s.persistAnalysisBackfill(ctx, retryFailed)
 	if err != nil {
 		return 0, err
 	}
@@ -294,9 +276,88 @@ func (s *Server) queueAnalysisBackfill(ctx context.Context, retryFailed bool) (i
 	return len(ids), nil
 }
 
+func (s *Server) persistAnalysisBackfill(ctx context.Context, retryFailed bool) ([]string, error) {
+	lock, err := s.analysis.TryAnalysisLock(true)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+
+	snapshot, err := s.store.LoadSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := s.analysis.LoadAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byItem := make(map[string]feature.Feature, len(existing))
+	for _, value := range existing {
+		byItem[value.ItemID] = value
+	}
+	var jobs []featurestore.Job
+	for _, item := range snapshot.Items {
+		if item.IsTVContainer() {
+			continue
+		}
+		value, ok := byItem[item.ID]
+		if ok && value.Matches(item) {
+			continue
+		}
+		if ok {
+			media, err := s.analysis.AdoptLegacy(ctx, item, value)
+			if err != nil {
+				return nil, err
+			}
+			if media != "" {
+				s.analysisDirty.Store(true)
+				continue
+			}
+		}
+		jobs = append(jobs, featurestore.Job{ItemID: item.ID, Fingerprint: feature.MediaFingerprintOf(item)})
+	}
+	return s.analysis.EnqueueBackfill(ctx, jobs, retryFailed)
+}
+
 // ResumeAnalysis 将持久化的待处理任务重新放回内存队列。
 func (s *Server) ResumeAnalysis(ctx context.Context) error {
 	return s.enqueueDueJobs(ctx, 0)
+}
+
+// adoptLegacyFeatures 让缺少媒体身份的旧特征沿用到当前条目。
+//
+// 旧特征只记录扫描指纹，扫描算法或 sidecar 变化会让它失配，进而把整库重新
+// 排进分析队列。特征只描述视频内容：视频文件在分析之后没有被修改时直接沿用
+// 旧特征，只更新身份指纹，不重新跑 ffmpeg。
+func (s *Server) adoptLegacyFeatures(ctx context.Context, items []model.Item, features []feature.Feature) {
+	var itemsByID map[string]int
+	for i := range features {
+		value := features[i]
+		if value.MediaFingerprint != "" || !value.Valid() {
+			continue
+		}
+		if itemsByID == nil {
+			itemsByID = make(map[string]int, len(items))
+			for position := range items {
+				itemsByID[items[position].ID] = position
+			}
+		}
+		position, ok := itemsByID[value.ItemID]
+		if !ok {
+			continue
+		}
+		item := items[position]
+		media, err := s.analysis.AdoptLegacy(ctx, item, value)
+		if err != nil {
+			s.log.Warn("adopt legacy feature failed", "item_id", value.ItemID, "error", err)
+			continue
+		}
+		if media == "" {
+			continue
+		}
+		features[i].Fingerprint = item.Fingerprint
+		features[i].MediaFingerprint = media
+	}
 }
 
 // startAnalysisWorkers 启动配置数量的分析 worker 与一个调度器。
@@ -359,7 +420,7 @@ func (s *Server) detectExternalAnalysisChanges(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	key := fmt.Sprintf("%d:%d:%d", stats.Total, stats.OK, stats.LastAnalyzedAt)
+	key := fmt.Sprintf("%d:%d:%d:%d", stats.Total, stats.OK, stats.LastAnalyzedAt, stats.WithMediaFingerprint)
 	previous, _ := s.analysisState.Load().(string)
 	s.analysisState.Store(key)
 	if previous != "" && previous != key {
@@ -431,29 +492,54 @@ func (s *Server) analyzeItem(ctx context.Context, itemID string) {
 	if s.analysis == nil {
 		return
 	}
+	lock, err := s.analysis.TryAnalysisLock(false)
+	if err != nil {
+		if !errors.Is(err, featurestore.ErrAnalysisRunning) {
+			s.log.Warn("lock video analysis failed", "item_id", itemID, "error", err)
+		}
+		return
+	}
+	defer lock.Close()
+
 	ix := s.currentIndex()
 	if ix == nil {
 		return
 	}
 	item, ok := ix.Item(itemID)
-	if !ok {
+	if !ok || item.IsTVContainer() {
 		_ = s.analysis.DeleteJob(ctx, itemID)
 		return
 	}
-	if existing, ok, err := s.analysis.Get(ctx, itemID); err == nil && ok &&
-		existing.Fingerprint == item.Fingerprint &&
-		existing.Version == feature.Version &&
-		existing.Status == "ok" {
+	existing, found, err := s.analysis.Get(ctx, itemID)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Warn("read video feature failed", "item_id", itemID, "error", err)
+		}
+		return
+	}
+	if found && existing.Matches(item) {
 		_ = s.analysis.DeleteJob(ctx, itemID)
 		return
+	}
+	if found {
+		media, err := s.analysis.AdoptLegacy(ctx, item, existing)
+		if err != nil {
+			s.log.Warn("adopt legacy feature failed", "item_id", itemID, "error", err)
+			return
+		}
+		if media != "" {
+			_ = s.analysis.DeleteJob(ctx, itemID)
+			s.analysisDirty.Store(true)
+			return
+		}
 	}
 
+	media := feature.MediaFingerprintOf(item)
 	started := time.Now().Unix()
 	extractor := s.currentExtractor()
 	entry, entryErr := s.itemTrickplayEntry(extractor, item)
 	var value feature.Feature
 	var preview feature.Trickplay
-	var err error
 	if entryErr == nil {
 		value, preview, err = extractor.ExtractWithTrickplay(ctx, item.Path)
 	} else {
@@ -474,12 +560,17 @@ func (s *Server) analyzeItem(ctx context.Context, itemID string) {
 	}
 	value.ItemID = itemID
 	value.Fingerprint = item.Fingerprint
+	value.MediaFingerprint = media
 	if latest := s.currentIndex(); latest != nil {
 		current, ok := latest.Item(itemID)
-		if !ok || current.Fingerprint != item.Fingerprint {
+		if !ok {
 			_ = s.analysis.DeleteJob(ctx, itemID)
 			return
 		}
+		if feature.MediaFingerprintOf(current) != media {
+			return
+		}
+		value.Fingerprint = current.Fingerprint
 	}
 	if err := s.analysis.Save(ctx, value); err != nil {
 		s.log.Warn("save video feature failed", "item_id", itemID, "error", err)

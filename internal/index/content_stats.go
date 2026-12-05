@@ -63,8 +63,14 @@ func playableType(itemType string) bool {
 func contentTitleKey(item *model.Item) (string, bool) {
 	switch {
 	case strings.EqualFold(item.Type, model.TypeSeries):
+		if item.Path != "" && item.Path == item.Folder {
+			return "series-id:" + item.ID, true
+		}
 		return "series:" + seriesIdentity(item, false), true
 	case strings.EqualFold(item.Type, model.TypeEpisode):
+		if item.SeriesID != "" {
+			return "series-id:" + item.SeriesID, true
+		}
 		return "series:" + seriesIdentity(item, true), true
 	case strings.EqualFold(item.Type, model.TypeMovie):
 		if legacyEpisode(item) {

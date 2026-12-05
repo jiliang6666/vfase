@@ -42,10 +42,13 @@ type Tokens struct {
 
 // Library 是一个逻辑媒体库，可由多个根目录组成。
 type Library struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Enabled *bool    `json:"enabled,omitempty"`
-	Roots   []string `json:"roots"`
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	Enabled           *bool     `json:"enabled,omitempty"`
+	Roots             []string  `json:"roots"`
+	ProtectedPatterns []string  `json:"protected_patterns,omitempty"`
+	CleanupPolicy     *[]string `json:"cleanup_policy,omitempty"`
+	AllowCrossVolume  *bool     `json:"allow_cross_volume,omitempty"`
 }
 
 // IsEnabled 的默认值为 true，只有显式 false 才关闭。

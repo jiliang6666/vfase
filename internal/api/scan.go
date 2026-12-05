@@ -70,6 +70,11 @@ func randomID() string {
 func (s *Server) startScan(libraryID string) (*ScanTask, int) {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
+	return s.startScanLocked(libraryID)
+}
+
+// startScanLocked requires the task registry lock.
+func (s *Server) startScanLocked(libraryID string) (*ScanTask, int) {
 	if s.scanCtx.Err() != nil {
 		return nil, CodeConflict
 	}

@@ -7,17 +7,20 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"time"
 
 	_ "modernc.org/sqlite"
 
 	"vfast/internal/feature"
+	"vfast/internal/model"
 )
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS item_features (
   item_id            TEXT PRIMARY KEY,
   source_fingerprint TEXT NOT NULL,
+  media_fingerprint  TEXT,
   feature_version    INTEGER NOT NULL,
   duration_ms        INTEGER NOT NULL DEFAULT 0,
   frame_ts_ms        BLOB,
@@ -58,7 +61,8 @@ CREATE INDEX IF NOT EXISTS idx_analysis_runs_item
 
 // Store 是 analysis.db 的句柄。
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	lockPath string
 }
 
 // Open 打开或创建 analysis.db。
@@ -74,7 +78,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping analysis: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, lockPath: path + ".lock"}, nil
 }
 
 // Close 关闭数据库。
@@ -88,7 +92,26 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("migrate analysis: %w", err)
 	}
+	if err := s.ensureMediaFingerprint(ctx); err != nil {
+		return fmt.Errorf("migrate media fingerprint: %w", err)
+	}
 	return nil
+}
+
+func (s *Store) ensureMediaFingerprint(ctx context.Context) error {
+	var exists int
+	const query = `SELECT COUNT(*) FROM pragma_table_info('item_features') WHERE name = 'media_fingerprint'`
+	if err := s.db.QueryRowContext(ctx, query).Scan(&exists); err != nil {
+		return err
+	}
+	if exists != 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `ALTER TABLE item_features ADD COLUMN media_fingerprint TEXT`)
+	if err != nil && s.db.QueryRowContext(ctx, query).Scan(&exists) == nil && exists != 0 {
+		return nil
+	}
+	return err
 }
 
 // Save 写入一条特征。Status 为空时按 ok 处理。
@@ -104,12 +127,13 @@ func (s *Store) Save(ctx context.Context, value feature.Feature) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO item_features (
-  item_id, source_fingerprint, feature_version, duration_ms,
+  item_id, source_fingerprint, media_fingerprint, feature_version, duration_ms,
   frame_ts_ms, frame_phash, visual, rhythm, audio,
   status, error, analyzed_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(item_id) DO UPDATE SET
   source_fingerprint=excluded.source_fingerprint,
+  media_fingerprint=excluded.media_fingerprint,
   feature_version=excluded.feature_version,
   duration_ms=excluded.duration_ms,
   frame_ts_ms=excluded.frame_ts_ms,
@@ -122,6 +146,7 @@ ON CONFLICT(item_id) DO UPDATE SET
   analyzed_at=excluded.analyzed_at`,
 		value.ItemID,
 		value.Fingerprint,
+		value.MediaFingerprint,
 		value.Version,
 		value.DurationMS,
 		encodeInt64s(value.FrameTimestampMS),
@@ -137,6 +162,39 @@ ON CONFLICT(item_id) DO UPDATE SET
 		return fmt.Errorf("save feature %s: %w", value.ItemID, err)
 	}
 	return nil
+}
+
+// AdoptLegacy 让缺少媒体身份的旧特征沿用到当前条目。
+func (s *Store) AdoptLegacy(ctx context.Context, item model.Item, value feature.Feature) (string, error) {
+	if value.MediaFingerprint != "" || !value.Valid() || item.IsTVContainer() || item.ID != value.ItemID {
+		return "", nil
+	}
+	info, err := os.Stat(item.Path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != item.SizeBytes {
+		return "", nil
+	}
+	mtime := info.ModTime().UnixNano()
+	if item.MediaMtimeNS != 0 && item.MediaMtimeNS != mtime || !value.LegacyAdoptable(item, mtime) {
+		return "", nil
+	}
+	item.MediaMtimeNS = mtime
+	media := feature.MediaFingerprintOf(item)
+	result, err := s.db.ExecContext(ctx, `
+UPDATE item_features SET source_fingerprint = ?, media_fingerprint = ?
+WHERE item_id = ? AND source_fingerprint = ? AND analyzed_at = ?
+  AND status = 'ok' AND feature_version = ? AND COALESCE(media_fingerprint, '') = ''`,
+		item.Fingerprint, media, item.ID, value.Fingerprint, value.AnalyzedAt, value.Version)
+	if err == nil {
+		var changed int64
+		changed, err = result.RowsAffected()
+		if changed > 0 && err == nil {
+			return media, nil
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("adopt feature %s: %w", item.ID, err)
+	}
+	return "", nil
 }
 
 // SaveFailed 记录一次失败，不覆盖仍可用的旧特征。
@@ -300,7 +358,7 @@ func (s *Store) PendingJobs(ctx context.Context) (int, error) {
 // LoadAll 读取全部特征，包括失败记录。
 func (s *Store) LoadAll(ctx context.Context) ([]feature.Feature, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT item_id, source_fingerprint, feature_version, duration_ms,
+SELECT item_id, source_fingerprint, COALESCE(media_fingerprint, ''), feature_version, duration_ms,
        frame_ts_ms, frame_phash, visual, rhythm, audio,
        status, error, analyzed_at
 FROM item_features`)
@@ -326,7 +384,7 @@ FROM item_features`)
 // Get 读取单个条目的特征。
 func (s *Store) Get(ctx context.Context, itemID string) (feature.Feature, bool, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT item_id, source_fingerprint, feature_version, duration_ms,
+SELECT item_id, source_fingerprint, COALESCE(media_fingerprint, ''), feature_version, duration_ms,
        frame_ts_ms, frame_phash, visual, rhythm, audio,
        status, error, analyzed_at
 FROM item_features WHERE item_id = ?`, itemID)
@@ -363,10 +421,11 @@ func (s *Store) Delete(ctx context.Context, ids []string) error {
 
 // Stats 是分析库的概要。
 type Stats struct {
-	Total          int   `json:"total"`
-	OK             int   `json:"ok"`
-	Failed         int   `json:"failed"`
-	LastAnalyzedAt int64 `json:"last_analyzed_at"`
+	Total                int   `json:"total"`
+	OK                   int   `json:"ok"`
+	Failed               int   `json:"failed"`
+	LastAnalyzedAt       int64 `json:"last_analyzed_at"`
+	WithMediaFingerprint int   `json:"-"`
 }
 
 // Stats 返回分析库概要。
@@ -382,8 +441,9 @@ SELECT COUNT(*),
            ON f.item_id = r.item_id AND f.status = 'ok'
          WHERE r.status = 'failed' AND f.item_id IS NULL
        ), 0),
-       COALESCE(MAX(analyzed_at), 0)
-FROM item_features`).Scan(&out.Total, &out.OK, &out.Failed, &out.LastAnalyzedAt)
+       COALESCE(MAX(analyzed_at), 0),
+       COUNT(NULLIF(media_fingerprint, ''))
+FROM item_features`).Scan(&out.Total, &out.OK, &out.Failed, &out.LastAnalyzedAt, &out.WithMediaFingerprint)
 	if err != nil {
 		return Stats{}, fmt.Errorf("analysis stats: %w", err)
 	}
@@ -407,6 +467,7 @@ func scanFeature(row rowScanner) (feature.Feature, error) {
 	if err := row.Scan(
 		&value.ItemID,
 		&value.Fingerprint,
+		&value.MediaFingerprint,
 		&value.Version,
 		&value.DurationMS,
 		&frameTimes,

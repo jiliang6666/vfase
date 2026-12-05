@@ -9,7 +9,95 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"vfast/internal/model"
 )
+
+func TestMediaFingerprintOnlyTracksMedia(t *testing.T) {
+	item := model.Item{ID: "a", Path: "/media/a.mkv", SizeBytes: 1024, Fingerprint: "scan-1"}
+	media := MediaFingerprintOf(item)
+	if media == "" {
+		t.Fatal("media fingerprint is empty")
+	}
+	if media != MediaFingerprintOf(item) {
+		t.Fatal("media fingerprint is not stable")
+	}
+	changed := item
+	changed.Fingerprint = "scan-2"
+	changed.SizeBytes = 2048
+	if MediaFingerprintOf(changed) == media {
+		t.Fatal("media size change should change media fingerprint")
+	}
+	renamed := item
+	renamed.Path = "/media/b.mkv"
+	if MediaFingerprintOf(renamed) == media {
+		t.Fatal("media path change should change media fingerprint")
+	}
+	empty := model.Item{}
+	if MediaFingerprintOf(empty) != "" {
+		t.Fatal("item without media should not have media fingerprint")
+	}
+}
+
+func TestFeatureMatchesUsesMediaIdentity(t *testing.T) {
+	item := model.Item{ID: "a", Path: "/media/a.mkv", SizeBytes: 1024, Fingerprint: "scan-1"}
+	value := Feature{
+		ItemID:           item.ID,
+		Fingerprint:      "scan-1",
+		MediaFingerprint: MediaFingerprintOf(item),
+		Version:          Version,
+		Status:           "ok",
+		Visual:           []float32{1},
+	}
+	if !value.Matches(item) {
+		t.Fatal("feature should match item")
+	}
+	rescanned := item
+	rescanned.Fingerprint = "scan-2"
+	if !value.Matches(rescanned) {
+		t.Fatal("scan fingerprint change should not invalidate feature")
+	}
+	replaced := rescanned
+	replaced.SizeBytes = 2048
+	if value.Matches(replaced) {
+		t.Fatal("changed media should invalidate feature")
+	}
+	legacy := value
+	legacy.MediaFingerprint = ""
+	if !legacy.Matches(item) {
+		t.Fatal("legacy feature should match equal scan fingerprint")
+	}
+	if legacy.Matches(rescanned) {
+		t.Fatal("legacy feature should not match changed scan fingerprint")
+	}
+	invalid := value
+	invalid.Status = "failed"
+	if invalid.Matches(item) {
+		t.Fatal("failed feature should not match")
+	}
+}
+
+func TestFeatureLegacyAdoptable(t *testing.T) {
+	item := model.Item{ID: "a", Path: "/media/a.mkv", SizeBytes: 1024, Fingerprint: "scan-1"}
+	legacy := Feature{Version: Version, Status: "ok", Visual: []float32{1}, AnalyzedAt: 1000}
+	if !legacy.LegacyAdoptable(item, 999*int64(time.Second)) {
+		t.Fatal("unchanged media should be adoptable")
+	}
+	if legacy.LegacyAdoptable(item, 1001*int64(time.Second)) {
+		t.Fatal("changed media should not be adoptable")
+	}
+	if legacy.LegacyAdoptable(item, 0) {
+		t.Fatal("unknown media time should not be adoptable")
+	}
+	withMedia := legacy
+	withMedia.MediaFingerprint = "media"
+	if withMedia.LegacyAdoptable(item, 999*int64(time.Second)) {
+		t.Fatal("feature with media fingerprint should not be adopted again")
+	}
+	if legacy.LegacyAdoptable(model.Item{}, 999*int64(time.Second)) {
+		t.Fatal("item without media should not be adoptable")
+	}
+}
 
 func TestSampleTimes(t *testing.T) {
 	times := sampleTimes(100_000, 8)

@@ -303,6 +303,22 @@ cat > "$TMP/media/DEF-456/DEF-456.nfo" <<'NFO'
 </movie>
 NFO
 
+cat > "$TMP/no-ffprobe" <<'SH'
+#!/bin/sh
+case "$*" in
+  *format=duration*)
+    work_dir=$(dirname "$0")
+    : > "$work_dir/analysis-started"
+    while [ ! -f "$work_dir/analysis-release" ]; do sleep 0.05; done
+    printf '{"format":{"duration":"10.0"}}\n'
+    exit 0
+    ;;
+  *frame=pts_time*) printf '0.000000\n5.000000\n'; exit 0 ;;
+esac
+exit 1
+SH
+chmod +x "$TMP/no-ffprobe"
+
 cat > "$TMP/config.json" <<CFG
 {
   "listen": "127.0.0.1:$PORT",
@@ -752,6 +768,62 @@ request GET /api/v1/analysis/status "$READ"
 expect_status 200 "analysis backfill persisted"
 expect_code 0 "analysis backfill persisted"
 expect_contains '"pending":2' "analysis backfill persisted"
+for _ in $(seq 1 100); do
+  [ ! -f "$TMP/analysis-started" ] || break
+  sleep 0.05
+done
+[ -f "$TMP/analysis-started" ] || fail "analysis worker did not start"
+request POST /api/v1/analysis/backfill "$ADMIN" '{}'
+expect_status 200 "analysis backfill during active worker"
+expect_code 0 "analysis backfill during active worker"
+expect_contains '"queued":0' "active analysis does not enqueue jobs"
+expect_contains '"skipped":"analysis_running"' "active analysis reports skipped backfill"
+request POST /api/v1/schedules/analysis/run "$ADMIN" '{}'
+expect_status 200 "scheduled backfill during active worker"
+expect_code 0 "scheduled backfill during active worker"
+expect_contains '正在分析视频，已跳过本次补跑' "scheduled backfill reports skipped analysis"
+request GET /api/v1/schedules "$READ"
+expect_status 200 "skipped analysis schedule history"
+expect_contains '"last_state":"skipped"' "schedule recorded skipped analysis"
+
+# 视频没变就不该重复分析：改 sidecar 让扫描指纹变化，补跑必须零入队。
+cat > "$TMP/no-ffmpeg" <<'SH'
+#!/bin/sh
+case "$*" in
+  *rawvideo*) dd if=/dev/zero bs=1048576 count=1 2>/dev/null ;;
+  *s16le*) dd if=/dev/zero bs=32000 count=1 2>/dev/null ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$TMP/no-ffmpeg"
+: > "$TMP/analysis-release"
+PENDING=1
+for _ in $(seq 1 200); do
+  request GET /api/v1/analysis/status "$READ"
+  PENDING=$(printf '%s' "$BODY" | sed -n 's/.*"pending":\([0-9][0-9]*\).*/\1/p')
+  [ "$PENDING" = 0 ] && break
+  sleep 0.1
+done
+[ "$PENDING" = 0 ] || fail "analysis did not finish: $BODY"
+expect_contains '"ok":2' "analysis produced features"
+for _ in $(seq 1 50); do
+  request GET /api/v1/settings "$ADMIN"
+  if [[ "$BODY" == *'"analyzed":2'* ]]; then break; fi
+  sleep 0.1
+done
+expect_contains '"analyzed":2' "analysis features entered the index"
+
+printf '\n<!-- fingerprint change -->\n' >> "$TMP/media/ABC-123/ABC-123.nfo"
+printf '\n<!-- fingerprint change -->\n' >> "$TMP/media/DEF-456/DEF-456.nfo"
+start_scan '{}'
+wait_scan
+request POST /api/v1/analysis/backfill "$ADMIN" '{}'
+expect_status 200 "analysis backfill after scan change"
+expect_code 0 "analysis backfill after scan change"
+expect_contains '"queued":0' "scan change does not requeue analyzed items"
+request GET /api/v1/settings "$ADMIN"
+expect_contains '"analyzed":2' "analyzed count survives scan change"
+mv "$TMP/no-ffmpeg" "$TMP/used-ffmpeg"
 
 # 多库：查询维度、空库扫描、单库扫描别名
 request GET /api/v1/libraries "$READ"
@@ -1196,6 +1268,17 @@ HISTORY_USER=$(printf '%s' "$BODY" | sed -n 's/.*"Id":"\([0-9a-f]*\)","Name":"Je
 [ -n "$HISTORY_USER" ] || fail "imported user missing"
 expect_contains '"LastLoginDate":"2025-01-02T03:04:05Z"' "imported profile login date"
 HISTORY_DATA="/UserItems/$ITEM_ID/UserData?UserId=$HISTORY_USER"
+request GET "/Users?api_key=$WRITE_TOKEN" ""
+expect_status 200 "write key lists imported profile"
+expect_contains "$HISTORY_USER" "write key sees imported profile"
+request GET /Users "$READ"
+expect_status 200 "read key lists own scope"
+expect_not_contains "$HISTORY_USER" "read key cannot see imported profiles"
+request POST "/Items/$ITEM_ID/PlaybackInfo?api_key=$WRITE_TOKEN" "" "{\"UserId\":\"$HISTORY_USER\"}"
+expect_status 200 "write key plays as imported profile"
+expect_contains "\"UserId\":\"$HISTORY_USER\"" "playback selected imported profile"
+request POST "$HISTORY_DATA&api_key=$READ" "" '{"Played":true}'
+expect_status 403 "read key cannot write imported user data"
 
 expect_history() {
   request GET "$HISTORY_DATA" "$ADMIN"
@@ -2098,6 +2181,22 @@ request GET "/UserItems/$ITEM_ID/UserData?UserId=$HISTORY_USER" "$ADMIN"
 expect_status 200 "history data survives restart"
 expect_contains '"PlayCount":4' "persisted imported play count"
 
+request POST /Users/New "$WRITE_TOKEN" '{"Name":"API Guest","Password":"local test password"}'
+expect_status 403 "account creation requires administrator"
+request POST /Users/New "$ADMIN" '{"Name":"API Guest","Password":"local test password"}'
+expect_status 200 "create second local account"
+LOCAL_USER_ID=$(printf '%s' "$BODY" | sed -n 's/.*"Id":"\([^"]*\)","Name":"API Guest".*/\1/p')
+[ -n "$LOCAL_USER_ID" ] || fail "second local account id missing"
+request POST /Users/AuthenticateByName "$WRITE_TOKEN" '{"Username":"API Guest","Pw":"local test password"}'
+expect_status 200 "login as second local account"
+LOCAL_USER_TOKEN=$(printf '%s' "$BODY" | sed -n 's/.*"AccessToken":"\([^"]*\)".*/\1/p')
+[ -n "$LOCAL_USER_TOKEN" ] || fail "second local account token missing"
+request GET "/Users/Me?api_key=$LOCAL_USER_TOKEN" ""
+expect_status 200 "second account identity"
+expect_contains "$LOCAL_USER_ID" "current user is second account"
+request POST "/UserItems/$ITEM_ID/UserData?UserId=$HISTORY_USER&api_key=$LOCAL_USER_TOKEN" "" '{"IsFavorite":true}'
+expect_status 401 "account session cannot update another user"
+
 request DELETE "$LIBRARY_SETTINGS/lib" "$ADMIN" ""
 expect_status 200 "delete base library"
 expect_code 0 "delete base library"
@@ -2114,6 +2213,7 @@ COMPAT_LIBRARY=compat-delete
 COMPAT_ROOT="$TMP/compat-delete"
 mkdir -p "$COMPAT_ROOT/CP-001"
 printf 'compat-delete-media' > "$COMPAT_ROOT/CP-001/CP-001.mkv"
+printf 'alternate-version-media' > "$COMPAT_ROOT/CP-001/CP-001 - 2160p.mp4"
 cat > "$COMPAT_ROOT/CP-001/CP-001.nfo" <<'NFO'
 <movie><title>CP-001 Compat Delete</title><year>2026</year></movie>
 NFO
@@ -2127,11 +2227,74 @@ request GET "/api/v1/items?library=$COMPAT_LIBRARY&with_total=true" "$READ"
 expect_status 200 "compat delete item list"
 COMPAT_ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
 [ -n "$COMPAT_ITEM_ID" ] || fail "compat delete item id missing: $BODY"
+expect_contains '"total":1' "two files are one movie"
+request POST "/Items/$COMPAT_ITEM_ID/PlaybackInfo?api_key=$ADMIN" "" '{}'
+expect_status 200 "negotiate movie versions"
+expect_contains '"Name":"2160p","Container":"mp4"' "alternate media source"
+COMPAT_ALT_SOURCE=$(printf '%s' "$BODY" | sed -n 's/.*"Id":"\([^"]*\)","Name":"2160p".*/\1/p')
+[ -n "$COMPAT_ALT_SOURCE" ] || fail "alternate source id missing"
+request GET "/Videos/$COMPAT_ITEM_ID/stream?MediaSourceId=$COMPAT_ALT_SOURCE&api_key=$READ" ""
+expect_status 200 "stream alternate movie version"
+[ "$BODY" = "alternate-version-media" ] || fail "stream did not use the selected version"
+request GET "/Videos/$COMPAT_ITEM_ID/stream?MediaSourceId=missing&api_key=$READ" ""
+expect_status 404 "unknown movie source"
 request DELETE "/Items/$COMPAT_ITEM_ID?api_key=$ADMIN" ""
 expect_status 204 "jellyfin item delete"
 [ ! -f "$COMPAT_ROOT/CP-001/CP-001.mkv" ] || fail "jellyfin delete left media file"
+[ ! -f "$COMPAT_ROOT/CP-001/CP-001 - 2160p.mp4" ] || fail "jellyfin delete left alternate version"
 request GET "/Items/$COMPAT_ITEM_ID?api_key=$ADMIN" ""
 expect_status 404 "jellyfin deleted item missing"
+
+mkdir -p "$COMPAT_ROOT/Example Series/Season 01" "$COMPAT_ROOT/Example Series/Season 02"
+printf '<tvshow><title>Example Series</title></tvshow>' > "$COMPAT_ROOT/Example Series/tvshow.nfo"
+printf 'season-one' > "$COMPAT_ROOT/Example Series/Season 01/Series S01E01.mkv"
+printf 'season-one-alt' > "$COMPAT_ROOT/Example Series/Season 01/Series S01E01 - 2160p.mp4"
+printf 'season-two' > "$COMPAT_ROOT/Example Series/Season 02/Series S02E01.mkv"
+start_scan "{\"library\":\"$COMPAT_LIBRARY\"}"
+wait_scan
+request GET "/Items?IncludeItemTypes=Series&SearchTerm=Example%20Series&api_key=$READ" ""
+expect_status 200 "series list"
+expect_contains '"TotalRecordCount":1' "series count"
+COMPAT_SERIES=$(printf '%s' "$BODY" | sed -n 's/.*"Items":\[{"Id":"\([^"]*\)".*/\1/p')
+[ -n "$COMPAT_SERIES" ] || fail "series id missing"
+request GET "/Shows/$COMPAT_SERIES/Seasons?api_key=$READ" ""
+expect_status 200 "season list"
+expect_contains '"TotalRecordCount":2' "multiple seasons"
+COMPAT_SEASON=$(printf '%s' "$BODY" | sed -n 's/.*"Items":\[{"Id":"\([^"]*\)".*/\1/p')
+[ -n "$COMPAT_SEASON" ] || fail "season id missing"
+request GET "/Shows/$COMPAT_SERIES/Episodes?SeasonId=$COMPAT_SEASON&api_key=$READ" ""
+expect_status 200 "episode list for chosen season"
+expect_contains '"TotalRecordCount":1' "two episode versions are one episode"
+expect_contains '2160p' "alternate episode source"
+request GET "/Shows/$COMPAT_SERIES/Episodes?SeasonId=missing&api_key=$READ" ""
+expect_status 404 "unknown season"
+
+PLAN_PAYLOAD="{\"library\":\"$COMPAT_LIBRARY\",\"steps\":[{\"kind\":\"mkdir\",\"path\":\"organized\"}]}"
+request POST /api/v1/plans "$WRITE_TOKEN" "$PLAN_PAYLOAD"
+expect_status 403 "file maintenance requires admin"
+request POST /api/v1/plans "$ADMIN" "$PLAN_PAYLOAD"
+expect_status 200 "preview file maintenance"
+expect_code 0 "preview file maintenance"
+expect_contains '"status":"ready"' "plan ready"
+MAINTENANCE_PLAN=$(printf '%s' "$BODY" | sed -n 's/.*"data":{"id":"\([^"]*\)".*/\1/p')
+[ -n "$MAINTENANCE_PLAN" ] || fail "plan id missing"
+[ ! -e "$COMPAT_ROOT/organized" ] || fail "preview modified filesystem"
+request GET /api/v1/plans/missing "$ADMIN"
+expect_status 404 "unknown maintenance plan"
+expect_code 1400 "unknown maintenance plan"
+request GET "/api/v1/plans/$MAINTENANCE_PLAN" "$ADMIN"
+expect_status 200 "read maintenance preview"
+request POST "/api/v1/plans/$MAINTENANCE_PLAN/apply" "$ADMIN"
+expect_status 200 "apply maintenance plan"
+expect_code 0 "apply maintenance plan"
+[ -d "$COMPAT_ROOT/organized" ] || fail "apply did not create planned directory"
+request POST "/api/v1/plans/$MAINTENANCE_PLAN/apply" "$ADMIN"
+expect_status 200 "maintenance apply is idempotent"
+expect_code 1415 "maintenance already completed"
+request GET "/api/v1/operations?plan_id=$MAINTENANCE_PLAN" "$ADMIN"
+expect_status 200 "maintenance audit"
+expect_contains "\"plan_id\":\"$MAINTENANCE_PLAN\"" "record maintenance operation"
+
 request DELETE "/api/v1/library-settings/$COMPAT_LIBRARY" "$ADMIN" ""
 expect_status 200 "compat delete library cleanup"
 

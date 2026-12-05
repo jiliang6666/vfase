@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"vfast/internal/feature"
+	"vfast/internal/featurestore"
 	"vfast/internal/index"
 	"vfast/internal/settings"
 )
@@ -97,6 +98,10 @@ func (s *Server) handleAnalysisBackfill(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	queued, err := s.requestAnalysisBackfill(r.Context(), true)
+	if errors.Is(err, featurestore.ErrAnalysisRunning) {
+		respondOK(w, map[string]any{"queued": 0, "skipped": "analysis_running"})
+		return
+	}
 	if err != nil {
 		s.log.Warn("analysis backfill failed", "error", err)
 		respondError(w, CodeInternal)

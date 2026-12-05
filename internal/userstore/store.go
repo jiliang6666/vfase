@@ -30,7 +30,7 @@ import (
 // DefaultUserID is the stable 32-hex identity exposed to Jellyfin clients.
 const DefaultUserID = "7f1b6d8d8b8f4a49a6f7666508f0ad14"
 
-// DefaultUserName is the single local compatibility account.
+// DefaultUserName is the built-in local compatibility account.
 const DefaultUserName = "vfast"
 
 const sessionIdleTTL = 10 * time.Minute
@@ -198,11 +198,12 @@ CREATE INDEX IF NOT EXISTS idx_admin_task_runs_task
 
 // User is a compatibility account.
 type User struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Disabled  bool   `json:"disabled"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Disabled    bool   `json:"disabled"`
+	CreatedAt   int64  `json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+	HasPassword bool   `json:"-"`
 }
 
 // Session is an active playback session.
@@ -393,7 +394,7 @@ ADD COLUMN rating_half_steps INTEGER CHECK (rating_half_steps BETWEEN 2 AND 10)`
 // Users returns enabled compatibility users in stable order.
 func (s *Store) Users(ctx context.Context) ([]User, error) {
 	rows, err := s.reader().QueryContext(ctx, `
-SELECT id, name, disabled, created_at, updated_at
+SELECT id, name, disabled, created_at, updated_at, password <> ''
 FROM vfast_users WHERE disabled = 0 ORDER BY name, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
@@ -402,7 +403,7 @@ FROM vfast_users WHERE disabled = 0 ORDER BY name, id`)
 	var users []User
 	for rows.Next() {
 		var user User
-		if err := rows.Scan(&user.ID, &user.Name, &user.Disabled, &user.CreatedAt, &user.UpdatedAt); err != nil {
+		if err := rows.Scan(&user.ID, &user.Name, &user.Disabled, &user.CreatedAt, &user.UpdatedAt, &user.HasPassword); err != nil {
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
 		users = append(users, user)
@@ -414,9 +415,9 @@ FROM vfast_users WHERE disabled = 0 ORDER BY name, id`)
 func (s *Store) User(ctx context.Context, id string) (User, error) {
 	var user User
 	err := s.reader().QueryRowContext(ctx, `
-SELECT id, name, disabled, created_at, updated_at
+SELECT id, name, disabled, created_at, updated_at, password <> ''
 FROM vfast_users WHERE id = ? AND disabled = 0`, id).
-		Scan(&user.ID, &user.Name, &user.Disabled, &user.CreatedAt, &user.UpdatedAt)
+		Scan(&user.ID, &user.Name, &user.Disabled, &user.CreatedAt, &user.UpdatedAt, &user.HasPassword)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -426,22 +427,25 @@ FROM vfast_users WHERE id = ? AND disabled = 0`, id).
 	return user, nil
 }
 
-// Authenticate checks the local compatibility account. Passwords are intentionally
-// passwordless until the multi-user phase; an unknown name or non-empty password fails.
+// Authenticate verifies the password of an enabled local account.
 func (s *Store) Authenticate(ctx context.Context, name, password string) (User, error) {
 	name = strings.TrimSpace(name)
 	var user User
 	var storedPassword string
 	err := s.db.QueryRowContext(ctx, `
 SELECT id, name, password, disabled, created_at, updated_at
-FROM vfast_users WHERE name = ? COLLATE NOCASE`, name).
+FROM vfast_users WHERE name = ? COLLATE NOCASE ORDER BY name = ? DESC, id`, name, name).
 		Scan(&user.ID, &user.Name, &storedPassword, &user.Disabled, &user.CreatedAt, &user.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) || user.Disabled || password != storedPassword {
+	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
 	if err != nil {
 		return User{}, fmt.Errorf("authenticate user: %w", err)
 	}
+	if user.Disabled || (storedPassword == "" && user.ID != DefaultUserID) || !localPasswordMatches(storedPassword, password) {
+		return User{}, ErrNotFound
+	}
+	user.HasPassword = storedPassword != ""
 	return user, nil
 }
 
@@ -451,10 +455,15 @@ func (s *Store) IssueToken(ctx context.Context, userID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.db.ExecContext(ctx, `
-INSERT INTO vfast_user_tokens(token_hash, user_id, created_at) VALUES(?,?,?)`,
-		hashToken(token), userID, time.Now().Unix()); err != nil {
+	result, err := s.db.ExecContext(ctx, `
+INSERT INTO vfast_user_tokens(token_hash, user_id, created_at)
+SELECT ?, id, ? FROM vfast_users WHERE id = ? AND disabled = 0`,
+		hashToken(token), time.Now().Unix(), userID)
+	if err != nil {
 		return "", fmt.Errorf("issue user token: %w", err)
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return "", errors.Join(ErrNotFound, err)
 	}
 	return token, nil
 }
@@ -883,20 +892,25 @@ func (s *Store) StartSession(ctx context.Context, session Session, positionTicks
 		now-int64(sessionIdleTTL/time.Second)); err != nil {
 		return fmt.Errorf("purge stale playback sessions: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `
+	result, err := tx.ExecContext(ctx, `
 INSERT INTO jellyfin_playback_sessions(
   play_session_id, user_id, item_id, device_id, client, playlist_item_id,
   position_ticks, paused, play_method, started_at, updated_at
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(play_session_id) DO UPDATE SET
-  user_id=excluded.user_id, item_id=excluded.item_id, device_id=excluded.device_id,
+  item_id=excluded.item_id, device_id=excluded.device_id,
   client=excluded.client, playlist_item_id=excluded.playlist_item_id,
   position_ticks=excluded.position_ticks, paused=excluded.paused,
-  play_method=excluded.play_method, updated_at=excluded.updated_at`,
+  play_method=excluded.play_method, updated_at=excluded.updated_at
+WHERE jellyfin_playback_sessions.user_id=excluded.user_id`,
 		session.PlaySessionID, session.UserID, session.ItemID, session.DeviceID,
 		session.Client, session.PlaylistItemID, max(0, session.PositionTicks),
-		boolInt(session.Paused), session.PlayMethod, session.StartedAt, session.UpdatedAt); err != nil {
+		boolInt(session.Paused), session.PlayMethod, session.StartedAt, session.UpdatedAt)
+	if err != nil {
 		return fmt.Errorf("start playback session: %w", err)
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return errors.Join(ErrNotFound, err)
 	}
 	if err := saveWatchSample(ctx, tx, session.PlaySessionID, receivedAt, positionTicks != nil); err != nil {
 		return err
@@ -906,7 +920,7 @@ ON CONFLICT(play_session_id) DO UPDATE SET
 		eventKey = session.PlaySessionID
 	}
 	eventID := session.UserID + ":" + session.ItemID + ":" + eventKey
-	result, err := tx.ExecContext(ctx, `
+	result, err = tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO jellyfin_playback_events(
   event_id, user_id, item_id, play_session_id, playlist_item_id, kind, position_ticks, at
 ) VALUES(?,?,?,?,?,'start',?,?)`,
@@ -953,6 +967,11 @@ ON CONFLICT(user_id, item_id) DO UPDATE SET
 
 // UpdateSession updates progress for an active session and its user data.
 func (s *Store) UpdateSession(ctx context.Context, playSessionID string, progress SessionProgress) error {
+	return s.UpdateUserSession(ctx, "", playSessionID, progress)
+}
+
+// UpdateUserSession optionally restricts an update to the supplied account.
+func (s *Store) UpdateUserSession(ctx context.Context, userID, playSessionID string, progress SessionProgress) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	receivedAt := s.playbackNow()
@@ -965,6 +984,9 @@ func (s *Store) UpdateSession(ctx context.Context, playSessionID string, progres
 	previous, observedAt, err := readWatchSample(ctx, tx, playSessionID)
 	if err != nil {
 		return err
+	}
+	if userID != "" && userID != previous.UserID {
+		return ErrNotFound
 	}
 	session := previous
 	if progress.PositionTicks != nil {
@@ -1020,6 +1042,11 @@ ON CONFLICT(user_id, item_id) DO UPDATE SET
 
 // StopSession removes the active session and records its final position.
 func (s *Store) StopSession(ctx context.Context, playSessionID string, positionTicks *int64) error {
+	return s.StopUserSession(ctx, "", playSessionID, positionTicks)
+}
+
+// StopUserSession stops playback only if an existing session belongs to the supplied account.
+func (s *Store) StopUserSession(ctx context.Context, userID, playSessionID string, positionTicks *int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	receivedAt := s.playbackNow()
@@ -1035,6 +1062,9 @@ func (s *Store) StopSession(ctx context.Context, playSessionID string, positionT
 	}
 	if err != nil {
 		return err
+	}
+	if userID != "" && userID != session.UserID {
+		return ErrNotFound
 	}
 	if err := recordWatchTime(ctx, tx, session, observedAt, receivedAt, positionTicks); err != nil {
 		return err
@@ -1072,9 +1102,14 @@ ON CONFLICT(user_id, item_id) DO UPDATE SET
 
 // PingSession refreshes an active session, returning ErrNotFound when it expired.
 func (s *Store) PingSession(ctx context.Context, playSessionID string) error {
+	return s.PingUserSession(ctx, "", playSessionID)
+}
+
+// PingUserSession optionally restricts a heartbeat to the supplied account.
+func (s *Store) PingUserSession(ctx context.Context, userID, playSessionID string) error {
 	result, err := s.db.ExecContext(ctx, `
-UPDATE jellyfin_playback_sessions SET updated_at=? WHERE play_session_id=?`,
-		time.Now().Unix(), playSessionID)
+UPDATE jellyfin_playback_sessions SET updated_at=? WHERE play_session_id=? AND (?='' OR user_id=?)`,
+		time.Now().Unix(), playSessionID, userID, userID)
 	if err != nil {
 		return fmt.Errorf("ping playback session: %w", err)
 	}

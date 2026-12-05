@@ -20,6 +20,7 @@ import (
 	"vfast/internal/api"
 	"vfast/internal/catalog"
 	"vfast/internal/config"
+	"vfast/internal/featurestore"
 )
 
 var shutdownTimeout = 10 * time.Second
@@ -128,15 +129,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		logger.Info("startup canceled")
 		return 0
 	}
-	if err := server.ResumeAnalysis(ctx); err != nil {
-		logger.Warn("resume analysis jobs failed", "error", err)
+	if err := server.RecoverMaintenance(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			logger.Info("startup canceled")
+			return 0
+		}
+		logger.Error("recover file maintenance failed", "error", err)
+		return 1
 	}
 	if server.BackfillOnStart() {
-		if queued, err := server.StartAnalysisBackfill(ctx); err != nil {
+		queued, err := server.StartAnalysisBackfill(ctx)
+		switch {
+		case errors.Is(err, featurestore.ErrAnalysisRunning):
+			logger.Info("startup analysis backfill skipped because video analysis is already running")
+		case err != nil:
 			logger.Warn("startup analysis backfill failed", "error", err)
-		} else {
+		default:
 			logger.Info("startup analysis backfill queued", "items", queued)
 		}
+	}
+	if err := server.ResumeAnalysis(ctx); err != nil {
+		logger.Warn("resume analysis jobs failed", "error", err)
 	}
 
 	if cfg.ScanOnStart {

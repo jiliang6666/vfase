@@ -7,7 +7,6 @@ import (
 
 	"vfast/internal/index"
 	"vfast/internal/model"
-	"vfast/internal/userstore"
 )
 
 func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
@@ -29,9 +28,15 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		idsSet[id] = struct{}{}
 	}
 	parent, parentFound := s.publicLibrary(query.Get("ParentId"))
+	var tvParent model.Item
+	recursive, _ := optionalBool(r, "Recursive")
 	if query.Get("ParentId") != "" && !parentFound {
-		jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: []jellyfinItem{}, TotalRecordCount: 0})
-		return
+		item, found := ix.Item(query.Get("ParentId"))
+		if !found || !item.IsTVContainer() {
+			jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: []jellyfinItem{}})
+			return
+		}
+		tvParent, parent = item, item.LibraryID
 	}
 	studioNames := make([]string, 0)
 	for _, id := range splitCSV(query.Get("StudioIds")) {
@@ -83,6 +88,20 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		}
 		matchesIndexFilters := func(item model.Item) bool {
 			if parent != "" && item.LibraryID != parent {
+				return false
+			}
+			if tvParent.ID != "" {
+				if tvParent.Type == model.TypeSeason && item.SeasonID != tvParent.ID {
+					return false
+				}
+				if tvParent.Type == model.TypeSeries && (item.SeriesID != tvParent.ID || (!recursive && item.Type != model.TypeSeason)) {
+					return false
+				}
+			}
+			if tvParent.ID == "" && parentFound && !recursive && len(includeTypes) == 0 && item.SeriesID != "" {
+				return false
+			}
+			if item.IsTVContainer() && containsFold(includeTypes, "Video") && !containsFold(includeTypes, item.Type) {
 				return false
 			}
 			if len(includeTypes) > 0 && !containsFold(includeTypes, item.Type) && !containsFold(includeTypes, "Video") {
@@ -137,7 +156,7 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	personCandidates := make([]model.Person, 0)
-	if includePeople && (len(includeTypes) == 0 || containsFold(includeTypes, "Person")) {
+	if tvParent.ID == "" && includePeople && (len(includeTypes) == 0 || containsFold(includeTypes, "Person")) {
 		collectPerson := func(person model.Person) {
 			if search != "" && !strings.Contains(strings.ToLower(person.Name+" "+person.OriginalName), search) {
 				return
@@ -208,7 +227,11 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 	for _, person := range personCandidates {
 		items = append(items, s.jellyfinPersonItem(person, "", nil))
 	}
-	sortJellyfinItems(items, query.Get("SortBy"), query.Get("SortOrder"), userData)
+	if tvParent.ID != "" && (query.Get("SortBy") == "" || strings.EqualFold(query.Get("SortBy"), "IndexNumber")) {
+		sortJellyfinTVItems(items, query.Get("SortOrder"))
+	} else {
+		sortJellyfinItems(items, query.Get("SortBy"), query.Get("SortOrder"), userData)
+	}
 	start := queryInt(r, "StartIndex", 0)
 	limit := queryInt(r, "Limit", 112)
 	sortFields := splitCSV(query.Get("SortBy"))
@@ -232,7 +255,7 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		strings.EqualFold(strings.TrimSpace(query.Get("SortBy")), "Random") {
 		total = 0
 	}
-	jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: page, TotalRecordCount: total})
+	jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: page, TotalRecordCount: total, StartIndex: max(0, start)})
 }
 
 func jellyfinItemQueryTypes(includeTypes []string) []string {
@@ -423,16 +446,19 @@ func (s *Server) handleJellyfinAncestors(w http.ResponseWriter, r *http.Request)
 		jellyfinError(w, http.StatusNotFound, "item not found")
 		return
 	}
-	for _, library := range s.currentLibraries() {
-		if library.ID == item.LibraryID {
-			jellyfinWriteJSON(w, http.StatusOK, []jellyfinItem{{
-				ID: userstore.PublicLibraryID(library.ID), Name: library.Name,
-				Type: "CollectionFolder", CollectionType: "movies", CanDelete: false,
-			}})
-			return
+	ancestors := make([]jellyfinItem, 0, 3)
+	for _, parentID := range []string{item.SeasonID, item.SeriesID} {
+		if parent, found := ix.Item(parentID); found && parent.ID != item.ID {
+			ancestors = append(ancestors, s.jellyfinItem(parent, "", nil))
 		}
 	}
-	jellyfinWriteJSON(w, http.StatusOK, []jellyfinItem{})
+	for _, library := range s.currentLibraries() {
+		if library.ID == item.LibraryID {
+			ancestors = append(ancestors, s.jellyfinLibraryItem(library))
+			break
+		}
+	}
+	jellyfinWriteJSON(w, http.StatusOK, ancestors)
 }
 
 func (s *Server) handleJellyfinItemImage(w http.ResponseWriter, r *http.Request) {

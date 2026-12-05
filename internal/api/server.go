@@ -305,6 +305,7 @@ func (s *Server) ReloadIndex(ctx context.Context) error {
 			s.log.Warn("load video features failed", "error", err)
 		} else {
 			features = loaded
+			s.adoptLegacyFeatures(ctx, snapshot.Items, features)
 		}
 	}
 	built, err := index.BuildWithFeaturesContext(ctx, snapshot.Items, snapshot.People, features)
@@ -471,6 +472,10 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/tokens/{id}/secret", s.requireBearer(accessAdmin, s.handleTokenSecret))
 	s.route(mux, "DELETE /api/v1/tokens/{id}", s.requireBearer(accessAdmin, s.handleTokenRevoke))
 	s.route(mux, "POST /api/v1/jellyfin/history-sync", s.requireBearer(accessAdmin, s.handleJellyfinHistorySync))
+	s.route(mux, "POST /api/v1/plans", s.requireBearer(accessAdmin, s.handlePlanCreate))
+	s.route(mux, "GET /api/v1/plans/{id}", s.requireBearer(accessAdmin, s.handlePlanGet))
+	s.route(mux, "POST /api/v1/plans/{id}/apply", s.requireBearer(accessAdmin, s.handlePlanApply))
+	s.route(mux, "GET /api/v1/operations", s.requireBearer(accessAdmin, s.handleOperations))
 
 	// 媒体库列表与单库统计。
 	s.route(mux, "GET /api/v1/libraries", s.require(accessRead, s.handleLibraries))

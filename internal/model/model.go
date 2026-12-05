@@ -10,6 +10,7 @@ import "sort"
 const (
 	TypeMovie   = "Movie"
 	TypeSeries  = "Series"
+	TypeSeason  = "Season"
 	TypeEpisode = "Episode"
 )
 
@@ -33,7 +34,7 @@ const (
 	ImageExtraFanart = "ExtraFanart"
 )
 
-// Item 是一个可管理的媒体条目（影片 / 剧集 / 分集）。
+// Item 是一个可管理的媒体条目（影片 / 剧集 / 季 / 分集）。
 //
 // 路径派生的 ID 保证了同一文件重扫后 ID 不变；文件改名会改变 ID，
 // 身份合并机制（item_aliases）负责把用户数据迁移过去。
@@ -53,12 +54,17 @@ type Item struct {
 	RuntimeTicks    int64             `json:"runtime_ticks,omitempty"`
 	Container       string            `json:"container,omitempty"`
 	SizeBytes       int64             `json:"size_bytes,omitempty"`
+	MediaMtimeNS    int64             `json:"-"`
 	Path            string            `json:"path"`
 	Folder          string            `json:"folder"`
 	DateCreated     string            `json:"date_created,omitempty"`
 	DateModified    string            `json:"date_modified,omitempty"`
 	NFOPath         string            `json:"nfo_path,omitempty"`
 	Series          string            `json:"series,omitempty"`
+	SeriesID        string            `json:"series_id,omitempty"`
+	SeasonID        string            `json:"season_id,omitempty"`
+	SeasonNumber    *int              `json:"season_number,omitempty"`
+	EpisodeNumber   *int              `json:"episode_number,omitempty"`
 	CollectionType  string            `json:"collection_type,omitempty"`
 	ProviderIDs     map[string]string `json:"provider_ids,omitempty"`
 	Tags            []string          `json:"tags,omitempty"`
@@ -71,6 +77,10 @@ type Item struct {
 	People  []ItemPerson  `json:"people,omitempty"`
 	Images  []Image       `json:"images,omitempty"`
 	Sources []MediaSource `json:"media_sources,omitempty"`
+}
+
+func (item Item) IsTVContainer() bool {
+	return item.Type == TypeSeries || item.Type == TypeSeason
 }
 
 // ItemPerson 是条目与人物的关联（职业即 type）。
@@ -112,14 +122,15 @@ type Image struct {
 
 // MediaSource 是条目的一个媒体文件（多版本场景下同一条目可有多个源）。
 type MediaSource struct {
-	ID        string        `json:"id"`
-	ItemID    string        `json:"item_id"`
-	Name      string        `json:"name,omitempty"`
-	Container string        `json:"container,omitempty"`
-	Size      int64         `json:"size,omitempty"`
-	Bitrate   int64         `json:"bitrate,omitempty"`
-	Path      string        `json:"path"`
-	Streams   []MediaStream `json:"media_streams,omitempty"`
+	ID           string        `json:"id"`
+	ItemID       string        `json:"item_id"`
+	Name         string        `json:"name,omitempty"`
+	Container    string        `json:"container,omitempty"`
+	Size         int64         `json:"size,omitempty"`
+	Bitrate      int64         `json:"bitrate,omitempty"`
+	RuntimeTicks int64         `json:"runtime_ticks,omitempty"`
+	Path         string        `json:"path"`
+	Streams      []MediaStream `json:"media_streams,omitempty"`
 }
 
 // MediaStream 描述媒体源中的视频、音频或字幕轨道。

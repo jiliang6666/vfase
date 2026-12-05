@@ -76,7 +76,17 @@ type jellyfinMediaSource struct {
 
 type jellyfinItem struct {
 	ID                      string                `json:"Id"`
+	ParentID                string                `json:"ParentId,omitempty"`
+	SeriesID                string                `json:"SeriesId,omitempty"`
+	SeriesName              string                `json:"SeriesName,omitempty"`
+	SeasonID                string                `json:"SeasonId,omitempty"`
+	SeasonName              string                `json:"SeasonName,omitempty"`
+	IndexNumber             *int                  `json:"IndexNumber,omitempty"`
+	ParentIndexNumber       *int                  `json:"ParentIndexNumber,omitempty"`
+	IsFolder                bool                  `json:"IsFolder,omitempty"`
+	MediaType               string                `json:"MediaType,omitempty"`
 	Name                    string                `json:"Name"`
+	Path                    string                `json:"Path,omitempty"`
 	Type                    string                `json:"Type"`
 	CollectionType          string                `json:"CollectionType,omitempty"`
 	Overview                string                `json:"Overview,omitempty"`
@@ -107,6 +117,7 @@ type jellyfinItem struct {
 type jellyfinItemPage struct {
 	Items            []jellyfinItem `json:"Items"`
 	TotalRecordCount int            `json:"TotalRecordCount"`
+	StartIndex       int            `json:"StartIndex"`
 }
 
 type jellyfinUser struct {
@@ -194,6 +205,10 @@ func (s *Server) jellyfinItem(item model.Item, userID string, userData map[strin
 		Genres:          append([]string(nil), item.Genres...),
 		CanDelete:       true,
 	}
+	s.setJellyfinTVFields(&out, item)
+	if len(item.Sources) > 0 {
+		out.Path = item.Path
+	}
 	if out.SortName == "" {
 		out.SortName = item.Name
 	}
@@ -251,6 +266,9 @@ func (s *Server) jellyfinPersonItem(person model.Person, userID string, userData
 }
 
 func (s *Server) jellyfinSources(item model.Item) []jellyfinMediaSource {
+	if item.IsTVContainer() {
+		return nil
+	}
 	sources := item.Sources
 	if len(sources) == 0 && item.Path != "" {
 		sources = []model.MediaSource{{
@@ -268,7 +286,7 @@ func (s *Server) jellyfinSources(item model.Item) []jellyfinMediaSource {
 		streams, defaultAudio, defaultSub := jellyfinMediaStreams(item.ID, source)
 		out = append(out, jellyfinMediaSource{
 			ID: source.ID, Name: source.Name, Container: container,
-			RunTimeTicks: item.RuntimeTicks, Size: source.Size, Bitrate: source.Bitrate,
+			RunTimeTicks: mediaRuntimeTicks(item, source), Size: source.Size, Bitrate: source.Bitrate,
 			SupportsDirectPlay: source.Path != "", SupportsDirectStream: source.Path != "",
 			SupportsTranscoding:        canTranscode && source.Path != "",
 			DefaultAudioStreamIndex:    defaultAudio,

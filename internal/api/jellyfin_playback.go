@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,12 +54,8 @@ func (s *Server) handleJellyfinPlaybackInfo(w http.ResponseWriter, r *http.Reque
 		jellyfinError(w, http.StatusNotFound, "item not found")
 		return
 	}
-	user, ok := s.jellyfinUserForRequest(r, "")
-	if !ok {
-		jellyfinError(w, http.StatusUnauthorized, "unknown user")
-		return
-	}
 	var body struct {
+		UserID               string                 `json:"UserId"`
 		MediaSourceID        string                 `json:"MediaSourceId"`
 		AudioStreamIndex     *int                   `json:"AudioStreamIndex"`
 		SubtitleStreamIndex  *int                   `json:"SubtitleStreamIndex"`
@@ -69,11 +67,16 @@ func (s *Server) handleJellyfinPlaybackInfo(w http.ResponseWriter, r *http.Reque
 		AllowAudioStreamCopy *bool                  `json:"AllowAudioStreamCopy"`
 		DeviceProfile        *jellyfinDeviceProfile `json:"DeviceProfile"`
 	}
-	if r.ContentLength > 0 {
+	if r.ContentLength != 0 {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 			jellyfinError(w, http.StatusBadRequest, "invalid playback info body")
 			return
 		}
+	}
+	user, ok := s.jellyfinUserForRequest(r, body.UserID)
+	if !ok {
+		jellyfinError(w, http.StatusUnauthorized, "unknown user")
+		return
 	}
 	if body.AudioStreamIndex == nil {
 		index, err := queryAudioStreamIndex(r)
@@ -144,6 +147,9 @@ func (s *Server) handleJellyfinPlaybackInfo(w http.ResponseWriter, r *http.Reque
 		if dto.SupportsTranscoding {
 			dto.TranscodingURL = buildJellyfinTranscodingURL(item.ID, dto.ID, playSessionID, decision, negReq, segLen,
 				dto.DefaultAudioStreamIndex, dto.DefaultSubtitleStreamIndex)
+			if user.ID != userstore.DefaultUserID {
+				dto.TranscodingURL += "&UserId=" + url.QueryEscape(user.ID)
+			}
 		}
 		if len(compatible) == 0 {
 			primaryDecision = decision
@@ -325,15 +331,53 @@ func (s *Server) handleJellyfinMasterPlaylist(w http.ResponseWriter, r *http.Req
 		jellyfinError(w, http.StatusNotFound, "media source not found")
 		return
 	}
+	user, ok := s.jellyfinUserForRequest(r, "")
+	if !ok {
+		jellyfinError(w, http.StatusUnauthorized, "unknown user")
+		return
+	}
+	params := r.URL.Query()
+	playSessionID := firstNonEmpty(strings.TrimSpace(params.Get("PlaySessionId")), strings.TrimSpace(params.Get("play_session_id")))
+	if playSessionID == "" {
+		playSessionID = randomID()
+	}
+	params.Set("PlaySessionId", jellyfinEncodingID(user.ID, playSessionID))
+	r = r.Clone(r.Context())
+	r.URL.RawQuery = params.Encode()
 	if err := s.serveMasterPlaylist(w, r, item, source, false); err != nil {
 		writeJellyfinTranscodeError(w, err)
 	}
 }
 
 func (s *Server) handleJellyfinHLSFile(w http.ResponseWriter, r *http.Request) {
-	if err := s.serveHLSFile(w, r, r.PathValue("id"), r.PathValue("sessionId"), r.PathValue("file")); err != nil {
+	hlsID := r.PathValue("sessionId")
+	userID := userstore.DefaultUserID
+	if scoped, ok := strings.CutPrefix(hlsID, jellyfinEncodingPrefix); ok {
+		owner, _, found := strings.Cut(scoped, "-")
+		decoded, err := hex.DecodeString(owner)
+		if !found || err != nil || len(decoded) == 0 {
+			jellyfinError(w, http.StatusNotFound, "playback session not found")
+			return
+		}
+		userID = string(decoded)
+	}
+	if _, ok := s.jellyfinUserForRequest(r, userID); !ok {
+		jellyfinError(w, http.StatusNotFound, "playback session not found")
+		return
+	}
+	if err := s.serveHLSFile(w, r, r.PathValue("id"), hlsID, r.PathValue("file")); err != nil {
 		writeJellyfinTranscodeError(w, err)
 	}
+}
+
+const jellyfinEncodingPrefix = "jellyfin-user-"
+
+func jellyfinEncodingID(userID, playSessionID string) string {
+	// Preserve the built-in account's existing session IDs for playback management.
+	if userID == userstore.DefaultUserID && !strings.HasPrefix(playSessionID, jellyfinEncodingPrefix) {
+		return playSessionID
+	}
+	return jellyfinEncodingPrefix + hex.EncodeToString([]byte(userID)) + "-" + fmt.Sprintf("%x", sha256.Sum256([]byte(playSessionID)))
 }
 
 func writeJellyfinTranscodeError(w http.ResponseWriter, err error) {
@@ -354,6 +398,7 @@ func writeJellyfinTranscodeError(w http.ResponseWriter, err error) {
 }
 
 type jellyfinPlaybackReport struct {
+	UserID         string `json:"UserId"`
 	ItemID         string `json:"ItemId"`
 	PlaySessionID  string `json:"PlaySessionId"`
 	PlaylistItemID string `json:"PlaylistItemId"`
@@ -364,7 +409,7 @@ type jellyfinPlaybackReport struct {
 
 func (s *Server) decodePlaybackReport(w http.ResponseWriter, r *http.Request) (jellyfinPlaybackReport, bool) {
 	var body jellyfinPlaybackReport
-	if r.ContentLength <= 0 {
+	if r.ContentLength == 0 {
 		return body, true
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
@@ -383,7 +428,7 @@ func (s *Server) handleJellyfinSessionStart(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	user, ok := s.jellyfinUserForRequest(r, "")
+	user, ok := s.jellyfinUserForRequest(r, body.UserID)
 	if !ok {
 		jellyfinError(w, http.StatusUnauthorized, "unknown user")
 		return
@@ -406,7 +451,11 @@ func (s *Server) handleJellyfinSessionStart(w http.ResponseWriter, r *http.Reque
 		Paused:     body.IsPaused != nil && *body.IsPaused,
 		PlayMethod: body.PlayMethod, StartedAt: time.Now().Unix(),
 	}, body.PositionTicks); err != nil {
-		jellyfinError(w, http.StatusInternalServerError, "failed to start playback")
+		if errors.Is(err, userstore.ErrNotFound) {
+			jellyfinError(w, http.StatusNotFound, "playback session not found")
+		} else {
+			jellyfinError(w, http.StatusInternalServerError, "failed to start playback")
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -421,11 +470,16 @@ func (s *Server) handleJellyfinSessionProgress(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	user, ok := s.jellyfinUserForRequest(r, body.UserID)
+	if !ok {
+		jellyfinError(w, http.StatusUnauthorized, "unknown user")
+		return
+	}
 	progress := userstore.SessionProgress{PositionTicks: body.PositionTicks, Paused: body.IsPaused}
 	if body.PlayMethod != "" {
 		progress.PlayMethod = &body.PlayMethod
 	}
-	if err := s.users.UpdateSession(r.Context(), body.PlaySessionID, progress); err != nil {
+	if err := s.users.UpdateUserSession(r.Context(), user.ID, body.PlaySessionID, progress); err != nil {
 		if errors.Is(err, userstore.ErrNotFound) {
 			jellyfinError(w, http.StatusNotFound, "playback session not found")
 		} else {
@@ -434,7 +488,7 @@ func (s *Server) handleJellyfinSessionProgress(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if s.transcoder != nil {
-		s.transcoder.Touch(body.PlaySessionID)
+		s.transcoder.Touch(jellyfinEncodingID(user.ID, body.PlaySessionID))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -452,12 +506,21 @@ func (s *Server) handleJellyfinSessionStopped(w http.ResponseWriter, r *http.Req
 		jellyfinError(w, http.StatusBadRequest, "PlaySessionId is required")
 		return
 	}
-	if s.transcoder != nil {
-		s.transcoder.Stop(body.PlaySessionID)
-	}
-	if err := s.users.StopSession(r.Context(), body.PlaySessionID, body.PositionTicks); err != nil {
-		jellyfinError(w, http.StatusInternalServerError, "failed to stop playback")
+	user, ok := s.jellyfinUserForRequest(r, body.UserID)
+	if !ok {
+		jellyfinError(w, http.StatusUnauthorized, "unknown user")
 		return
+	}
+	if err := s.users.StopUserSession(r.Context(), user.ID, body.PlaySessionID, body.PositionTicks); err != nil {
+		if errors.Is(err, userstore.ErrNotFound) {
+			jellyfinError(w, http.StatusNotFound, "playback session not found")
+		} else {
+			jellyfinError(w, http.StatusInternalServerError, "failed to stop playback")
+		}
+		return
+	}
+	if s.transcoder != nil {
+		s.transcoder.Stop(jellyfinEncodingID(user.ID, body.PlaySessionID))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -472,12 +535,14 @@ func (s *Server) handleJellyfinSessionPing(w http.ResponseWriter, r *http.Reques
 		jellyfinError(w, http.StatusBadRequest, "PlaySessionId is required")
 		return
 	}
-	touchedTranscode := s.transcoder != nil && s.transcoder.Touch(playSessionID)
-	if err := s.users.PingSession(r.Context(), playSessionID); err != nil {
-		if touchedTranscode {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+	user, ok := s.jellyfinUserForRequest(r, "")
+	if !ok {
+		jellyfinError(w, http.StatusUnauthorized, "unknown user")
+		return
+	}
+	err := s.users.PingUserSession(r.Context(), user.ID, playSessionID)
+	touchedTranscode := s.transcoder != nil && s.transcoder.Touch(jellyfinEncodingID(user.ID, playSessionID))
+	if err != nil && !touchedTranscode {
 		jellyfinError(w, http.StatusNotFound, "playback session not found")
 		return
 	}
@@ -526,7 +591,12 @@ func (s *Server) handleJellyfinSessions(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleJellyfinStopEncoding(w http.ResponseWriter, r *http.Request) {
 	if playSessionID := strings.TrimSpace(r.URL.Query().Get("PlaySessionId")); playSessionID != "" && s.transcoder != nil {
-		s.transcoder.Stop(playSessionID)
+		user, ok := s.jellyfinUserForRequest(r, "")
+		if !ok {
+			jellyfinError(w, http.StatusUnauthorized, "unknown user")
+			return
+		}
+		s.transcoder.Stop(jellyfinEncodingID(user.ID, playSessionID))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

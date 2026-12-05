@@ -83,6 +83,7 @@ func (s *Server) registerJellyfinRoutes(mux *http.ServeMux) {
 	s.jellyfinRoute(mux, "GET /System/Configuration", accessRead, s.handleJellyfinSystemConfiguration)
 	s.jellyfinRoute(mux, "GET /Users", accessRead, s.handleJellyfinUsers)
 	s.jellyfinRoute(mux, "GET /Users/Me", accessUser, s.handleJellyfinUsersMe)
+	s.jellyfinRoute(mux, "POST /Users/New", accessAdmin, s.handleJellyfinCreateUser)
 	s.jellyfinRoute(mux, "POST /Users/AuthenticateByName", accessWrite, s.handleJellyfinAuthenticate)
 
 	s.jellyfinRoute(mux, "GET /UserViews", accessRead, s.handleJellyfinViews)
@@ -92,6 +93,9 @@ func (s *Server) registerJellyfinRoutes(mux *http.ServeMux) {
 	s.jellyfinRoute(mux, "GET /Users/{userId}/Items/Resume", accessRead, s.handleJellyfinResume)
 
 	s.jellyfinRoute(mux, "GET /Items", accessRead, s.handleJellyfinItems)
+	s.jellyfinRoute(mux, "GET /Users/{userId}/Items", accessRead, s.handleJellyfinItems)
+	s.jellyfinRoute(mux, "GET /Shows/{seriesId}/Seasons", accessRead, s.handleJellyfinSeasons)
+	s.jellyfinRoute(mux, "GET /Shows/{seriesId}/Episodes", accessRead, s.handleJellyfinEpisodes)
 	s.jellyfinRoute(mux, "GET /Items/Filters", accessRead, s.handleJellyfinFilters)
 	s.jellyfinRoute(mux, "GET /Items/{id}", accessRead, s.handleJellyfinItem)
 	s.jellyfinRoute(mux, "GET /Users/{userId}/Items/{id}", accessRead, s.handleJellyfinItem)
@@ -173,22 +177,40 @@ func (s *Server) handleJellyfinUsers(w http.ResponseWriter, r *http.Request) {
 		jellyfinError(w, http.StatusServiceUnavailable, "user store unavailable")
 		return
 	}
+	credential, _ := s.jellyfinCredential(r)
+	out := make([]jellyfinUser, 0)
+	if credential.level < accessWrite {
+		userID := credential.userID
+		if userID == "" {
+			userID = userstore.DefaultUserID
+		}
+		user, err := s.users.User(r.Context(), userID)
+		if err == nil {
+			out = append(out, jellyfinLocalUser(user))
+		} else if !errors.Is(err, userstore.ErrNotFound) {
+			jellyfinError(w, http.StatusInternalServerError, "failed to list users")
+			return
+		}
+		jellyfinWriteJSON(w, http.StatusOK, out)
+		return
+	}
 	users, err := s.users.Users(r.Context())
 	if err != nil {
 		jellyfinError(w, http.StatusInternalServerError, "failed to list users")
 		return
 	}
-	out := make([]jellyfinUser, 0, len(users))
+	seen := make(map[string]bool, len(users))
 	for _, user := range users {
-		out = append(out, jellyfinUser{ID: user.ID, Name: user.Name})
+		out = append(out, jellyfinLocalUser(user))
+		seen[user.ID] = true
 	}
-	if credential, _ := s.jellyfinCredential(r); credential.level == accessAdmin {
-		imported, err := s.users.HistoryUsers(r.Context())
-		if err != nil {
-			jellyfinError(w, http.StatusInternalServerError, "failed to list imported users")
-			return
-		}
-		for _, user := range imported {
+	imported, err := s.users.HistoryUsers(r.Context())
+	if err != nil {
+		jellyfinError(w, http.StatusInternalServerError, "failed to list imported users")
+		return
+	}
+	for _, user := range imported {
+		if !seen[user.ID] {
 			out = append(out, jellyfinUser{ID: user.ID, Name: user.Name,
 				LastLoginDate: user.LastLoginDate, LastActivityDate: user.LastActivityDate})
 		}
@@ -202,7 +224,7 @@ func (s *Server) handleJellyfinUsersMe(w http.ResponseWriter, r *http.Request) {
 		jellyfinError(w, http.StatusUnauthorized, "unknown user")
 		return
 	}
-	jellyfinWriteJSON(w, http.StatusOK, jellyfinUser{ID: user.ID, Name: user.Name})
+	jellyfinWriteJSON(w, http.StatusOK, jellyfinLocalUser(user))
 }
 
 func (s *Server) handleJellyfinAuthenticate(w http.ResponseWriter, r *http.Request) {
@@ -233,7 +255,7 @@ func (s *Server) handleJellyfinAuthenticate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinAuthResult{
-		User:        jellyfinUser{ID: user.ID, Name: user.Name},
+		User:        jellyfinLocalUser(user),
 		AccessToken: token,
 		ServerID:    "2b4d13a8b8174ba2af8cd38d4adc5f6c",
 	})
@@ -243,39 +265,48 @@ func (s *Server) jellyfinUserForRequest(r *http.Request, explicit string) (users
 	if s.users == nil {
 		return userstore.User{}, false
 	}
-	if explicit == "" {
-		explicit = r.PathValue("userId")
+	for _, id := range []string{r.PathValue("userId"), r.URL.Query().Get("UserId")} {
+		if id == "" {
+			continue
+		}
+		if explicit != "" && explicit != id {
+			return userstore.User{}, false
+		}
+		explicit = id
 	}
-	if explicit == "" {
-		explicit = r.URL.Query().Get("UserId")
-	}
-	if explicit == "" {
-		credential, _ := s.jellyfinCredential(r)
+	credential, _ := s.jellyfinCredential(r)
+	if credential.userID != "" {
+		if explicit != "" && explicit != credential.userID {
+			return userstore.User{}, false
+		}
 		explicit = credential.userID
 	}
 	if explicit == "" {
 		explicit = userstore.DefaultUserID
 	}
+	if credential.level < accessUser && explicit != userstore.DefaultUserID {
+		return userstore.User{}, false
+	}
 	user, err := s.users.User(r.Context(), explicit)
-	if errors.Is(err, userstore.ErrNotFound) {
-		credential, _ := s.jellyfinCredential(r)
-		if credential.level == accessAdmin {
-			user, err = s.users.HistoryUser(r.Context(), explicit)
-		}
+	if errors.Is(err, userstore.ErrNotFound) && credential.level >= accessWrite {
+		user, err = s.users.HistoryUser(r.Context(), explicit)
 	}
 	return user, err == nil
 }
 
 func (s *Server) handleJellyfinViews(w http.ResponseWriter, r *http.Request) {
+	if r.PathValue("userId") != "" || r.URL.Query().Get("UserId") != "" {
+		if _, ok := s.jellyfinUserForRequest(r, ""); !ok {
+			jellyfinError(w, http.StatusUnauthorized, "unknown user")
+			return
+		}
+	}
 	items := make([]jellyfinItem, 0, len(s.currentLibraries()))
 	for _, library := range s.currentLibraries() {
 		if !library.IsEnabled() {
 			continue
 		}
-		items = append(items, jellyfinItem{
-			ID: userstore.PublicLibraryID(library.ID), Name: library.Name,
-			Type: "CollectionFolder", CollectionType: "movies", CanDelete: false,
-		})
+		items = append(items, s.jellyfinLibraryItem(library))
 	}
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: items, TotalRecordCount: len(items)})
 }

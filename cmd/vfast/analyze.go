@@ -112,6 +112,16 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return 1
 	}
 	defer features.Close()
+	lock, err := features.TryAnalysisLock(true)
+	if errors.Is(err, featurestore.ErrAnalysisRunning) {
+		fmt.Fprintln(stdout, "analysis: skipped because video analysis is already running")
+		return 0
+	}
+	if err != nil {
+		logger.Error("lock analysis failed", "error", err)
+		return 1
+	}
+	defer lock.Close()
 	if err := features.Migrate(ctx); err != nil {
 		logger.Error("migrate analysis db failed", "error", err)
 		return 1
@@ -134,14 +144,23 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 
 	var targets []model.Item
 	for _, item := range snapshot.Items {
-		if *libraryID != "" && item.LibraryID != *libraryID {
+		if item.IsTVContainer() || (*libraryID != "" && item.LibraryID != *libraryID) {
 			continue
 		}
 		if !*force {
 			value, ok := byItem[item.ID]
-			if ok && value.Fingerprint == item.Fingerprint &&
-				value.Version == feature.Version && value.Status == "ok" {
+			if ok && value.Matches(item) {
 				continue
+			}
+			if ok {
+				media, err := features.AdoptLegacy(ctx, item, value)
+				if err != nil {
+					logger.Error("adopt legacy feature failed", "item_id", item.ID, "error", err)
+					return 1
+				}
+				if media != "" {
+					continue
+				}
 			}
 		}
 		targets = append(targets, item)
@@ -183,6 +202,7 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 				return
 			}
 			started := time.Now().Unix()
+			media := feature.MediaFingerprintOf(item)
 			value, err := extractor.Extract(ctx, item.Path)
 			if err != nil {
 				if ctx.Err() == nil {
@@ -195,6 +215,7 @@ func runAnalyze(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			} else {
 				value.ItemID = item.ID
 				value.Fingerprint = item.Fingerprint
+				value.MediaFingerprint = media
 				if err := features.Save(ctx, value); err != nil {
 					logger.Warn("save feature failed", "item_id", item.ID, "error", err)
 					failCount.Add(1)

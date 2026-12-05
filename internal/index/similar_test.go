@@ -385,3 +385,30 @@ func featureValue(id, fingerprint string, visual []float32, hashes []uint64) fea
 		Status:      "ok",
 	}
 }
+
+// 扫描指纹变化（sidecar 或算法调整）不应该让已分析统计归零：特征按媒体身份判定。
+func TestAnalyzedCountSurvivesScanFingerprintChange(t *testing.T) {
+	items := []model.Item{{
+		ID: "a", Name: "A", LibraryID: "lib", Type: model.TypeMovie,
+		Fingerprint: "scan-1", Path: "/media/a.mkv", SizeBytes: 100,
+	}}
+	value := featureValue("a", "scan-1", []float32{1, 0, 0}, nil)
+	value.MediaFingerprint = feature.MediaFingerprintOf(items[0])
+	base := BuildWithFeatures(items, nil, []feature.Feature{value})
+	if stats := base.Stats(); stats.Analyzed != 1 {
+		t.Fatalf("analyzed = %d, want 1", stats.Analyzed)
+	}
+	rescanned := []model.Item{items[0]}
+	rescanned[0].Fingerprint = "scan-2"
+	if stats := BuildWithFeatures(rescanned, nil, []feature.Feature{value}).Stats(); stats.Analyzed != 1 {
+		t.Fatalf("analyzed after scan change = %d, want 1", stats.Analyzed)
+	}
+	replaced := []model.Item{rescanned[0]}
+	replaced[0].MediaMtimeNS = 1000
+	if stats := BuildWithFeatures(replaced, nil, []feature.Feature{value}).Stats(); stats.Analyzed != 0 {
+		t.Fatalf("analyzed after media change = %d, want 0", stats.Analyzed)
+	}
+	if stats := base.WithUpsertedItem(replaced[0]).Stats(); stats.Analyzed != 0 {
+		t.Fatalf("incremental analyzed after media change = %d, want 0", stats.Analyzed)
+	}
+}

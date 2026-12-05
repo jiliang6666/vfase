@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS items (
   runtime_ticks INTEGER,
   container TEXT,
   size_bytes INTEGER,
+  media_mtime_ns INTEGER NOT NULL DEFAULT 0,
   path TEXT NOT NULL,
   folder TEXT NOT NULL,
   date_created TEXT,
@@ -108,6 +109,7 @@ CREATE TABLE IF NOT EXISTS media_sources (
   container TEXT,
   size INTEGER,
   bitrate INTEGER NOT NULL DEFAULT 0,
+  runtime_ticks INTEGER NOT NULL DEFAULT 0,
   path TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_media_sources_item ON media_sources(item_id);

@@ -48,17 +48,13 @@ func (s *Server) handleJellyfinUserDataPost(w http.ResponseWriter, r *http.Reque
 		jellyfinError(w, http.StatusServiceUnavailable, "user store unavailable")
 		return
 	}
-	user, ok := s.jellyfinUserForRequest(r, "")
-	if !ok {
-		jellyfinError(w, http.StatusUnauthorized, "unknown user")
-		return
-	}
 	itemID := r.PathValue("itemId")
 	if !s.jellyfinItemExists(itemID) {
 		jellyfinError(w, http.StatusNotFound, "item not found")
 		return
 	}
 	var body struct {
+		UserID                string  `json:"UserId"`
 		PlaybackPositionTicks *int64  `json:"PlaybackPositionTicks"`
 		IsFavorite            *bool   `json:"IsFavorite"`
 		Played                *bool   `json:"Played"`
@@ -67,6 +63,11 @@ func (s *Server) handleJellyfinUserDataPost(w http.ResponseWriter, r *http.Reque
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		jellyfinError(w, http.StatusBadRequest, "invalid user data body")
+		return
+	}
+	user, ok := s.jellyfinUserForRequest(r, body.UserID)
+	if !ok {
+		jellyfinError(w, http.StatusUnauthorized, "unknown user")
 		return
 	}
 	patch := model.UserData{}

@@ -112,6 +112,29 @@ func openAnalyzeStore(t *testing.T, dataDir string) *featurestore.Store {
 	return store
 }
 
+func TestRunAnalyzeSkipsWhileWorkerRuns(t *testing.T) {
+	dataDir := t.TempDir()
+	configPath := writeAnalyzeConfig(t, dataDir)
+	seedAnalyzeItems(t, dataDir, []model.Item{analyzeTestItem("a", "lib", "fa", 1)})
+	store := openAnalyzeStore(t, dataDir)
+	defer store.Close()
+	lock, err := store.TryAnalysisLock(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"analyze", "-config", configPath, "-force"}, &out, &errOut); code != 0 ||
+		!strings.Contains(out.String(), "analysis: skipped because video analysis is already running") {
+		t.Fatalf("busy analysis exit = %d, stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	stats, err := store.Stats(context.Background())
+	if err != nil || stats.Total != 0 || stats.Failed != 0 {
+		t.Fatalf("busy analysis changed the store: %+v, %v", stats, err)
+	}
+}
+
 func TestRunAnalyzeSelectionAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
@@ -518,4 +541,153 @@ func TestRunAnalyzeSetupFailures(t *testing.T) {
 			t.Fatalf("load catalog output = %q", out.String())
 		}
 	})
+}
+
+// 扫描指纹变化不应该让已分析的视频重新排队：特征按媒体身份判定。
+func TestRunAnalyzeSkipsAnalyzedAfterScanChange(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := writeAnalyzeConfig(t, dataDir)
+	videoPath := filepath.Join(dataDir, "a.mkv")
+	if err := os.WriteFile(videoPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	item := analyzeTestItem("a", "lib", "fa", 100)
+	item.Path = videoPath
+	item.SizeBytes = 5
+	seedAnalyzeItems(t, dataDir, []model.Item{item})
+	features := openAnalyzeStore(t, dataDir)
+	if err := features.Save(context.Background(), feature.Feature{
+		ItemID:           "a",
+		Fingerprint:      "fa",
+		MediaFingerprint: feature.MediaFingerprintOf(item),
+		Version:          feature.Version,
+		Visual:           []float32{1},
+		Status:           "ok",
+		AnalyzedAt:       time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	features.Close()
+
+	catalogStore, err := catalog.Open(filepath.Join(dataDir, "catalog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.DB().ExecContext(context.Background(),
+		`UPDATE items SET fingerprint = ? WHERE id = ?`, "changed-fingerprint", "a"); err != nil {
+		t.Fatal(err)
+	}
+	catalogStore.Close()
+
+	ffmpeg, ffprobe := fakeAnalyzeTools(t, false)
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{
+		"analyze", "-config", configPath, "-ffmpeg", ffmpeg, "-ffprobe", ffprobe,
+	}, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "analysis: no pending items") {
+		t.Fatalf("analyze = %d %q %s", code, out.String(), errOut.String())
+	}
+}
+
+// 存量特征没有媒体身份：视频没被修改时直接沿用，不重新跑 ffmpeg。
+func TestRunAnalyzeAdoptsLegacyFeature(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := writeAnalyzeConfig(t, dataDir)
+	videoPath := filepath.Join(dataDir, "a.mkv")
+	if err := os.WriteFile(videoPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	item := analyzeTestItem("a", "lib", "fa", 100)
+	item.Path = videoPath
+	item.SizeBytes = 5
+	seedAnalyzeItems(t, dataDir, []model.Item{item})
+	features := openAnalyzeStore(t, dataDir)
+	if err := features.Save(context.Background(), feature.Feature{
+		ItemID:      "a",
+		Fingerprint: "old-fingerprint",
+		Version:     feature.Version,
+		Visual:      []float32{1},
+		Status:      "ok",
+		AnalyzedAt:  time.Now().Unix() + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	features.Close()
+
+	ffmpeg, ffprobe := fakeAnalyzeTools(t, false)
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{
+		"analyze", "-config", configPath, "-ffmpeg", ffmpeg, "-ffprobe", ffprobe,
+	}, &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "analysis: no pending items") {
+		t.Fatalf("analyze = %d %q %s", code, out.String(), errOut.String())
+	}
+	features = openAnalyzeStore(t, dataDir)
+	defer features.Close()
+	value, ok, err := features.Get(context.Background(), "a")
+	if err != nil || !ok {
+		t.Fatalf("feature missing: ok=%v err=%v", ok, err)
+	}
+	if value.Fingerprint != "fa" {
+		t.Fatalf("adopted fingerprint = %q, want fa", value.Fingerprint)
+	}
+	if value.MediaFingerprint != feature.MediaFingerprintOf(item) {
+		t.Fatalf("adopted media fingerprint = %q", value.MediaFingerprint)
+	}
+}
+
+func TestRunAnalyzeLegacyAdoptionFailure(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := writeAnalyzeConfig(t, dataDir)
+	videoPath := filepath.Join(dataDir, "a.mkv")
+	if err := os.WriteFile(videoPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	item := analyzeTestItem("a", "lib", "fa", 100)
+	item.Path = videoPath
+	item.SizeBytes = 5
+	seedAnalyzeItems(t, dataDir, []model.Item{item})
+	features := openAnalyzeStore(t, dataDir)
+	if err := features.Save(context.Background(), feature.Feature{
+		ItemID:      "a",
+		Fingerprint: "old-fingerprint",
+		Version:     feature.Version,
+		Visual:      []float32{1},
+		Status:      "ok",
+		AnalyzedAt:  time.Now().Unix() + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := features.DB().Exec(`CREATE TRIGGER block_update BEFORE UPDATE ON item_features
+BEGIN SELECT RAISE(ABORT, 'blocked'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	features.Close()
+
+	ffmpeg, ffprobe := fakeAnalyzeTools(t, false)
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{
+		"analyze", "-config", configPath, "-ffmpeg", ffmpeg, "-ffprobe", ffprobe,
+	}, &out, &errOut)
+	if !strings.Contains(out.String()+errOut.String(), "adopt legacy feature failed") {
+		t.Fatalf("adoption failure was not logged: %q %q", out.String(), errOut.String())
+	}
+	if strings.Contains(out.String(), "analysis: target=") {
+		t.Fatalf("adoption failure should not re-analyze: %q", out.String())
+	}
+	if code != 1 {
+		t.Fatalf("exit = %d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
 }

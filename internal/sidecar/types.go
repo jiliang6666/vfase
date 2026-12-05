@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"vfast/internal/model"
 )
 
 // 时间单位。Jellyfin 的 ticks 以 100 纳秒为一格，NFO 的 runtime 则是分钟。
@@ -55,6 +57,8 @@ type Metadata struct {
 	Writer         []PersonRef       `json:"writers,omitempty"`
 	ProviderIDs    map[string]string `json:"provider_ids,omitempty"`
 	CollectionType string            `json:"collection_type,omitempty"`
+	SeasonNumber   *int              `json:"season_number,omitempty"`
+	EpisodeNumber  *int              `json:"episode_number,omitempty"`
 	Extra          []string          `json:"extra,omitempty"`
 	// ExtraJSON 保存 JSON sidecar item 中无法映射到当前模型的字段。
 	// 写出时原样合并，避免局部更新丢失扩展信息。
@@ -63,6 +67,20 @@ type Metadata struct {
 	// 之外的扩展字段，写出时原样合并。
 	ExtraEnvelopeJSON map[string]json.RawMessage `json:"-"`
 	Source            string                     `json:"-"`
+	ItemType          string                     `json:"-"`
+}
+
+func tvItemType(value string) string {
+	switch strings.ToLower(value) {
+	case "tvshow", "series":
+		return model.TypeSeries
+	case "season":
+		return model.TypeSeason
+	case "episodedetails", "episode":
+		return model.TypeEpisode
+	default:
+		return ""
+	}
 }
 
 // PersonRef 是影片演职人员的一条引用。
@@ -102,6 +120,12 @@ func (m *Metadata) Normalize() error {
 	m.DateModified = strings.TrimSpace(m.DateModified)
 	m.Studio = strings.TrimSpace(m.Studio)
 	m.CollectionType = strings.TrimSpace(m.CollectionType)
+	if m.SeasonNumber != nil && *m.SeasonNumber < 0 {
+		m.SeasonNumber = nil
+	}
+	if m.EpisodeNumber != nil && *m.EpisodeNumber < 0 {
+		m.EpisodeNumber = nil
+	}
 
 	m.Genres = normalizeStringList(m.Genres)
 	m.Tags = normalizeStringList(m.Tags)
@@ -138,6 +162,14 @@ func (m *Metadata) clone() *Metadata {
 		return nil
 	}
 	out := *m
+	if m.SeasonNumber != nil {
+		number := *m.SeasonNumber
+		out.SeasonNumber = &number
+	}
+	if m.EpisodeNumber != nil {
+		number := *m.EpisodeNumber
+		out.EpisodeNumber = &number
+	}
 	out.Genres = append([]string(nil), m.Genres...)
 	out.Tags = append([]string(nil), m.Tags...)
 	out.Actor = clonePeople(m.Actor)

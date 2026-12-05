@@ -3766,7 +3766,7 @@
           const time = document.createElement("time");
           time.textContent = formatDate(run.started_at);
           const detail = document.createElement("p");
-          const labels = {running: "运行中", queued: "已排队", succeeded: "成功", failed: "失败", interrupted: "已中断", unknown: "状态未知"};
+          const labels = {running: "运行中", queued: "已排队", succeeded: "成功", skipped: "已跳过", failed: "失败", interrupted: "已中断", unknown: "状态未知"};
           detail.textContent = `${run.task === "scan" ? "扫描媒体库" : "补跑视频分析"} · ${labels[run.status] || run.status}${run.message ? " · " + run.message : ""}`;
           const source = document.createElement("small");
           source.textContent = run.trigger === "manual" ? "手动" : "定时";
@@ -4569,7 +4569,8 @@
           token: state.connectedToken,
           body: JSON.stringify(body || {})
         });
-        toast(data.queued == null ? "扫描已启动" : `已入队 ${data.queued} 条`);
+        toast(data.skipped === "analysis_running" ? "正在分析视频，已跳过本次补跑" :
+          data.queued == null ? "扫描已启动" : `已入队 ${data.queued} 条`);
         await refreshRuntimeStatus();
       } catch (error) {
         toast(error.message, true);

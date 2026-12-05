@@ -59,6 +59,18 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		return apiDocParameter{name, "body", kind, required, description}
 	}
 	id := path("id", "目标资源 ID。")
+	planResponse := `{"id":"plan-example","library":"movies","status":"ready","summary":{"steps":1,"conflicts":0,"bytes_affected":0},"steps":[{"id":"step-example","kind":"mkdir","state":"pending"}],"conflicts":[]}`
+	setBody("POST", "/api/v1/plans", "保存文件维护预览。", planResponse,
+		`{"library":"movies","steps":[{"kind":"mkdir","path":"organized"}]}`, true,
+		body("library", "string", "源媒体库 ID。", true), body("steps", "array", "维护步骤列表。", true))
+	set("GET", "/api/v1/plans/{id}", "查询计划和步骤。", planResponse, id)
+	addErrors("GET", "/api/v1/plans/{id}", nativeDocError(CodePlanNotFound, "计划不存在。"))
+	set("POST", "/api/v1/plans/{id}/apply", "执行已确认的计划。", `{"id":"plan-example","status":"applied"}`, id)
+	addErrors("POST", "/api/v1/plans/{id}/apply",
+		nativeDocError(CodePlanNotFound, "计划不存在。"), nativeDocError(CodePlanBusy, "已有操作占用媒体库。"),
+		nativeDocError(CodePlanPartial, "部分步骤已执行。"))
+	set("GET", "/api/v1/operations", "返回文件操作的审计记录。", `{"items":[]}`,
+		query("plan_id", "string", "仅返回指定计划。"), query("limit", "integer", "返回 1–1000 条，默认 100。"))
 	userID := query("user_id", "string", "用户 ID；省略时使用默认用户。UserId 是兼容别名。")
 	limit := query("limit", "integer", "返回数量；默认 50，最大 500，非正数使用默认值。")
 	cursor := query("cursor", "string", "上一页返回的 next_cursor；原样传回并进行 URL 编码。")

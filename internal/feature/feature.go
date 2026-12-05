@@ -7,15 +7,19 @@ package feature
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"vfast/internal/model"
 )
 
 // Version 是当前特征算法版本。算法变化时必须递增。
@@ -87,6 +91,7 @@ func (o Options) WithDefaults() Options {
 type Feature struct {
 	ItemID           string    `json:"item_id"`
 	Fingerprint      string    `json:"source_fingerprint"`
+	MediaFingerprint string    `json:"media_fingerprint,omitempty"`
 	Version          int       `json:"feature_version"`
 	DurationMS       int64     `json:"duration_ms"`
 	FrameTimestampMS []int64   `json:"frame_timestamps_ms,omitempty"`
@@ -102,6 +107,53 @@ type Feature struct {
 // Valid 判断特征是否可用于相似检索。
 func (f Feature) Valid() bool {
 	return f.Status == "ok" && f.Version == Version && len(f.Visual) > 0
+}
+
+// MediaFingerprintOf 返回条目的媒体身份指纹。
+//
+// 特征只由主视频文件推导，因此身份指纹覆盖主视频的路径、大小和修改时间：
+// sidecar、图片、字幕或扫描算法变化都不应该让已经提取的特征失效，
+// 否则每次扫描改写指纹都会把整库重新排进分析队列。
+func MediaFingerprintOf(item model.Item) string {
+	if item.Path == "" || item.IsTVContainer() {
+		return ""
+	}
+	if item.MediaMtimeNS == 0 {
+		info, err := os.Stat(item.Path)
+		if err == nil && info.Mode().IsRegular() && info.Size() == item.SizeBytes {
+			item.MediaMtimeNS = info.ModTime().UnixNano()
+		}
+	}
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s|%d|%d", item.Path, item.SizeBytes, item.MediaMtimeNS)))
+	return fmt.Sprintf("%x", sum)[:32]
+}
+
+// Matches 判断特征是否仍然对当前条目有效。
+//
+// 新特征按媒体身份比对：元数据或扫描指纹变化不会让特征失效。旧特征没有
+// 媒体身份，只能退回到扫描指纹比对。
+func (f Feature) Matches(item model.Item) bool {
+	if !f.Valid() || item.IsTVContainer() {
+		return false
+	}
+	if f.MediaFingerprint != "" {
+		return f.MediaFingerprint == MediaFingerprintOf(item)
+	}
+	return f.Fingerprint == item.Fingerprint
+}
+
+// LegacyAdoptable 判断缺少媒体身份的旧特征能否继续沿用。
+//
+// 沿用条件是主视频文件在分析完成之后没有被修改：特征只描述视频内容，
+// 视频没变就说明提取结果仍然成立。modTimeNS 是视频文件的修改时间。
+func (f Feature) LegacyAdoptable(item model.Item, modTimeNS int64) bool {
+	if f.MediaFingerprint != "" || !f.Valid() {
+		return false
+	}
+	if strings.TrimSpace(item.Path) == "" || modTimeNS <= 0 {
+		return false
+	}
+	return modTimeNS/int64(time.Second) < f.AnalyzedAt
 }
 
 // NearDuplicate 比较两组采样帧 pHash。

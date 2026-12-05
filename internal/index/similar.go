@@ -249,7 +249,7 @@ func (ix *Index) filterSimilarOrdinals(ordinals []int, allowed map[string]struct
 // usableFeature 返回与当前条目指纹和算法版本匹配的有效特征。
 func (ix *Index) usableFeature(item model.Item) (feature.Feature, bool) {
 	value, ok := ix.features[item.ID]
-	if !ok || !value.Valid() || value.Fingerprint != item.Fingerprint {
+	if !ok || !value.Matches(item) {
 		return feature.Feature{}, false
 	}
 	return value, true

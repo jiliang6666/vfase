@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"vfast/internal/featurestore"
 	"vfast/internal/settings"
 	"vfast/internal/userstore"
 )
@@ -127,6 +129,11 @@ func (s *Server) executeSchedule(ctx context.Context, name, trigger string) sche
 		return execution
 	}
 	queued, err := s.requestAnalysisBackfill(ctx, false)
+	if errors.Is(err, featurestore.ErrAnalysisRunning) {
+		execution.Message = "正在分析视频，已跳过本次补跑"
+		s.finishSchedule(ctx, name, execution.RunID, "skipped", execution.Message)
+		return execution
+	}
 	if err != nil {
 		s.log.Warn("scheduled analysis backfill failed", "error", err)
 		execution.Code = CodeInternal

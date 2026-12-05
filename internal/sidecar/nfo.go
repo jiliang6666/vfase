@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"vfast/internal/model"
 )
 
 // ParseNFO 解析 Jellyfin 变体的 movie.nfo。
@@ -41,6 +43,7 @@ func ParseNFO(data []byte) (*Metadata, error) {
 				return nil, fmt.Errorf("解析 NFO: 存在多个根元素")
 			}
 			foundRoot = true
+			m.ItemType = tvItemType(t.Name.Local)
 			if err := parseMovieChildren(dec, data, m); err != nil {
 				return nil, nfoError(err)
 			}
@@ -73,7 +76,28 @@ func parseMovieChildren(dec *xml.Decoder, data []byte, m *Metadata) error {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			name := strings.ToLower(t.Name.Local)
+			if m.ItemType != model.TypeSeason && m.ItemType != model.TypeEpisode {
+				switch name {
+				case "season", "seasonnumber", "episode":
+					name = ""
+				}
+			}
+			if name == "aired" && m.ItemType != model.TypeEpisode {
+				name = ""
+			}
 			switch name {
+			case "season", "seasonnumber", "episode":
+				text, err := readElementText(dec)
+				if err != nil {
+					return err
+				}
+				if value, err := strconv.Atoi(strings.TrimSpace(text)); err == nil && value >= 0 {
+					if name == "episode" {
+						m.EpisodeNumber = &value
+					} else {
+						m.SeasonNumber = &value
+					}
+				}
 			case "title":
 				text, err := readElementText(dec)
 				if err != nil {
@@ -114,7 +138,7 @@ func parseMovieChildren(dec *xml.Decoder, data []byte, m *Metadata) error {
 				if value, ok := parseIntPrefix(text); ok {
 					m.Year = value
 				}
-			case "premiered":
+			case "premiered", "aired":
 				text, err := readElementText(dec)
 				if err != nil {
 					return err
@@ -375,7 +399,16 @@ func WriteNFO(m *Metadata) ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
 	b.WriteByte('\n')
-	b.WriteString("<movie>\n")
+	root := "movie"
+	switch data.ItemType {
+	case model.TypeSeries:
+		root = "tvshow"
+	case model.TypeSeason:
+		root = "season"
+	case model.TypeEpisode:
+		root = "episodedetails"
+	}
+	fmt.Fprintf(&b, "<%s>\n", root)
 
 	writeNFOString(&b, 2, "title", data.Title)
 	writeNFOString(&b, 2, "originaltitle", data.OriginalTitle)
@@ -383,6 +416,17 @@ func WriteNFO(m *Metadata) ([]byte, error) {
 	writeNFOString(&b, 2, "plot", data.Overview)
 	writeNFOInt(&b, 2, "year", data.Year)
 	writeNFOString(&b, 2, "premiered", data.Premiered)
+	if data.SeasonNumber != nil && data.ItemType == model.TypeSeason {
+		writeNFOString(&b, 2, "seasonnumber", strconv.Itoa(*data.SeasonNumber))
+	}
+	if data.ItemType == model.TypeEpisode {
+		if data.SeasonNumber != nil {
+			writeNFOString(&b, 2, "season", strconv.Itoa(*data.SeasonNumber))
+		}
+		if data.EpisodeNumber != nil {
+			writeNFOString(&b, 2, "episode", strconv.Itoa(*data.EpisodeNumber))
+		}
+	}
 	if data.Rating != 0 {
 		writeNFOString(&b, 2, "rating", strconv.FormatFloat(data.Rating, 'f', -1, 64))
 	}
@@ -431,7 +475,7 @@ func WriteNFO(m *Metadata) ([]byte, error) {
 		}
 	}
 
-	b.WriteString("</movie>\n")
+	fmt.Fprintf(&b, "</%s>\n", root)
 	return b.Bytes(), nil
 }
 

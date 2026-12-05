@@ -277,6 +277,26 @@ func TestAnalyzeItemLifecycle(t *testing.T) {
 	if err := srv.ReloadIndex(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// 扫描指纹变化（sidecar 或算法调整）不再让已有特征失效：视频没变就不重跑。
+	if err := srv.analysis.EnqueueJob(ctx, item.ID, item.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	srv.analyzeItem(ctx, item.ID)
+	keptAfterScanChange, ok, err := srv.analysis.Get(ctx, item.ID)
+	if err != nil || !ok {
+		t.Fatalf("feature missing after scan change: ok=%v err=%v", ok, err)
+	}
+	if keptAfterScanChange.AnalyzedAt != value.AnalyzedAt {
+		t.Fatalf("scan fingerprint change recomputed feature: %d -> %d", value.AnalyzedAt, keptAfterScanChange.AnalyzedAt)
+	}
+	// 媒体身份变化才让特征失效：视频换了必须重新分析。
+	if _, err := env.store.DB().ExecContext(ctx,
+		`UPDATE items SET size_bytes = ? WHERE id = ?`, item.SizeBytes+1, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ReloadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
 	failingFFmpeg, _ := analysisToolScripts(t)
 	srv.featureExtract = feature.NewExtractor(feature.Options{
 		FFmpeg:         failingFFmpeg,
@@ -336,6 +356,73 @@ func TestAnalyzeItemLifecycle(t *testing.T) {
 	disabled.analyzeItem(ctx, item.ID)
 }
 
+func TestAnalysisBackfillSkipsWhileWorkerRuns(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+	ctx := context.Background()
+	snapshot, err := env.store.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := snapshot.Items[0]
+	missing := item
+	missing.ID = "missing-feature"
+	missing.Path = filepath.Join(item.Folder, "missing-feature.mkv")
+	missing.Sources = nil
+	if err := env.store.UpsertItems(ctx, []model.Item{missing}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.ReloadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "started")
+	ffmpeg, ffprobe := slowAnalysisTools(t, marker)
+	env.srv.featureExtract = feature.NewExtractor(feature.Options{
+		FFmpeg: ffmpeg, FFprobe: ffprobe, Frames: 2, Width: 32, Height: 32,
+		CommandTimeout: 5 * time.Second,
+	})
+	if err := env.srv.analysis.EnqueueJob(ctx, item.ID, item.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.srv.analyzeItem(ctx, item.ID)
+	}()
+	t.Cleanup(func() { <-done })
+	waitFile(t, marker)
+
+	_, response := doRequest(t, http.MethodPost, env.server.URL+"/api/v1/analysis/backfill", "admin-token", "{}")
+	if response.Code != CodeOK || !strings.Contains(string(response.Data), `"queued":0`) ||
+		!strings.Contains(string(response.Data), `"skipped":"analysis_running"`) {
+		t.Fatalf("active analysis backfill = %d %s", response.Code, response.Data)
+	}
+	result := env.srv.executeSchedule(ctx, "analysis", "test")
+	if result.Code != CodeOK || result.Message != "正在分析视频，已跳过本次补跑" {
+		t.Fatalf("active scheduled backfill = %+v", result)
+	}
+	if analysisJobExists(t, env.srv.analysis, missing.ID) {
+		t.Fatal("backfill queued another job while analysis was running")
+	}
+
+	<-done
+	before, found, err := env.srv.analysis.Get(ctx, item.ID)
+	if err != nil || !found || !before.Valid() {
+		t.Fatalf("completed feature missing: %+v, %v", before, err)
+	}
+	_, response = doRequest(t, http.MethodPost, env.server.URL+"/api/v1/analysis/backfill", "admin-token", "{}")
+	if response.Code != CodeOK || string(response.Data) != `{"queued":1}` {
+		t.Fatalf("idle analysis backfill = %d %s", response.Code, response.Data)
+	}
+	if !analysisJobExists(t, env.srv.analysis, missing.ID) || analysisJobExists(t, env.srv.analysis, item.ID) {
+		t.Fatal("idle backfill should queue only the missing feature")
+	}
+	after, found, err := env.srv.analysis.Get(ctx, item.ID)
+	if err != nil || !found || after.AnalyzedAt != before.AnalyzedAt {
+		t.Fatalf("backfill changed completed feature: %+v, %v", after, err)
+	}
+}
+
 func TestDetectExternalAnalysisChanges(t *testing.T) {
 	store, err := featurestore.Open(filepath.Join(t.TempDir(), "analysis.db"))
 	if err != nil {
@@ -392,7 +479,7 @@ func TestDetectExternalAnalysisChanges(t *testing.T) {
 	}
 }
 
-func TestAnalyzeItemDiscardsStaleFingerprint(t *testing.T) {
+func TestAnalyzeItemDiscardsStaleMedia(t *testing.T) {
 	env := newTestEnv(t)
 	env.scan(t)
 	snapshot, err := env.store.LoadSnapshot(context.Background())
@@ -423,7 +510,7 @@ func TestAnalyzeItemDiscardsStaleFingerprint(t *testing.T) {
 	waitFile(t, marker)
 
 	if _, err := env.store.DB().ExecContext(ctx,
-		`UPDATE items SET fingerprint = ? WHERE id = ?`, "new-fingerprint", item.ID); err != nil {
+		`UPDATE items SET media_mtime_ns = ? WHERE id = ?`, item.MediaMtimeNS+1, item.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := srv.ReloadIndex(ctx); err != nil {
@@ -437,8 +524,166 @@ func TestAnalyzeItemDiscardsStaleFingerprint(t *testing.T) {
 	if _, ok, err := srv.analysis.Get(ctx, item.ID); err != nil || ok {
 		t.Fatalf("stale feature should not be saved: ok=%v err=%v", ok, err)
 	}
-	if analysisJobExists(t, srv.analysis, item.ID) {
-		t.Fatal("stale analysis job was not deleted")
+	if !analysisJobExists(t, srv.analysis, item.ID) {
+		t.Fatal("the replacement still needs analysis")
+	}
+}
+
+// 扫描指纹变化（sidecar 改写或扫描算法调整）不应该把已分析的视频重新入队。
+func TestAnalysisBackfillSkipsAlreadyAnalyzedAfterScanChange(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+	snapshot, err := env.store.LoadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := snapshot.Items[0]
+	ctx := context.Background()
+	srv := env.srv
+	if err := srv.analysis.Save(ctx, feature.Feature{
+		ItemID:           item.ID,
+		Fingerprint:      item.Fingerprint,
+		MediaFingerprint: feature.MediaFingerprintOf(item),
+		Version:          feature.Version,
+		Status:           "ok",
+		Visual:           []float32{1},
+		AnalyzedAt:       time.Now().Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.DB().ExecContext(ctx,
+		`UPDATE items SET fingerprint = ? WHERE id = ?`, "changed-fingerprint", item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ReloadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := srv.StartAnalysisBackfill(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued != 0 {
+		t.Fatalf("backfill queued %d already analyzed items", queued)
+	}
+	if pending, err := srv.analysis.PendingJobs(ctx); err != nil || pending != 0 {
+		t.Fatalf("pending jobs = %d err=%v", pending, err)
+	}
+	if analyzed := srv.currentIndex().Stats().Analyzed; analyzed != 1 {
+		t.Fatalf("analyzed = %d, want 1", analyzed)
+	}
+
+	if err := os.WriteFile(item.Path, []byte("other"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replacedAt := time.Unix(0, item.MediaMtimeNS).Add(time.Minute)
+	if err := os.Chtimes(item.Path, replacedAt, replacedAt); err != nil {
+		t.Fatal(err)
+	}
+	env.scan(t)
+	if analyzed := srv.currentIndex().Stats().Analyzed; analyzed != 0 {
+		t.Fatalf("analyzed after same-size replacement = %d, want 0", analyzed)
+	}
+	if queued, err := srv.StartAnalysisBackfill(ctx); err != nil || queued != 1 {
+		t.Fatalf("backfill after same-size replacement = %d, %v", queued, err)
+	}
+}
+
+func TestAnalysisBackfillAdoptsLegacyFeature(t *testing.T) {
+	for _, entry := range []string{"reload", "backfill"} {
+		t.Run(entry, func(t *testing.T) {
+			testAnalysisAdoptsLegacyFeature(t, entry == "reload")
+		})
+	}
+}
+
+func testAnalysisAdoptsLegacyFeature(t *testing.T, reloadFirst bool) {
+	t.Helper()
+	env := newTestEnv(t)
+	env.scan(t)
+	snapshot, err := env.store.LoadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := snapshot.Items[0]
+	ctx := context.Background()
+	srv := env.srv
+	if err := srv.analysis.Save(ctx, feature.Feature{
+		ItemID:      item.ID,
+		Fingerprint: "legacy-fingerprint",
+		Version:     feature.Version,
+		Status:      "ok",
+		Visual:      []float32{1},
+		AnalyzedAt:  time.Unix(0, item.MediaMtimeNS).Unix() + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reloadFirst {
+		if err := srv.ReloadIndex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if analyzed := srv.currentIndex().Stats().Analyzed; analyzed != 1 {
+			t.Fatalf("analyzed after reload = %d, want 1", analyzed)
+		}
+	}
+	queued, err := srv.StartAnalysisBackfill(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued != 0 {
+		t.Fatalf("backfill queued %d adoptable items", queued)
+	}
+	value, ok, err := srv.analysis.Get(ctx, item.ID)
+	if err != nil || !ok {
+		t.Fatalf("feature missing: ok=%v err=%v", ok, err)
+	}
+	if value.Fingerprint != item.Fingerprint {
+		t.Fatalf("adopted fingerprint = %q, want %q", value.Fingerprint, item.Fingerprint)
+	}
+	if value.MediaFingerprint != feature.MediaFingerprintOf(item) {
+		t.Fatalf("adopted media fingerprint = %q", value.MediaFingerprint)
+	}
+	if err := srv.ReloadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if analyzed := srv.currentIndex().Stats().Analyzed; analyzed != 1 {
+		t.Fatalf("analyzed = %d, want 1", analyzed)
+	}
+}
+
+// 视频在分析之后被替换时不能沿用旧特征，必须重新分析。
+func TestAnalysisBackfillRequeuesChangedMedia(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+	snapshot, err := env.store.LoadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := snapshot.Items[0]
+	ctx := context.Background()
+	srv := env.srv
+	if err := srv.analysis.Save(ctx, feature.Feature{
+		ItemID:      item.ID,
+		Fingerprint: "legacy-fingerprint",
+		Version:     feature.Version,
+		Status:      "ok",
+		Visual:      []float32{1},
+		AnalyzedAt:  time.Now().Unix() - 3600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.DB().ExecContext(ctx,
+		`UPDATE items SET size_bytes = ? WHERE id = ?`, item.SizeBytes+1, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ReloadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := srv.StartAnalysisBackfill(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued != 1 {
+		t.Fatalf("backfill queued %d changed media items, want 1", queued)
 	}
 }
 

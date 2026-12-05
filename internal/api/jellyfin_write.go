@@ -425,6 +425,10 @@ func (s *Server) handleJellyfinDeleteItem(w http.ResponseWriter, r *http.Request
 		jellyfinError(w, http.StatusNotFound, "item not found")
 		return
 	}
+	if item.IsTVContainer() {
+		jellyfinError(w, http.StatusMethodNotAllowed, "cannot delete a series or season")
+		return
+	}
 	paths := []string{item.Path}
 	for _, source := range item.Sources {
 		paths = append(paths, source.Path)

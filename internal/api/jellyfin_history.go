@@ -359,8 +359,18 @@ func (matcher historyMatcher) add(item model.Item) {
 	if item.Type != model.TypeMovie && item.Type != model.TypeEpisode {
 		return
 	}
-	for _, key := range historyKeys(item.Type, item.Path, item.RootPath, item.Name, item.ProviderIDs) {
-		matcher[key] = append(matcher[key], item.ID)
+	added := make(map[string]bool)
+	add := func(keys []string) {
+		for _, key := range keys {
+			if !added[key] {
+				matcher[key] = append(matcher[key], item.ID)
+				added[key] = true
+			}
+		}
+	}
+	add(historyKeys(item.Type, item.Path, item.RootPath, item.Name, item.ProviderIDs))
+	for _, source := range item.Sources {
+		add(historyKeys(item.Type, source.Path, item.RootPath, item.Name, nil))
 	}
 }
 

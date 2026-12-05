@@ -217,6 +217,7 @@ func ParseJSON(data []byte) (*Metadata, error) {
 	}
 	m.ExtraEnvelopeJSON = cloneRawMessageMap(envelope.ExtraJSON)
 	m.Source = SourceJSON
+	m.ItemType = tvItemType(envelope.Type)
 	if err := m.Normalize(); err != nil {
 		return nil, err
 	}
@@ -240,6 +241,9 @@ func WriteJSON(m *Metadata) ([]byte, error) {
 		Type:          jsonItemType,
 		Item:          item,
 		ExtraJSON:     cloneRawMessageMap(item.ExtraEnvelopeJSON),
+	}
+	if item.ItemType != "" {
+		envelope.Type = strings.ToLower(item.ItemType)
 	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)

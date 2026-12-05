@@ -2,11 +2,15 @@ package featurestore
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"vfast/internal/feature"
+	"vfast/internal/model"
 )
 
 func newStore(t *testing.T) *Store {
@@ -146,6 +150,54 @@ func TestBackfillPreservesPendingRetries(t *testing.T) {
 	}
 }
 
+func TestAnalysisLockSharedByStoreHandles(t *testing.T) {
+	store := newStore(t)
+	other, err := Open(filepath.Join(filepath.Dir(store.lockPath), "analysis.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	worker, err := store.TryAnalysisLock(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	secondWorker, err := other.TryAnalysisLock(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondWorker.Close()
+	if err := worker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := store.TryAnalysisLock(true); !errors.Is(err, ErrAnalysisRunning) || lock != nil {
+		if lock != nil {
+			lock.Close()
+		}
+		t.Fatalf("backfill acquired a lock while another worker was active: %v", err)
+	}
+	if err := secondWorker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backfill, err := store.TryAnalysisLock(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backfill.Close()
+	if lock, err := other.TryAnalysisLock(false); !errors.Is(err, ErrAnalysisRunning) || lock != nil {
+		if lock != nil {
+			lock.Close()
+		}
+		t.Fatalf("worker acquired a lock during backfill: %v", err)
+	}
+
+	invalid := &Store{lockPath: filepath.Join(t.TempDir(), "missing", "analysis.db.lock")}
+	if lock, err := invalid.TryAnalysisLock(true); !errors.Is(err, os.ErrNotExist) || lock != nil {
+		t.Fatalf("missing lock directory error = %v", err)
+	}
+}
+
 func TestBackfillWriteFailureRollsBackBatch(t *testing.T) {
 	store := newStore(t)
 	ctx := context.Background()
@@ -268,5 +320,149 @@ func TestEncodeDecodeShortInputs(t *testing.T) {
 	}
 	if decodeFloat32s(nil) != nil || decodeFloat32s([]byte{1, 2}) != nil {
 		t.Fatal("short float32 blob should decode to nil")
+	}
+}
+
+func TestMediaFingerprintRoundTrip(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	value := sampleFeature("a")
+	value.MediaFingerprint = "media-a"
+	if err := store.Save(ctx, value); err != nil {
+		t.Fatal(err)
+	}
+	stored, ok, err := store.Get(ctx, "a")
+	if err != nil || !ok {
+		t.Fatalf("feature missing: ok=%v err=%v", ok, err)
+	}
+	if stored.MediaFingerprint != "media-a" {
+		t.Fatalf("media fingerprint = %q", stored.MediaFingerprint)
+	}
+}
+
+func TestAdoptLegacyKeepsUnchangedMedia(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "movie.mkv")
+	if err := os.WriteFile(path, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := model.Item{ID: "a", Path: path, SizeBytes: info.Size(), Fingerprint: "scan-2"}
+	legacy := sampleFeature("a")
+	legacy.Fingerprint = "scan-1"
+	legacy.MediaFingerprint = ""
+	legacy.AnalyzedAt = info.ModTime().Unix() + 1
+	if err := store.Save(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	adopted, err := store.AdoptLegacy(ctx, item, legacy)
+	if err != nil || adopted == "" {
+		t.Fatalf("adopt legacy = %q err=%v", adopted, err)
+	}
+	if repeated, err := store.AdoptLegacy(ctx, item, legacy); err != nil || repeated != "" {
+		t.Fatalf("stale adoption = %q err=%v", repeated, err)
+	}
+	stored, _, err := store.Get(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Fingerprint != "scan-2" || stored.MediaFingerprint != feature.MediaFingerprintOf(item) ||
+		stored.AnalyzedAt != legacy.AnalyzedAt {
+		t.Fatalf("adopted feature = %+v", stored)
+	}
+	changed := legacy
+	changed.AnalyzedAt = info.ModTime().Unix() - 10
+	adopted, err = store.AdoptLegacy(ctx, item, changed)
+	if err != nil || adopted != "" {
+		t.Fatalf("adopt changed media = %q err=%v", adopted, err)
+	}
+	missing := item
+	missing.Path = filepath.Join(t.TempDir(), "gone.mkv")
+	adopted, err = store.AdoptLegacy(ctx, missing, legacy)
+	if err != nil || adopted != "" {
+		t.Fatalf("adopt missing media = %q err=%v", adopted, err)
+	}
+}
+
+func TestMigrateAddsMediaFingerprintColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "analysis.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE item_features (
+  item_id TEXT PRIMARY KEY, source_fingerprint TEXT NOT NULL, feature_version INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL DEFAULT 0, frame_ts_ms BLOB, frame_phash BLOB, visual BLOB,
+  rhythm BLOB, audio BLOB, status TEXT NOT NULL, error TEXT, analyzed_at INTEGER NOT NULL);
+INSERT INTO item_features (item_id, source_fingerprint, feature_version, visual, status, error, analyzed_at)
+VALUES ('legacy', 'old-scan', ?, X'0000803F', 'ok', '', 100)`, feature.Version); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(context.Background(), sampleFeature("a")); err != nil {
+		t.Fatal(err)
+	}
+	value, ok, err := store.Get(context.Background(), "legacy")
+	if err != nil || !ok || !value.Valid() || value.Fingerprint != "old-scan" ||
+		value.MediaFingerprint != "" || value.AnalyzedAt != 100 {
+		t.Fatalf("legacy feature after migration = %+v, %v, %v", value, ok, err)
+	}
+}
+
+func TestAdoptErrorPreservesExistingFeature(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	if err := store.Save(ctx, feature.Feature{}); err == nil {
+		t.Fatal("saving a feature without item id should fail")
+	}
+	value := sampleFeature("a")
+	value.Status = ""
+	value.AnalyzedAt = 0
+	if err := store.Save(ctx, value); err != nil {
+		t.Fatal(err)
+	}
+	stored, ok, err := store.Get(ctx, "a")
+	if err != nil || !ok {
+		t.Fatalf("feature missing: ok=%v err=%v", ok, err)
+	}
+	if stored.Status != "ok" || stored.AnalyzedAt == 0 {
+		t.Fatalf("saved feature = %+v", stored)
+	}
+
+	path := filepath.Join(t.TempDir(), "movie.mkv")
+	if err := os.WriteFile(path, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), time.Unix(stored.AnalyzedAt-10, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`CREATE TRIGGER block_adoption BEFORE UPDATE ON item_features
+BEGIN SELECT RAISE(ABORT, 'blocked'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdoptLegacy(ctx, model.Item{ID: "a", Path: path, SizeBytes: info.Size(), Fingerprint: "fp"}, stored); err == nil {
+		t.Fatal("blocked adoption should fail")
+	}
+	after, ok, err := store.Get(ctx, "a")
+	if err != nil || !ok || after.Fingerprint != stored.Fingerprint || after.MediaFingerprint != "" {
+		t.Fatalf("failed adoption changed the feature: %+v, %v, %v", after, ok, err)
 	}
 }

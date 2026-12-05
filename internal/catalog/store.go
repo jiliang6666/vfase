@@ -124,14 +124,26 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	if err := s.ensureColumn(ctx, "plan_steps", "maintenance", "TEXT"); err != nil {
+		return fmt.Errorf("migrate file maintenance steps: %w", err)
+	}
 	if err := s.ensureColumn(ctx, "media_sources", "bitrate", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate media_sources: %w", err)
+	}
+	if err := s.ensureColumn(ctx, "media_sources", "runtime_ticks", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate media source duration: %w", err)
 	}
 	if err := s.ensureColumn(ctx, "items", "sidecar_state", "TEXT"); err != nil {
 		return fmt.Errorf("migrate sidecar state: %w", err)
 	}
+	if err := s.ensureColumn(ctx, "items", "media_mtime_ns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate video modification time: %w", err)
+	}
 	if err := s.ensureColumn(ctx, "items", "change_revision", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate item revisions: %w", err)
+	}
+	if err := s.ensureTVColumns(ctx); err != nil {
+		return err
 	}
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE items SET change_revision = rowid WHERE change_revision = 0`); err != nil {
@@ -196,17 +208,23 @@ func (s *Store) ensureColumn(ctx context.Context, table, column, spec string) er
 
 // ItemState 是库内已存在条目的扫描侧状态，用于增量判断。
 type ItemState struct {
-	Fingerprint  string
-	UpdatedAt    int64
-	Path         string
-	NFOPath      string
-	SidecarState string
+	Fingerprint   string
+	MediaMtimeNS  int64
+	UpdatedAt     int64
+	Path          string
+	NFOPath       string
+	SidecarState  string
+	SeriesID      string
+	SeasonNumber  *int
+	EpisodeNumber *int
+	Type          string
 }
 
 // LibraryState 返回某个库内所有条目的指纹与更新时间。
 func (s *Store) LibraryState(ctx context.Context, libraryID string) (map[string]ItemState, error) {
 	rows, err := s.reader().QueryContext(ctx,
-		`SELECT id, fingerprint, updated_at, path, COALESCE(nfo_path, ''), COALESCE(sidecar_state, '')
+		`SELECT id, fingerprint, media_mtime_ns, updated_at, path, COALESCE(nfo_path, ''), COALESCE(sidecar_state, ''),
+		        series_id, season_number, episode_number, type
 		 FROM items WHERE library_id = ?`, libraryID)
 	if err != nil {
 		return nil, fmt.Errorf("query library state: %w", err)
@@ -214,15 +232,13 @@ func (s *Store) LibraryState(ctx context.Context, libraryID string) (map[string]
 	defer rows.Close()
 	state := make(map[string]ItemState)
 	for rows.Next() {
-		var id, fingerprint, path, nfoPath, sidecarState string
-		var updatedAt int64
-		if err := rows.Scan(&id, &fingerprint, &updatedAt, &path, &nfoPath, &sidecarState); err != nil {
+		var id string
+		var item ItemState
+		if err := rows.Scan(&id, &item.Fingerprint, &item.MediaMtimeNS, &item.UpdatedAt, &item.Path, &item.NFOPath, &item.SidecarState,
+			&item.SeriesID, &item.SeasonNumber, &item.EpisodeNumber, &item.Type); err != nil {
 			return nil, fmt.Errorf("scan library state: %w", err)
 		}
-		state[id] = ItemState{
-			Fingerprint: fingerprint, UpdatedAt: updatedAt, Path: path,
-			NFOPath: nfoPath, SidecarState: sidecarState,
-		}
+		state[id] = item
 	}
 	return state, rows.Err()
 }
@@ -289,8 +305,9 @@ INSERT INTO items (
   id, library_id, root_path, type, name, original_title, sort_name, overview,
   production_year, premiere_date, community_rating, official_rating,
   runtime_ticks, container, size_bytes, path, folder, date_created, date_modified,
-  nfo_path, series, collection_type, provider_ids, tags, fingerprint, change_revision, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  nfo_path, series, collection_type, provider_ids, tags, fingerprint, change_revision, updated_at,
+  series_id, season_id, season_number, episode_number, media_mtime_ns
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
   library_id=excluded.library_id, root_path=excluded.root_path, type=excluded.type,
   name=excluded.name, original_title=excluded.original_title, sort_name=excluded.sort_name,
@@ -301,7 +318,10 @@ ON CONFLICT(id) DO UPDATE SET
   folder=excluded.folder, date_created=excluded.date_created, date_modified=excluded.date_modified,
   nfo_path=excluded.nfo_path, series=excluded.series, collection_type=excluded.collection_type,
   provider_ids=excluded.provider_ids, tags=excluded.tags, fingerprint=excluded.fingerprint,
-  change_revision=excluded.change_revision, sidecar_state=NULL, updated_at=excluded.updated_at`},
+  change_revision=excluded.change_revision, sidecar_state=NULL, updated_at=excluded.updated_at,
+  series_id=excluded.series_id, season_id=excluded.season_id,
+  season_number=excluded.season_number, episode_number=excluded.episode_number,
+  media_mtime_ns=excluded.media_mtime_ns`},
 		{&s.genre, "insert genre", `INSERT OR IGNORE INTO item_genres(item_id, genre) VALUES(?,?)`},
 		{&s.tag, "insert tag", `INSERT OR IGNORE INTO item_tags(item_id, tag) VALUES(?,?)`},
 		{&s.studio, "insert studio", `INSERT OR IGNORE INTO item_studios(item_id, studio) VALUES(?,?)`},
@@ -315,8 +335,8 @@ VALUES(?,?,?,?,?)`},
 INSERT OR REPLACE INTO images(item_id, image_type, idx, path, size_bytes, mtime_ns, width, height, etag, source)
 VALUES(?,?,?,?,?,?,?,?,?,?)`},
 		{&s.mediaSource, "insert media source", `
-INSERT OR REPLACE INTO media_sources(id, item_id, name, container, size, bitrate, path)
-VALUES(?,?,?,?,?,?,?)`},
+INSERT OR REPLACE INTO media_sources(id, item_id, name, container, size, bitrate, path, runtime_ticks)
+VALUES(?,?,?,?,?,?,?,?)`},
 		{&s.mediaStream, "insert media stream", `
 INSERT OR REPLACE INTO media_streams(
   item_id, source_id, stream_index, stream_type, codec, language, display_title,
@@ -441,7 +461,8 @@ func upsertItemWithStmts(ctx context.Context, stmts *upsertStmts, item model.Ite
 		item.CommunityRating, item.OfficialRating, item.RuntimeTicks, item.Container,
 		item.SizeBytes, item.Path, item.Folder, item.DateCreated, item.DateModified,
 		item.NFOPath, item.Series, item.CollectionType, string(providerIDs), string(tags),
-		item.Fingerprint, item.ChangeRevision, item.UpdatedAt); err != nil {
+		item.Fingerprint, item.ChangeRevision, item.UpdatedAt,
+		item.SeriesID, item.SeasonID, item.SeasonNumber, item.EpisodeNumber, item.MediaMtimeNS); err != nil {
 		return fmt.Errorf("upsert item %s: %w", item.ID, err)
 	}
 
@@ -482,7 +503,7 @@ func upsertItemWithStmts(ctx context.Context, stmts *upsertStmts, item model.Ite
 	}
 	for _, source := range item.Sources {
 		if _, err := stmts.mediaSource.ExecContext(ctx,
-			source.ID, item.ID, source.Name, source.Container, source.Size, source.Bitrate, source.Path); err != nil {
+			source.ID, item.ID, source.Name, source.Container, source.Size, source.Bitrate, source.Path, source.RuntimeTicks); err != nil {
 			return fmt.Errorf("insert media source: %w", err)
 		}
 		for _, stream := range source.Streams {
@@ -741,7 +762,8 @@ func (s *Store) loadItemsQuery(ctx context.Context, db queryer, suffix string, a
 SELECT id, library_id, root_path, type, name, original_title, sort_name, overview,
        production_year, premiere_date, community_rating, official_rating,
        runtime_ticks, container, size_bytes, path, folder, date_created, date_modified,
-	       nfo_path, series, collection_type, provider_ids, tags, fingerprint, change_revision, updated_at
+       nfo_path, series, collection_type, provider_ids, tags, fingerprint, change_revision, updated_at,
+       series_id, season_id, season_number, episode_number, media_mtime_ns
 FROM items`+suffix, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query items: %w", err)
@@ -760,7 +782,8 @@ FROM items`+suffix, args...)
 			&communityRating, &officialRating, &runtimeTicks, &item.Container, &sizeBytes,
 			&item.Path, &item.Folder, &item.DateCreated, &item.DateModified,
 			&item.NFOPath, &item.Series, &item.CollectionType, &providerIDs, &tags,
-			&item.Fingerprint, &item.ChangeRevision, &item.UpdatedAt); err != nil {
+			&item.Fingerprint, &item.ChangeRevision, &item.UpdatedAt,
+			&item.SeriesID, &item.SeasonID, &item.SeasonNumber, &item.EpisodeNumber, &item.MediaMtimeNS); err != nil {
 			return nil, fmt.Errorf("scan item: %w", err)
 		}
 		item.OriginalTitle = originalTitle.String
@@ -934,25 +957,37 @@ FROM images`+imageWhere, imageArgs...)
 	}
 
 	sourceWhere, sourceArgs := clause("item_id")
-	sourceRows, err := db.QueryContext(ctx, `SELECT id, item_id, name, container, size, COALESCE(bitrate, 0), path FROM media_sources`+sourceWhere, sourceArgs...)
+	sourceRows, err := db.QueryContext(ctx, `SELECT id, item_id, name, container, size, COALESCE(bitrate, 0), path, runtime_ticks FROM media_sources`+sourceWhere+` ORDER BY path, id`, sourceArgs...)
 	if err != nil {
 		return fmt.Errorf("query media sources: %w", err)
 	}
 	defer sourceRows.Close()
-	sourceByID := make(map[string]*model.MediaSource)
 	for sourceRows.Next() {
 		var source model.MediaSource
 		if err := sourceRows.Scan(&source.ID, &source.ItemID, &source.Name,
-			&source.Container, &source.Size, &source.Bitrate, &source.Path); err != nil {
+			&source.Container, &source.Size, &source.Bitrate, &source.Path, &source.RuntimeTicks); err != nil {
 			return fmt.Errorf("scan media sources: %w", err)
 		}
 		if item, ok := byID[source.ItemID]; ok {
 			item.Sources = append(item.Sources, source)
-			sourceByID[source.ID] = &item.Sources[len(item.Sources)-1]
 		}
 	}
 	if err := sourceRows.Err(); err != nil {
 		return fmt.Errorf("read media sources: %w", err)
+	}
+	sourceByID := make(map[string]*model.MediaSource)
+	for _, item := range byID {
+		for offset, source := range item.Sources {
+			if source.Path == item.Path {
+				copy(item.Sources[1:offset+1], item.Sources[:offset])
+				item.Sources[0] = source
+				break
+			}
+		}
+		for offset := range item.Sources {
+			source := &item.Sources[offset]
+			sourceByID[source.ID] = source
+		}
 	}
 
 	streamWhere, streamArgs := clause("item_id")
@@ -976,7 +1011,7 @@ FROM media_streams`+streamWhere+` ORDER BY item_id, source_id, stream_index`, st
 		}
 		stream.IsExternal = isExt != 0
 		stream.IsDefault = isDef != 0
-		if source, ok := sourceByID[stream.SourceID]; ok {
+		if source, ok := sourceByID[stream.SourceID]; ok && source.ItemID == stream.ItemID {
 			source.Streams = append(source.Streams, stream)
 		}
 	}

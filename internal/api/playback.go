@@ -50,6 +50,9 @@ func (s *Server) resolveItemMediaSource(itemID, sourceID string) (model.Item, mo
 	if !ok {
 		return model.Item{}, model.MediaSource{}, CodeMediaNotFound
 	}
+	if item.IsTVContainer() {
+		return item, model.MediaSource{}, CodeNoPlayableSource
+	}
 	sources := item.Sources
 	if len(sources) == 0 && item.Path != "" {
 		sources = []model.MediaSource{{
@@ -186,6 +189,13 @@ func queryBoolAny(r *http.Request, fallback bool, keys ...string) bool {
 	return fallback
 }
 
+func mediaRuntimeTicks(item model.Item, source model.MediaSource) int64 {
+	if source.RuntimeTicks > 0 {
+		return source.RuntimeTicks
+	}
+	return item.RuntimeTicks
+}
+
 func findSubtitleStream(source model.MediaSource, index int) (model.MediaStream, bool) {
 	for _, stream := range source.Streams {
 		if strings.EqualFold(stream.Type, "Subtitle") && stream.Index == index {
@@ -203,7 +213,7 @@ func (s *Server) serveMasterPlaylist(w http.ResponseWriter, r *http.Request, ite
 	if s.transcoder == nil {
 		return transcode.ErrUnavailable
 	}
-	sess, err := s.transcoder.EnsureSession(item.ID, source, item.RuntimeTicks, req)
+	sess, err := s.transcoder.EnsureSession(item.ID, source, mediaRuntimeTicks(item, source), req)
 	if err != nil {
 		return err
 	}
@@ -419,7 +429,7 @@ func (s *Server) handleNativePlayback(w http.ResponseWriter, r *http.Request) {
 		"hls_url":            hlsURL,
 		"play_session_id":    playSessionID,
 		"container":          source.Container,
-		"duration_ticks":     item.RuntimeTicks,
+		"duration_ticks":     mediaRuntimeTicks(item, source),
 		"bitrate":            source.Bitrate,
 		"media_source":       source,
 		"streams":            source.Streams,
