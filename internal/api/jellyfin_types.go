@@ -186,6 +186,10 @@ func jellyfinUserDataFromModel(value model.UserData) jellyfinUserData {
 }
 
 func (s *Server) jellyfinItem(item model.Item, userID string, userData map[string]model.UserData) jellyfinItem {
+	return s.jellyfinItemWithCapability(item, userID, userData, s.canTranscodeItem(item))
+}
+
+func (s *Server) jellyfinItemWithCapability(item model.Item, userID string, userData map[string]model.UserData, canTranscode bool) jellyfinItem {
 	out := jellyfinItem{
 		ID:              item.ID,
 		Name:            item.Name,
@@ -242,7 +246,7 @@ func (s *Server) jellyfinItem(item model.Item, userID string, userData map[strin
 		data := jellyfinUserDataFromModel(value)
 		out.UserData = &data
 	}
-	out.MediaSources = s.jellyfinSources(item)
+	out.MediaSources = jellyfinSourcesWithCapability(item, canTranscode)
 	if len(out.MediaSources) > 0 {
 		out.MediaStreams = out.MediaSources[0].MediaStreams
 	}
@@ -267,6 +271,17 @@ func (s *Server) jellyfinPersonItem(person model.Person, userID string, userData
 }
 
 func (s *Server) jellyfinSources(item model.Item) []jellyfinMediaSource {
+	return jellyfinSourcesWithCapability(item, s.canTranscodeItem(item))
+}
+
+func (s *Server) canTranscodeItem(item model.Item) bool {
+	if item.IsTVContainer() || s.transcoder == nil {
+		return false
+	}
+	return s.transcoder.Status().Capabilities.Available
+}
+
+func jellyfinSourcesWithCapability(item model.Item, canTranscode bool) []jellyfinMediaSource {
 	if item.IsTVContainer() {
 		return nil
 	}
@@ -277,7 +292,6 @@ func (s *Server) jellyfinSources(item model.Item) []jellyfinMediaSource {
 			Container: item.Container, Size: item.SizeBytes, Path: item.Path,
 		}}
 	}
-	canTranscode := s.transcoder != nil && s.transcoder.Status().Capabilities.Available
 	out := make([]jellyfinMediaSource, 0, len(sources))
 	for _, source := range sources {
 		container := source.Container

@@ -232,6 +232,12 @@ func (s *Server) serveMasterPlaylist(w http.ResponseWriter, r *http.Request, ite
 	if err != nil {
 		return err
 	}
+	// Warm the HLS producer before the playlist metadata probe. Prime is
+	// best-effort: SegmentFile and InitFile retain their normal error handling
+	// if the process cannot be started.
+	if err := sess.Prime(); err != nil && !errors.Is(err, transcode.ErrSessionNotFound) {
+		s.log.Warn("prime HLS producer failed", "error", err, "play_session_id", sess.PlaySessionID)
+	}
 	apiKey := strings.TrimSpace(r.URL.Query().Get("api_key"))
 	var mediaURL string
 	if native {

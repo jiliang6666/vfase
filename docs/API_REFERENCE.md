@@ -569,6 +569,10 @@ curl -X PUT 'http://127.0.0.1:8090/api/v1/settings' \
 `Limit`、`SortBy`、`SortOrder`、`SearchTerm`、`ParentId`、`Genres`、`Tags`、
 `StudioIds`、`Years`、`MinCommunityRating`、`IsPlayed`、`IsFavorite`、`HasOverview`、
 `HasSubtitles`、`Ids`、`PersonIds`、`PersonTypes` 与 `Person`。
+`EnableImages=false` 会省略条目的 `ImageTags`、`BackdropImageTags` 和
+`PrimaryImageAspectRatio`；`EnableUserData=false` 会省略 `UserData`。两项默认均为
+`true`，旧客户端不传时继续返回完整 DTO。只取单个条目用于播放导航的客户端可同时
+传两个 `false`，媒体源、人物和标题等基础字段仍会返回。
 公共媒体库 ID 与工作室 ID 由 SHA-1 派生的 32 位十六进制表示，原生 ID 仍保留在
 `/api/v1/*`。
 

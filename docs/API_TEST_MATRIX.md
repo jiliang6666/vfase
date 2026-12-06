@@ -129,7 +129,7 @@
 
 - `X-Emby-Token` / `?api_key=`、`/Users/AuthenticateByName`、`/Users/Me`
 - `System/Info`、`System/Configuration`、`Users`、`UserViews`、10.8 Views、`Library/MediaFolders`
-- `Items` 搜索/筛选/排序/UserId、详情、10.8 用户详情、Similar、Ancestors、Filters
+- `Items` 搜索/筛选/排序/UserId、`EnableImages`/`EnableUserData` 裁剪、详情、10.8 用户详情、Similar、Ancestors、Filters
 - 剧集发现、两季浏览、同集多个版本合并与无效季 ID
 - 创建和登录本地用户、读写密钥使用导入账号，以及拒绝跨账号会话写入
 - `Persons`、`Persons/{name}`、`Studios`、条目图片与人物图片错误分支

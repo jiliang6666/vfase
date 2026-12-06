@@ -3,6 +3,7 @@ module vfast
 go 1.27.4
 
 require (
+	github.com/bradfitz/resizejpeg v0.0.0-20261025190336-6c2d225efbb7
 	golang.org/x/image v0.48.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0

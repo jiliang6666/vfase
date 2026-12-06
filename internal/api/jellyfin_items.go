@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	"vfast/internal/index"
@@ -16,6 +17,14 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
+	enableImages := true
+	if value, set := optionalBool(r, "EnableImages"); set {
+		enableImages = value
+	}
+	enableUserData := true
+	if value, set := optionalBool(r, "EnableUserData"); set {
+		enableUserData = value
+	}
 	user, hasUser := s.jellyfinUserForRequest(r, "")
 	userID := ""
 	if hasUser {
@@ -220,17 +229,17 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		personCandidates = filtered
 	}
 
-	items := make([]jellyfinItem, 0, len(itemCandidates)+len(personCandidates))
-	for _, item := range itemCandidates {
-		items = append(items, s.jellyfinItem(item, "", nil))
+	entries := make([]jellyfinListEntry, 0, len(itemCandidates)+len(personCandidates))
+	for index, item := range itemCandidates {
+		entries = append(entries, jellyfinListEntryFromItem(index, item))
 	}
-	for _, person := range personCandidates {
-		items = append(items, s.jellyfinPersonItem(person, "", nil))
+	for index, person := range personCandidates {
+		entries = append(entries, jellyfinListEntryFromPerson(index, person))
 	}
 	if tvParent.ID != "" && (query.Get("SortBy") == "" || strings.EqualFold(query.Get("SortBy"), "IndexNumber")) {
-		sortJellyfinTVItems(items, query.Get("SortOrder"))
+		sortJellyfinListEntriesTV(entries, query.Get("SortOrder"))
 	} else {
-		sortJellyfinItems(items, query.Get("SortBy"), query.Get("SortOrder"), userData)
+		sortJellyfinListEntries(entries, query.Get("SortBy"), query.Get("SortOrder"), userData)
 	}
 	start := queryInt(r, "StartIndex", 0)
 	limit := queryInt(r, "Limit", 112)
@@ -238,8 +247,17 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 	if len(sortFields) > 0 && strings.EqualFold(sortFields[0], "Random") {
 		start = 0
 	}
-	page, total := paginate(items, start, limit)
-	if userID != "" {
+	pageEntries, total := paginate(entries, start, limit)
+	canTranscode := s.transcoder != nil && s.transcoder.Status().Capabilities.Available
+	page := make([]jellyfinItem, 0, len(pageEntries))
+	for _, entry := range pageEntries {
+		dto := s.jellyfinListItem(entry, itemCandidates, personCandidates, canTranscode)
+		if !enableImages {
+			dto.ImageTags, dto.BackdropImageTags, dto.PrimaryImageAspectRatio = nil, nil, 0
+		}
+		page = append(page, dto)
+	}
+	if enableUserData && userID != "" {
 		if userData == nil {
 			pageIDs := make([]string, 0, len(page))
 			for _, item := range page {
@@ -256,6 +274,122 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		total = 0
 	}
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinItemPage{Items: page, TotalRecordCount: total, StartIndex: max(0, start)})
+}
+
+// jellyfinListEntry 保存排序和分页所需的最小字段，避免为整库候选构建完整 DTO。
+type jellyfinListEntry struct {
+	id                string
+	sortName          string
+	dateCreated       string
+	premiereDate      string
+	productionYear    int
+	runtimeTicks      int64
+	indexNumber       int
+	parentIndexNumber int
+	itemIndex         int
+	personIndex       int
+}
+
+func jellyfinListEntryFromItem(index int, item model.Item) jellyfinListEntry {
+	entry := jellyfinListEntry{
+		id: item.ID, sortName: item.SortName,
+		dateCreated: jellyfinTimestamp(item.DateCreated), premiereDate: item.PremiereDate,
+		productionYear: item.ProductionYear, runtimeTicks: item.RuntimeTicks,
+		indexNumber: -1, parentIndexNumber: -1, itemIndex: index, personIndex: -1,
+	}
+	if entry.sortName == "" {
+		entry.sortName = item.Name
+	}
+	switch item.Type {
+	case model.TypeSeason:
+		entry.indexNumber = jellyfinTVNumber(item.SeasonNumber)
+	case model.TypeEpisode:
+		entry.indexNumber = jellyfinTVNumber(item.EpisodeNumber)
+		entry.parentIndexNumber = jellyfinTVNumber(item.SeasonNumber)
+	}
+	return entry
+}
+
+func jellyfinListEntryFromPerson(index int, person model.Person) jellyfinListEntry {
+	return jellyfinListEntry{
+		id: person.ID, sortName: person.Name,
+		dateCreated: dateString(person.UpdatedAt),
+		indexNumber: -1, parentIndexNumber: -1, itemIndex: -1, personIndex: index,
+	}
+}
+
+func (s *Server) jellyfinListItem(entry jellyfinListEntry, items []model.Item,
+	people []model.Person, canTranscode bool,
+) jellyfinItem {
+	if entry.itemIndex >= 0 && entry.itemIndex < len(items) {
+		return s.jellyfinItemWithCapability(items[entry.itemIndex], "", nil, canTranscode)
+	}
+	if entry.personIndex >= 0 && entry.personIndex < len(people) {
+		return s.jellyfinPersonItem(people[entry.personIndex], "", nil)
+	}
+	return jellyfinItem{}
+}
+
+func sortJellyfinListEntries(entries []jellyfinListEntry, sortBy, order string, userData map[string]model.UserData) {
+	fields := splitCSV(sortBy)
+	if len(fields) == 0 {
+		fields = []string{"SortName"}
+	}
+	desc := len(splitCSV(order)) > 0 && strings.EqualFold(splitCSV(order)[0], "Descending")
+	primary := fields[0]
+	if strings.EqualFold(primary, "Random") {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
+		return
+	}
+	value := func(entry jellyfinListEntry) string {
+		switch strings.ToLower(primary) {
+		case "datecreated":
+			return entry.dateCreated
+		case "dateplayed":
+			return userData[entry.id].LastPlayedDate
+		case "premieredate":
+			return entry.premiereDate
+		case "productionyear":
+			return fmt.Sprintf("%08d", entry.productionYear)
+		case "runtime":
+			return fmt.Sprintf("%020d", entry.runtimeTicks)
+		default:
+			return strings.ToLower(entry.sortName)
+		}
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		left, right := value(entries[i]), value(entries[j])
+		if left == right {
+			if entries[i].sortName != entries[j].sortName {
+				return entries[i].sortName < entries[j].sortName
+			}
+			return entries[i].id < entries[j].id
+		}
+		if desc {
+			return left > right
+		}
+		return left < right
+	})
+}
+
+func sortJellyfinListEntriesTV(entries []jellyfinListEntry, order string) {
+	descending := strings.EqualFold(order, "Descending")
+	sort.SliceStable(entries, func(i, j int) bool {
+		left, right := entries[i], entries[j]
+		if descending {
+			left, right = right, left
+		}
+		if left.parentIndexNumber != right.parentIndexNumber {
+			return left.parentIndexNumber < right.parentIndexNumber
+		}
+		if left.indexNumber != right.indexNumber {
+			return left.indexNumber < right.indexNumber
+		}
+		if left.sortName != right.sortName {
+			return left.sortName < right.sortName
+		}
+		return left.id < right.id
+	})
 }
 
 func jellyfinItemQueryTypes(includeTypes []string) []string {

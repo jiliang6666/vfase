@@ -204,6 +204,34 @@ func TestCacheResizesJPEGPNGAndGIF(t *testing.T) {
 	}
 }
 
+func TestEncodeScaledJPEGFastPath(t *testing.T) {
+	root := t.TempDir()
+	jpegPath := filepath.Join(root, "source.jpg")
+	thumbWriteImage(t, jpegPath, "jpeg", 80, 40)
+	encoded, ok := encodeScaledJPEGFast(jpegPath, 40, 20)
+	if !ok {
+		t.Fatal("JPEG fast path was not selected")
+	}
+	config, format, err := image.DecodeConfig(bytes.NewReader(encoded))
+	if err != nil || format != "jpeg" || config.Width != 40 || config.Height != 20 {
+		t.Fatalf("fast path output = %dx%d %q, %v", config.Width, config.Height, format, err)
+	}
+
+	pngPath := filepath.Join(root, "source.png")
+	thumbWriteImage(t, pngPath, "png", 80, 40)
+	if _, ok := encodeScaledJPEGFast(pngPath, 40, 20); ok {
+		t.Fatal("PNG source selected the JPEG fast path")
+	}
+
+	corruptPath := filepath.Join(root, "corrupt.jpg")
+	if err := os.WriteFile(corruptPath, []byte{0xff, 0xd8, 0xff, 0x00}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := encodeScaledJPEGFast(corruptPath, 40, 20); ok {
+		t.Fatal("corrupt JPEG selected the fast path")
+	}
+}
+
 func TestCacheDecodesDimensionsWhenUnknown(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source.png")

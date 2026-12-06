@@ -322,10 +322,7 @@ func TestHEVCRemuxUsesFMP4PlaylistAndInit(t *testing.T) {
 	dir := t.TempDir()
 	ffprobe := filepath.Join(dir, "ffprobe")
 	script := `#!/bin/sh
-case "$*" in
-  *stream=profile,level*) printf '%s' '{"streams":[{"profile":"Main","level":123}]}' ;;
-  *) printf '0.000000\n4.170833\n8.341667\n12.512500\n' ;;
-esac
+printf '%s' '{"streams":[{"profile":"Main","level":123}],"frames":[{"pts_time":"0.000000"},{"pts_time":"4.170833"},{"pts_time":"8.341667"},{"pts_time":"12.512500"}]}'
 `
 	if err := os.WriteFile(ffprobe, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -408,6 +405,119 @@ esac
 	}
 	if got := fallback.seekOffset(3); got != 6 {
 		t.Fatalf("missing ffprobe seek offset = %v", got)
+	}
+}
+
+func TestSeekOffsetZeroSkipsMediaProbe(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "probed")
+	ffprobe := filepath.Join(dir, "ffprobe")
+	script := "#!/bin/sh\ntouch '" + marker + "'\n"
+	if err := os.WriteFile(ffprobe, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sess := &Session{
+		Mode: ModeRemux, SegmentSeconds: 2, ffprobePath: ffprobe,
+		Source: model.MediaSource{Path: "/media/a.mkv"},
+	}
+	if got := sess.seekOffset(0); got != 0 {
+		t.Fatalf("initial seek offset = %v, want 0", got)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("initial seek offset probed media: %v", err)
+	}
+	if got := sess.seekOffset(1); got != 2.001 {
+		t.Fatalf("non-zero seek offset = %v, want 2.001", got)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("non-zero seek offset did not probe media: %v", err)
+	}
+}
+
+func TestSessionPrimeSkipsCompletedInitialSegment(t *testing.T) {
+	dir := t.TempDir()
+	ffmpeg := writeFakeFFmpeg(t, dir, "", `
+last=""
+for arg in "$@"; do last="$arg"; done
+outdir=$(dirname "$last")
+touch "$outdir/prime-started"
+`)
+	for _, tc := range []struct {
+		name   string
+		codec  string
+		suffix string
+	}{
+		{name: "ts", codec: "h264", suffix: ".ts"},
+		{name: "fmp4", codec: "hevc", suffix: ".m4s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessionDir := t.TempDir()
+			sess := &Session{
+				Mode: ModeRemux, VideoCodec: tc.codec, SegmentSeconds: 2,
+				Dir: sessionDir, ffmpegPath: ffmpeg, closing: make(chan struct{}),
+			}
+			t.Cleanup(sess.close)
+			initial := filepath.Join(sessionDir, "seg_00000"+tc.suffix)
+			if err := os.WriteFile(initial, []byte("segment"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := sess.Prime(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(sessionDir, "prime-started")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Prime restarted a completed producer: %v", err)
+			}
+			if err := os.Remove(initial); err != nil {
+				t.Fatal(err)
+			}
+			if err := sess.Prime(); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(sessionDir, "prime-started")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("Prime did not start the HLS producer")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestSessionPrimeSkipsBusyRunLock(t *testing.T) {
+	dir := t.TempDir()
+	ffmpeg := writeFakeFFmpeg(t, dir, "", `
+last=""
+for arg in "$@"; do last="$arg"; done
+outdir=$(dirname "$last")
+touch "$outdir/prime-started"
+`)
+	sessionDir := t.TempDir()
+	sess := &Session{
+		Mode: ModeRemux, VideoCodec: "h264", SegmentSeconds: 2,
+		Dir: sessionDir, ffmpegPath: ffmpeg, closing: make(chan struct{}),
+	}
+	t.Cleanup(sess.close)
+	sess.runMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- sess.Prime() }()
+	var primeErr error
+	select {
+	case primeErr = <-done:
+	case <-time.After(time.Second):
+		sess.runMu.Unlock()
+		primeErr = <-done
+		t.Fatalf("Prime waited for busy run lock: %v", primeErr)
+	}
+	sess.runMu.Unlock()
+	if primeErr != nil {
+		t.Fatalf("Prime on busy session = %v", primeErr)
+	}
+	if _, err := os.Stat(filepath.Join(sessionDir, "prime-started")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Prime started producer while run lock was busy: %v", err)
 	}
 }
 

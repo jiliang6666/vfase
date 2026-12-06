@@ -819,39 +819,37 @@ func probeSource(ffprobePath, mediaPath string) sourceProbe {
 	var result sourceProbe
 	probeCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	if output, err := exec.CommandContext(probeCtx, ffprobePath,
-		"-v", "error",
-		"-select_streams", "v:0",
-		"-show_entries", "stream=profile,level",
-		"-of", "json",
-		mediaPath,
-	).Output(); err == nil {
-		var payload struct {
-			Streams []struct {
-				Profile string `json:"profile"`
-				Level   int    `json:"level"`
-			} `json:"streams"`
-		}
-		if json.Unmarshal(output, &payload) == nil && len(payload.Streams) > 0 {
-			result.profile = payload.Streams[0].Profile
-			result.level = payload.Streams[0].Level
-		}
-	}
 	output, err := exec.CommandContext(probeCtx, ffprobePath,
 		"-v", "error",
 		"-read_intervals", "0%+30",
 		"-select_streams", "v:0",
 		"-skip_frame", "nokey",
-		"-show_entries", "frame=pts_time",
-		"-of", "csv=p=0",
+		"-show_entries", "stream=profile,level:frame=pts_time",
+		"-of", "json",
 		mediaPath,
 	).Output()
 	if err != nil {
 		return result
 	}
+	var payload struct {
+		Streams []struct {
+			Profile string `json:"profile"`
+			Level   int    `json:"level"`
+		} `json:"streams"`
+		Frames []struct {
+			PTSTime string `json:"pts_time"`
+		} `json:"frames"`
+	}
+	if json.Unmarshal(output, &payload) != nil {
+		return result
+	}
+	if len(payload.Streams) > 0 {
+		result.profile = payload.Streams[0].Profile
+		result.level = payload.Streams[0].Level
+	}
 	var times []float64
-	for _, line := range strings.Split(string(output), "\n") {
-		value, parseErr := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(line, ",")), 64)
+	for _, frame := range payload.Frames {
+		value, parseErr := strconv.ParseFloat(strings.TrimSpace(frame.PTSTime), 64)
 		if parseErr == nil && value >= 0 {
 			times = append(times, value)
 		}
@@ -877,8 +875,11 @@ func probeSource(ffprobePath, mediaPath string) sourceProbe {
 // seekOffset returns the keyframe timestamp at or just before the requested
 // segment. A rounded N*gap accumulates drift and can land one GOP early.
 func (s *Session) seekOffset(startSeg int) float64 {
+	if startSeg <= 0 {
+		return 0
+	}
 	offset := float64(startSeg) * s.currentSegmentDuration()
-	if startSeg <= 0 || s.Mode != ModeRemux || s.ffprobePath == "" || s.Source.Path == "" {
+	if s.Mode != ModeRemux || s.ffprobePath == "" || s.Source.Path == "" {
 		return offset
 	}
 	if keyframe, ok := probeKeyframeNear(s.ffprobePath, s.Source.Path, offset); ok {
@@ -1118,6 +1119,10 @@ func (s *Session) highestProducedSegmentLocked() int {
 func (s *Session) ensureRunningFrom(startSeg int) error {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
+	return s.ensureRunningFromLocked(startSeg)
+}
+
+func (s *Session) ensureRunningFromLocked(startSeg int) error {
 	if s.cmd != nil && s.cmdDone != nil {
 		select {
 		case <-s.cmdDone:
@@ -1126,6 +1131,25 @@ func (s *Session) ensureRunningFrom(startSeg int) error {
 		}
 	}
 	return s.startFFmpegLocked(startSeg)
+}
+
+// Prime starts the HLS producer without waiting for its first segment. Playback
+// handlers call it before playlist metadata probing so ffmpeg startup and
+// ffprobe work overlap on the cold path. It is best-effort and skips a session
+// whose run lock is busy with an in-flight segment or playlist operation.
+func (s *Session) Prime() error {
+	if !s.runMu.TryLock() {
+		return nil
+	}
+	defer s.runMu.Unlock()
+	extension := ".ts"
+	if s.usesFMP4() {
+		extension = ".m4s"
+	}
+	if info, err := os.Stat(filepath.Join(s.Dir, "seg_00000"+extension)); err == nil && !info.IsDir() {
+		return nil
+	}
+	return s.ensureRunningFromLocked(0)
 }
 
 func (s *Session) startFFmpegLocked(startSeg int) error {

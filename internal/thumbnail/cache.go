@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bradfitz/resizejpeg"
 	"golang.org/x/image/draw"
 )
 
@@ -348,6 +349,43 @@ func (c *Cache) writeJPEG(cachePath, sourcePath string, width, height int) error
 }
 
 func encodeScaledJPEG(sourcePath string, width, height int) ([]byte, error) {
+	if encoded, ok := encodeScaledJPEGFast(sourcePath, width, height); ok {
+		return encoded, nil
+	}
+	return encodeScaledJPEGGeneric(sourcePath, width, height)
+}
+
+// encodeScaledJPEGFast uses the JPEG decoder's reduced IDCT path, avoiding a
+// full-resolution pixel buffer just to discard most of it during thumbnailing.
+func encodeScaledJPEGFast(sourcePath string, width, height int) ([]byte, bool) {
+	file, err := os.Open(sourcePath)
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	var magic [3]byte
+	if count, err := file.Read(magic[:]); err != nil || count != len(magic) ||
+		magic[0] != 0xff || magic[1] != 0xd8 || magic[2] != 0xff {
+		return nil, false
+	}
+	if _, err := file.Seek(0, 0); err != nil {
+		return nil, false
+	}
+	scaled, err := resizejpeg.DecodeThumbnail(file, width, height, &resizejpeg.ResizeOptions{
+		Filter: resizejpeg.CatmullRom, ThumbnailHeadroom: 2, Workers: 1,
+		AllowFullDecode: true, MaxSourcePixels: maxSourcePixels,
+	})
+	if err != nil {
+		return nil, false
+	}
+	var buffer bytes.Buffer
+	if err := jpeg.Encode(&buffer, scaled, &jpeg.Options{Quality: jpegQuality}); err != nil {
+		return nil, false
+	}
+	return buffer.Bytes(), true
+}
+
+func encodeScaledJPEGGeneric(sourcePath string, width, height int) ([]byte, error) {
 	if width <= 0 || height <= 0 {
 		return nil, fmt.Errorf("invalid thumbnail dimensions: %dx%d", width, height)
 	}
@@ -363,7 +401,15 @@ func encodeScaledJPEG(sourcePath string, width, height int) ([]byte, error) {
 
 	scaled := image.NewRGBA(image.Rect(0, 0, width, height))
 	draw.Draw(scaled, scaled.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
-	draw.CatmullRom.Scale(scaled, scaled.Bounds(), decoded, decoded.Bounds(), draw.Over, nil)
+	var scaler draw.Scaler = draw.CatmullRom
+	sourceBounds := decoded.Bounds()
+	// 大比例缩小时 CatmullRom 会为每个目标像素遍历很宽的源窗口，24MP
+	// 图片通常需要数百毫秒；ApproxBiLinear 对缩略图外观几乎无差别，且
+	// 能把重采样开销降一个数量级。轻度缩放仍保留 CatmullRom 质量。
+	if int64(sourceBounds.Dx()) > int64(width)*4 || int64(sourceBounds.Dy()) > int64(height)*4 {
+		scaler = draw.ApproxBiLinear
+	}
+	scaler.Scale(scaled, scaled.Bounds(), decoded, sourceBounds, draw.Over, nil)
 
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, scaled, &jpeg.Options{Quality: jpegQuality}); err != nil {

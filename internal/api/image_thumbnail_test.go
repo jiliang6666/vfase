@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"vfast/internal/model"
+	"vfast/internal/thumbnail"
 )
 
 func TestThumbnailNativeAndJellyfinResize(t *testing.T) {
@@ -129,6 +130,36 @@ func TestThumbnailZeroLimitsAndETag(t *testing.T) {
 	otherResp, _ := thumbRequest(t, base+"&maxWidth=3", "")
 	if otherResp.Header.Get("ETag") == scaledETag {
 		t.Fatal("different target sizes must have different ETags")
+	}
+}
+
+func TestThumbnailConditionalSkipsGeneration(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+	item := thumbItem(t, env)
+	primary := thumbPrimaryImage(t, item)
+	etag := thumbnail.DimensionETag(primary.ETag, 2, 2)
+	base := env.server.URL + "/api/v1/items/" + item.ID + "/images/Primary?api_key=read-token"
+
+	resp, _ := thumbRequest(t, base+"&maxWidth=2&maxHeight=2", `"`+etag+`"`)
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional status = %d; want 304", resp.StatusCode)
+	}
+	cached, err := filepath.Glob(filepath.Join(env.srv.cfg.DataDir, "cache", "images", "*.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cached) != 0 {
+		t.Fatalf("conditional request generated cache files: %v", cached)
+	}
+
+	resp, _ = thumbRequest(t, base+"&maxWidth=2&maxHeight=2", `"other", W/"`+etag+`"`)
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("weak multi-value status = %d; want 304", resp.StatusCode)
+	}
+	resp, _ = thumbRequest(t, base+"&maxWidth=2&maxHeight=2", "*")
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("wildcard status = %d; want 304", resp.StatusCode)
 	}
 }
 

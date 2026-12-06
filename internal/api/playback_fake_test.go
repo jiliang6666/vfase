@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"vfast/internal/index"
 	"vfast/internal/model"
@@ -50,6 +52,45 @@ case "$format" in
     exit 0
     ;;
 esac
+printf 'started' > "$outdir/prime-started"
+printf 'fake-segment-%s' "$start" > "$outdir/$(printf 'seg_%05d.ts' "$start")"
+printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg_%05d.ts\n#EXT-X-ENDLIST\n' "$start" > "$last"
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func blockingPlaybackFFmpeg(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ffmpeg")
+	script := `#!/bin/sh
+if [ "$1" = "-hide_banner" ] && [ "$2" = "-encoders" ]; then
+  cat <<'ENC'
+ V..... libx264
+ V..... libx265
+ A..... aac
+ENC
+  exit 0
+fi
+start=0
+prev=""
+last=""
+format=""
+for arg in "$@"; do
+  if [ "$prev" = "-start_number" ]; then start="$arg"; fi
+  if [ "$prev" = "-f" ]; then format="$arg"; fi
+  prev="$arg"
+  last="$arg"
+done
+outdir=$(dirname "$last")
+mkdir -p "$outdir"
+if [ "$format" != "hls" ]; then
+  exit 0
+fi
+touch "$outdir/ffmpeg-started"
+while [ ! -f "$outdir/release" ]; do sleep 0.02; done
 printf 'fake-segment-%s' "$start" > "$outdir/$(printf 'seg_%05d.ts' "$start")"
 printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg_%05d.ts\n#EXT-X-ENDLIST\n' "$start" > "$last"
 `
@@ -181,6 +222,20 @@ func TestNativePlaybackWithFakeTranscoder(t *testing.T) {
 	if masterResp.StatusCode != http.StatusOK || !strings.Contains(string(masterBytes), "#EXTM3U") {
 		t.Fatalf("native master playlist = %d %q", masterResp.StatusCode, masterBytes)
 	}
+	sess, ok := env.srv.transcoder.GetSession(remux.PlaySessionID)
+	if !ok {
+		t.Fatalf("native master did not retain playback session %q", remux.PlaySessionID)
+	}
+	primeDeadline := time.Now().Add(time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(sess.Dir, "prime-started")); err == nil {
+			break
+		}
+		if time.Now().After(primeDeadline) {
+			t.Fatal("native master did not prime the HLS producer")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	var mainPath string
 	for _, line := range strings.Split(string(masterBytes), "\n") {
 		line = strings.TrimSpace(line)
@@ -274,6 +329,128 @@ func TestNativePlaybackWithFakeTranscoder(t *testing.T) {
 		base+"/api/v1/items/"+item.ID+"/subtitles/99?media_source_id="+sourceID, "read-token", "")
 	if missingSubtitle.Code != CodeSubtitleNotFound {
 		t.Fatalf("missing native subtitle = %+v", missingSubtitle)
+	}
+}
+
+func TestConcurrentMasterSkipsBusySegment(t *testing.T) {
+	env, item, _ := prepareFakePlaybackEnv(t)
+	env.srv.transcoder = transcode.NewManager(blockingPlaybackFFmpeg(t),
+		filepath.Join(t.TempDir(), "work"), settings.DefaultPlayback())
+	base := env.server.URL
+
+	_, playbackEnv := doRequest(t, http.MethodPost, base+"/api/v1/items/"+item.ID+"/playback",
+		"read-token", `{"direct_play_containers":["mp4"],"video_codecs":["h264"],"audio_codecs":["aac"]}`)
+	var playback struct {
+		HLSURL        string `json:"hls_url"`
+		PlaySessionID string `json:"play_session_id"`
+	}
+	if err := json.Unmarshal(playbackEnv.Data, &playback); err != nil {
+		t.Fatal(err)
+	}
+	if playback.HLSURL == "" || playback.PlaySessionID == "" {
+		t.Fatalf("playback response = %+v", playback)
+	}
+	defer env.srv.transcoder.Stop(playback.PlaySessionID)
+
+	masterResp, masterBytes := doRawGet(t, base+playback.HLSURL, "read-token", nil)
+	if masterResp.StatusCode != http.StatusOK {
+		t.Fatalf("initial master = %d %s", masterResp.StatusCode, masterBytes)
+	}
+	sess, ok := env.srv.transcoder.GetSession(playback.PlaySessionID)
+	if !ok {
+		t.Fatalf("master did not retain session %q", playback.PlaySessionID)
+	}
+	waitForPlaybackFile(t, filepath.Join(sess.Dir, "ffmpeg-started"), time.Second)
+
+	mainPath := ""
+	for _, line := range strings.Split(string(masterBytes), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "/api/v1/items/") && strings.Contains(line, "/main.m3u8") {
+			mainPath = line
+			break
+		}
+	}
+	if mainPath == "" {
+		t.Fatalf("master missing media playlist: %q", masterBytes)
+	}
+	releasePath := filepath.Join(sess.Dir, "release")
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		_ = os.WriteFile(releasePath, []byte("release"), 0o600)
+	}
+	defer release()
+
+	segmentDone := make(chan playbackHTTPResult, 1)
+	segmentPath := strings.TrimSuffix(mainPath, "main.m3u8") + "seg_00000.ts"
+	go func() {
+		segmentDone <- playbackHTTPGet(base+segmentPath, "read-token")
+	}()
+	time.Sleep(150 * time.Millisecond)
+
+	masterDone := make(chan playbackHTTPResult, 1)
+	go func() {
+		masterDone <- playbackHTTPGet(base+playback.HLSURL, "read-token")
+	}()
+	select {
+	case result := <-masterDone:
+		if result.err != nil || result.status != http.StatusOK {
+			release()
+			t.Fatalf("concurrent master = %d %s (%v)", result.status, result.body, result.err)
+		}
+	case <-time.After(time.Second):
+		release()
+		t.Fatal("concurrent master waited for in-flight segment")
+	}
+
+	release()
+	select {
+	case result := <-segmentDone:
+		if result.err != nil || result.status != http.StatusOK {
+			t.Fatalf("in-flight segment = %d %s (%v)", result.status, result.body, result.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight segment did not finish after release")
+	}
+}
+
+type playbackHTTPResult struct {
+	status int
+	body   []byte
+	err    error
+}
+
+func playbackHTTPGet(target, token string) playbackHTTPResult {
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		return playbackHTTPResult{err: err}
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return playbackHTTPResult{err: err}
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	return playbackHTTPResult{status: resp.StatusCode, body: body, err: err}
+}
+
+func waitForPlaybackFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

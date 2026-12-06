@@ -181,6 +181,45 @@ func TestJellyfinItemsZeroYearFallback(t *testing.T) {
 	}
 }
 
+func TestJellyfinItemsProjectionFlags(t *testing.T) {
+	env := newNativeTestEnv(t)
+	item := env.addItem(t, model.Item{
+		ID: "projection-item", Name: "Projection Item",
+		Images: []model.Image{{
+			ItemID: "projection-item", Type: model.ImagePrimary,
+			Path: "/images/projection-item/poster.jpg", ETag: "projection-poster",
+		}},
+	})
+	if err := env.srv.users.PutUserData(context.Background(), model.UserData{
+		UserID: userstore.DefaultUserID, ItemID: item.ID, IsFavorite: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	full := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+		"/Items?Ids="+item.ID))
+	if len(full.Items) != 1 || full.Items[0].ImageTags["Primary"] == "" ||
+		full.Items[0].UserData == nil || !full.Items[0].UserData.IsFavorite {
+		t.Fatalf("default projection = %+v", full.Items)
+	}
+
+	light := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+		"/Items?Ids="+item.ID+"&EnableImages=false&EnableUserData=false"))
+	if len(light.Items) != 1 || light.Items[0].ID != item.ID {
+		t.Fatalf("light projection items = %+v", light.Items)
+	}
+	if len(light.Items[0].ImageTags) != 0 || len(light.Items[0].BackdropImageTags) != 0 ||
+		light.Items[0].UserData != nil {
+		t.Fatalf("light projection retained optional fields = %+v", light.Items[0])
+	}
+
+	filtered := decodeJSON[jellyfinItemPage](t, handlerResponse(t, env.srv.handleJellyfinItems,
+		"/Items?Ids="+item.ID+"&IsFavorite=true&EnableUserData=false&UserId="+userstore.DefaultUserID))
+	if len(filtered.Items) != 1 || filtered.Items[0].ID != item.ID || filtered.Items[0].UserData != nil {
+		t.Fatalf("filter without user data projection = %+v", filtered.Items)
+	}
+}
+
 func TestWatchStatisticsIgnoresUnindexedWatchTotals(t *testing.T) {
 	env := newNativeTestEnv(t)
 	movie := env.addItem(t, model.Item{

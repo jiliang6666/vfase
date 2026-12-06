@@ -864,6 +864,15 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, itemID s
 	}
 
 	etag := thumbnail.DimensionETag(image.ETag, maxWidth, maxHeight)
+	// 尺寸化 ETag 在生成缩略图之前即可确定。条件请求只需要确认源文件仍
+	// 存在，不能为了返回 304 再解码整张原图。
+	if imageETagMatches(r, etag) {
+		if info, err := os.Stat(image.Path); err == nil && !info.IsDir() {
+			writeImageCacheHeaders(w, etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
 	if s.thumbnails == nil {
 		s.serveImage(w, r, image.Path, etag, image.MtimeNS)
 		return
@@ -939,10 +948,8 @@ func (s *Server) serveImage(w http.ResponseWriter, r *http.Request, path, etag s
 
 func serveOpenedImage(w http.ResponseWriter, r *http.Request, file *os.File, etag string, mtimeNS int64) {
 	path := file.Name()
-	quotedETag := `"` + etag + `"`
-	w.Header().Set("ETag", quotedETag)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	if r.Header.Get("If-None-Match") == quotedETag {
+	writeImageCacheHeaders(w, etag)
+	if imageETagMatches(r, etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -950,6 +957,31 @@ func serveOpenedImage(w http.ResponseWriter, r *http.Request, file *os.File, eta
 		w.Header().Set("Content-Type", contentType)
 	}
 	http.ServeContent(w, r, filepath.Base(path), time.Unix(0, mtimeNS), file)
+}
+
+func writeImageCacheHeaders(w http.ResponseWriter, etag string) {
+	w.Header().Set("ETag", `"`+etag+`"`)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+}
+
+// imageETagMatches 按 If-None-Match 的弱比较语义匹配逗号分隔的多值 ETag。
+func imageETagMatches(r *http.Request, etag string) bool {
+	header := strings.TrimSpace(r.Header.Get("If-None-Match"))
+	if header == "" || etag == "" {
+		return false
+	}
+	quoted := `"` + etag + `"`
+	for _, value := range strings.Split(header, ",") {
+		value = strings.TrimSpace(value)
+		if value == "*" {
+			return true
+		}
+		value = strings.TrimSpace(strings.TrimPrefix(value, "W/"))
+		if value == quoted || value == etag {
+			return true
+		}
+	}
+	return false
 }
 
 // handleValue 返回指定聚合维度的 HTTP handler。
