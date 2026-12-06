@@ -1025,6 +1025,9 @@ for kind in genres tags studios years; do
   request GET "/api/v1/$kind" "$READ"
   expect_code 0 "$kind"
   expect_contains '"items"' "$kind"
+  request GET "/api/v1/$kind?library=lib&type=Movie" "$READ"
+  expect_code 0 "$kind library-type filter"
+  expect_contains '"items"' "$kind library-type filter"
 done
 request GET /api/v1/studios "$READ"
 expect_contains 'API Studio' studios
@@ -1112,9 +1115,62 @@ expect_code 1200 "missing person image"
 request GET "/api/v1/people?q=API" "$READ"
 expect_code 0 person-search
 expect_contains '"total":1' person-search
+request GET "/api/v1/people?person_type=Actor&limit=10" "$READ"
+expect_code 0 person-type
+expect_contains "\"id\":\"$PERSON_ID\"" person-type
+request PUT "/api/v1/people/$PERSON_ID/metadata" "$ADMIN" \
+  '{"overview":"API actor overview","birth_date":"2000-01-02","tags":["native"],"provider_ids":{"tmdb":"person-42"}}'
+expect_status 200 "person metadata"
+expect_code 0 person metadata
+expect_contains '"overview":"API actor overview"' "person metadata overview"
+expect_contains '"tags":["native"]' "person metadata tags"
+expect_contains '"provider_ids":{"tmdb":"person-42"}' "person metadata provider ids"
+request GET "/api/v1/people/$PERSON_ID" "$READ"
+expect_status 200 "person metadata readback"
+expect_code 0 "person metadata readback"
+expect_contains '"birth_date":"2000-01-02"' "person metadata readback birth date"
+request PUT "/api/v1/people/$PERSON_ID/user-data" "$ADMIN" '{"is_favorite":true}'
+expect_status 200 "person favorite"
+expect_code 0 "person favorite"
+expect_contains '"is_favorite":true' "person favorite response"
+request GET "/api/v1/people?person_type=Actor&favorite=true&user_id=$DEFAULT_USER_ID" "$READ"
+expect_code 0 "person favorite filter"
+expect_contains "\"id\":\"$PERSON_ID\"" "person favorite filter actor"
+
 request GET "/api/v1/items?limit=10&person_id=$PERSON_ID" "$READ"
 expect_code 0 person-id-alias
 [ "$(item_count "$BODY")" = 1 ] || fail "person_id filter: $BODY"
+request GET "/api/v1/items?limit=10&person_ids=$PERSON_ID&person_type=Actor&offset=0" "$READ"
+expect_code 0 person-ids
+[ "$(item_count "$BODY")" = 1 ] || fail "person_ids filter: $BODY"
+request GET "/api/v1/items?limit=10&ids=$ITEM_ID&offset=0&user_id=$DEFAULT_USER_ID" "$READ"
+expect_code 0 ids-offset-userdata
+expect_contains "\"id\":\"$ITEM_ID\"" "ids filter item"
+expect_contains '"user_data":' "ids filter user_data"
+request GET "/api/v1/items?limit=10&offset=1&with_total=true" "$READ"
+expect_code 0 offset-total
+expect_contains '"total":2' "offset filter total"
+request GET "/api/v1/items?limit=10&sort=runtime&order=desc&offset=0" "$READ"
+expect_code 0 runtime-sort
+request GET "/api/v1/items?limit=10&sort=random&offset=0" "$READ"
+expect_code 0 random-sort
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"last_played_date":"2026-02-01T00:00:00Z"}'
+expect_status 200 "played sort fixture"
+expect_code 0 "played sort fixture"
+request GET "/api/v1/items?limit=10&sort=played&order=desc&offset=0&user_id=$DEFAULT_USER_ID" "$READ"
+expect_code 0 played-sort
+expect_contains "\"id\":\"$ITEM_ID\"" played-sort
+request GET "/api/v1/items/$ITEM_ID?view=playback_state&user_id=$DEFAULT_USER_ID" "$READ"
+expect_code 0 playback-state
+expect_contains "\"id\":\"$ITEM_ID\"" playback-state
+expect_contains '"library_id"' playback-state
+expect_contains '"runtime_ticks"' playback-state
+request GET "/api/v1/items/$ITEM_ID" "$ADMIN"
+expect_code 0 can-delete
+expect_contains '"can_delete":true' can-delete
+request DELETE "/api/v1/items/$ITEM_ID" "$READ"
+expect_status 403 "delete requires write access"
+expect_code 1103 "delete requires write access"
 
 request GET '/api/v1/items?limit=10&person=missing' "$READ"
 [ "$(item_count "$BODY")" = 0 ] || fail "missing person filter: $BODY"
@@ -2425,9 +2481,14 @@ SRT
   expect_contains '"available":true' "pb-real ffmpeg available"
 
   request POST "/api/v1/items/$PB_ITEM_ID/playback" "$READ" \
-    '{"direct_play_containers":["mp4"],"video_codecs":["h264"],"audio_codecs":["aac"],"audio_stream_index":2}'
+    '{"enable_direct_play":false,"allow_transcode":false}'
+  expect_status 406 "native playback disables direct play"
+  expect_code 1608 "native playback disables direct play"
+  request POST "/api/v1/items/$PB_ITEM_ID/playback" "$READ" \
+    '{"enable_direct_play":false,"direct_play_containers":["mp4"],"video_codecs":["h264"],"audio_codecs":["aac"],"audio_stream_index":2}'
   expect_status 200 "pb-real native playback remux"
   expect_contains '"mode":"remux"' "pb-real remux mode"
+  expect_contains '"media_sources":[' "native playback lists source choices"
   expect_contains 'audio_stream_index=2' "native playback carries selected track into HLS"
   PB_SUB_URL=$(printf '%s' "$BODY" | grep -o "/api/v1/items/$PB_ITEM_ID/subtitles/5[^\" ]*" | head -1 | sed 's/\\u0026/\&/g')
   [ -n "$PB_SUB_URL" ] || fail "pb-real native subtitle url missing: $BODY"

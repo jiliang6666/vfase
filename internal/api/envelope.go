@@ -10,14 +10,15 @@ const (
 	// CodeOK 表示请求成功。
 	CodeOK = 0
 	// 1000 段：请求参数与请求体错误。
-	CodeMissingParam     = 1000
-	CodeInvalidParam     = 1001
-	CodeOutOfRange       = 1002
-	CodeInvalidBody      = 1003
-	CodeUnsupportedMedia = 1004
-	CodeBodyTooLarge     = 1005
-	CodeInvalidCursor    = 1006
-	CodeMethodNotAllowed = 1008
+	CodeMissingParam       = 1000
+	CodeInvalidParam       = 1001
+	CodeOutOfRange         = 1002
+	CodeInvalidBody        = 1003
+	CodeUnsupportedMedia   = 1004
+	CodeBodyTooLarge       = 1005
+	CodeInvalidCursor      = 1006
+	CodePaginationConflict = 1007
+	CodeMethodNotAllowed   = 1008
 	// 1100 段：认证与授权错误。
 	CodeUnauthorized = 1100
 	CodeInvalidToken = 1101
@@ -61,6 +62,7 @@ var codeMessages = map[int]string{
 	CodeUnsupportedMedia:      "不支持的 Content-Type",
 	CodeBodyTooLarge:          "请求体过大",
 	CodeInvalidCursor:         "游标无效",
+	CodePaginationConflict:    "分页参数冲突",
 	CodeMethodNotAllowed:      "方法不被允许",
 	CodeUnauthorized:          "未提供认证凭据",
 	CodeInvalidToken:          "凭据无效",
@@ -99,6 +101,7 @@ var codeStatus = map[int]int{
 	CodeUnsupportedMedia:      http.StatusUnsupportedMediaType,
 	CodeBodyTooLarge:          http.StatusRequestEntityTooLarge,
 	CodeInvalidCursor:         http.StatusBadRequest,
+	CodePaginationConflict:    http.StatusBadRequest,
 	CodeMethodNotAllowed:      http.StatusMethodNotAllowed,
 	CodeUnauthorized:          http.StatusUnauthorized,
 	CodeInvalidToken:          http.StatusUnauthorized,

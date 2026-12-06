@@ -52,8 +52,9 @@
 | `GET /api/v1/plans/{id}` | admin Bearer | 计划、冲突与步骤状态 |
 | `POST /api/v1/plans/{id}/apply` | admin Bearer | 确认执行，重试返回已有结果 |
 | `GET /api/v1/operations` | admin Bearer | 操作审计，可按 `plan_id` 筛选 |
-| `GET /api/v1/items` | read | 条目筛选、排序和游标分页 |
+| `GET /api/v1/items` | read | 条目筛选、排序及游标或偏移量分页 |
 | `GET /api/v1/items/{id}` | read | 条目详情 |
+| `DELETE /api/v1/items/{id}` | write Bearer | 删除影片或单集及其媒体文件 |
 | `GET /api/v1/items/{id}/related` | read | 条目关联人物和相似内容 |
 | `GET /api/v1/items/{id}/similar` | read | 带分数与原因的相似条目 |
 | `GET /api/v1/items/{id}/images/{type}` | read | 条目图片；支持 `maxWidth`/`maxHeight` 降采样 |
@@ -61,6 +62,7 @@
 | `POST /api/v1/items/{id}/images/{type}` | write Bearer | 原生图片上传 |
 | `DELETE /api/v1/items/{id}/images/{type}` | write Bearer | 原生图片删除 |
 | `GET /api/v1/items/resume` | read | 用户续播列表 |
+| `GET /api/v1/items/{id}/user-data` | read | 读取指定用户的观看数据 |
 | `PUT /api/v1/items/{id}/user-data` | write Bearer | 原生观看数据写入 |
 | `POST /api/v1/items/lookup` | read | 按路径、provider IDs 或编码批量定位 |
 | `POST /api/v1/playback/report` | write Bearer | 统一 start/progress/ping/stop 播放上报 |
@@ -77,6 +79,9 @@
 | `DELETE /api/v1/tokens/{id}` | admin Bearer | 吊销令牌；重复调用幂等 |
 | `GET /api/v1/people` | read | 人物查询 |
 | `GET /api/v1/people/{id}` | read | 人物详情 |
+| `GET /api/v1/people/{id}/user-data` | read | 读取指定用户的人物收藏状态 |
+| `PUT /api/v1/people/{id}/user-data` | write Bearer | 更新指定用户的人物收藏状态 |
+| `PUT /api/v1/people/{id}/metadata` | write Bearer | 部分更新人物简介、生日、标签和外部编号 |
 | `GET /api/v1/people/{id}/items` | read | 人物作品 |
 | `GET /api/v1/people/{id}/related` | read | 人物合作关系 |
 | `GET /api/v1/people/{id}/images/{type}` | read | 人物图片 |
@@ -228,15 +233,21 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 | 参数 | 说明 |
 |---|---|
 | `library`、`year`、`genre`、`tag`、`studio` | 逗号分隔的多值；同一维度内取并集，不同维度间取交集 |
-| `type` | `Movie`、`Series`、`Episode`，不区分大小写 |
+| `type` | `Movie`、`Series`、`Season`、`Episode`，不区分大小写 |
 | `person`、`person_id` | 人物 ID；同时提供时优先 `person` |
+| `person_ids`、`person_name`、`person_type` | 逗号分隔的人物 ID、人物全名及职业；按 ID 或姓名筛选时默认限定演员 |
+| `ids`、`parent_id` | 逗号分隔的条目 ID；剧集的直接子条目是季，季的直接子条目是集 |
 | `q` | 匹配名称、原名或演员名的关键词 |
-| `sort` / `order` | `name`、`added`、`year` / `asc`、`desc`；默认 `name` / `asc` |
+| `user_id`、`favorite`、`played` | 指定用户时为当前页附加 `user_data`，并可筛选收藏和已看状态 |
+| `has_overview`、`has_subtitles` | 按简介或本地字幕是否存在筛选 |
+| `min_rating`、`max_rating`、`min_runtime_ticks`、`max_runtime_ticks` | 按社区评分或片长范围筛选 |
+| `sort` / `order` | `name`、`added`、`year`、`rating`、`runtime`、`index`、`premiere`、`random`、`played` / `asc`、`desc`；默认 `name` / `asc`，`played` 需要 `user_id` |
 | `limit` | 默认 50，上限 500；超出上限会截断 |
 | `cursor` | 上一页的 `next_cursor`；应进行 URL 编码并原样传回 |
-| `with_total` | 为 `true` 时计算总数；当前实现使用 `omitempty`，总数为零时可能省略 `total` |
+| `offset` | 从零起算的页偏移量；不能与 `cursor` 同用，返回 `total` |
+| `with_total` | 为 `true` 时返回总数，包括零条结果 |
 
-列表 `data` 包含 `items`，有下一页时包含 `next_cursor`。条目增加 `metadata_status`（`complete` 或 `incomplete`），缺少字段时附带 `missing_fields`。详情返回同一条目视图。
+列表 `data` 包含 `items`，游标分页有下一页时包含 `next_cursor`。条目视图包含 `metadata_status`，缺少字段时附带 `missing_fields`，并返回 `can_delete`。详情可传 `user_id` 读取用户数据，也可传 `view=playback_state` 只读取条目身份、媒体库 ID、片长和指定用户的观看数据。
 
 `GET /api/v1/items/{id}/related?limit=20` 返回 `item`、`cast`、`similar_items`、`similar_people`，`limit` 为 1–200、默认 20。`GET /api/v1/items/{id}/similar?limit=20` 返回 `item` 和 `items`；每个候选包含 `item`、`score`、`visual_score`、`rhythm_score`、`audio_score`、`tag_score`、`genre_score`、`cast_score`，以及可选的 `duplicate`、`phash_distance`、`reasons`。相似查询默认 20，最大 200；无可用特征时使用元数据回退。相关接口的非法或越界 `limit` 返回 HTTP 400 / `1001`。
 
@@ -246,13 +257,13 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 每个候选的 `recommendation` 对象包含 `id`、`source_item_id`、`item_id` 和从 `1` 起算的 `rank`，同一次响应的候选共用一个 `id`。从推荐入口播放时保留所选候选的对象，并在播放 `start` 上报中原样回传。
 
-`GET /api/v1/people` 接受 `q`、`library`、`limit`、`cursor`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}/items` 返回 `person` 和 `items`，`limit` 为 1–200、默认 200；`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`co_actors`、`similar_people`，`limit` 为 1–200、默认 20。非法或越界 `limit` 返回 HTTP 400 / `1001`。
+`GET /api/v1/people` 接受 `q`、`library`、`limit`、`cursor`、`person_type`、`user_id` 和 `favorite`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}/items` 返回 `person` 和 `items`，`limit` 为 1–200、默认 200。`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`co_actors`、`similar_people`，`limit` 为 1–200、默认 20。非法或越界 `limit` 返回 HTTP 400 / `1001`。
 
 `GET /api/v1/changes` 返回当前仍存在的条目增量与已提交的 `next_revision` 水位。新客户端应把上一次的 `next_revision` 作为 `after_revision`，它基于每次写入唯一递增的 `change_revision`，同一秒内多次更新不会漏报或重复；传入超前游标时 `next_revision` 不会倒退。旧参数 `since=<unix>` 仍兼容，语义为 `updated_at >= since`，可能重复返回同一秒的条目但不会漏报。`GET /api/v1/incomplete?limit=50` 返回缺失字段最多的条目。四个聚合接口返回 `data.items`，每项为 `{"value":"...","count":1}`，按计数降序排列。
 
 ## 播放、HLS 与字幕
 
-- `POST /api/v1/items/{id}/playback`：根据客户端容器/编码与分辨率限制协商 `direct`、`remux`（视频 copy + HLS 封装）或 `transcode`（`qsv` → `vaapi` → `software`），返回 `mode`、`url`、`direct_url`、`hls_url`、`play_session_id`、`media_source`、`streams` 与 `subtitles`。
+- `POST /api/v1/items/{id}/playback` 根据客户端容器、编码与分辨率限制协商 `direct`、`remux`（视频复制并封装为 HLS）或 `transcode`。传 `enable_direct_play: false` 可要求换封装或转码。响应包含 `mode`、`url`、`direct_url`、`hls_url`、`play_session_id`、已选的 `media_source`、可切换的 `media_sources`、`streams` 和 `subtitles`。
 - `GET/HEAD /api/v1/items/{id}/stream`：直放视频源文件，支持 `Range`（206）与 `If-Modified-Since`（304）。
 - `GET /api/v1/items/{id}/master.m3u8` 与 `GET /api/v1/items/{id}/hls/{sessionId}/{file}`：返回 HLS Master / VOD `main.m3u8`。H.264 使用 `seg_XXXXX.ts`；HEVC/`hvc1` 使用 fMP4 的 `init.mp4` 与 `seg_XXXXX.m4s`，以兼容 macOS AVPlayer。支持按切片序号跳转重启 FFmpeg 与 `-hls_flags temp_file` 原子写出。
 - `GET /api/v1/items/{id}/subtitles/{index}`：将外挂或内嵌文本字幕转换为 WebVTT，内嵌提取结果按媒体版本和轨道缓存。`{index}.m3u8` 返回文本字幕的 HLS 列表。内嵌 PGS 以 `{index}.sup` 提取供支持位图字幕的客户端使用。Jellyfin 路径相应使用 `Stream.vtt`、`subtitles.m3u8` 和 `Stream.sup`。

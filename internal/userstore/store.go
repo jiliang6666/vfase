@@ -552,6 +552,26 @@ WHERE user_id = ?`, userID)
 	return result, rows.Err()
 }
 
+func (s *Store) UserFlags(ctx context.Context, userID string) (map[string]model.UserData, error) {
+	rows, err := s.reader().QueryContext(ctx, `
+SELECT item_id, played, is_favorite, last_played_date
+FROM jellyfin_user_data
+WHERE user_id = ? AND (played != 0 OR is_favorite != 0 OR last_played_date != '')`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	flags := make(map[string]model.UserData)
+	for rows.Next() {
+		var value model.UserData
+		if err := rows.Scan(&value.ItemID, &value.Played, &value.IsFavorite, &value.LastPlayedDate); err != nil {
+			return nil, err
+		}
+		flags[value.ItemID] = value
+	}
+	return flags, rows.Err()
+}
+
 // userDataQueryChunk 限制单条 IN 查询的条目数，避免触及 SQLite 参数上限。
 const userDataQueryChunk = 400
 

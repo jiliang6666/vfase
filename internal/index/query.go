@@ -45,7 +45,11 @@ type Query struct {
 	Limit int `json:"limit,omitempty"`
 	// Cursor 是上一页返回的游标，空字符串表示从头开始。
 	// 游标是无填充标准 base64 的 JSON，HTTP 层应作为查询参数转义后原样透传。
-	Cursor string `json:"cursor,omitempty"`
+	Cursor   string                   `json:"cursor,omitempty"`
+	Offset   int                      `json:"offset,omitempty"`
+	IDs      []string                 `json:"ids,omitempty"`
+	Match    func(*model.Item) bool   `json:"-"`
+	OrderKey func(*model.Item) string `json:"-"`
 	// WithTotal 为 true 时才计算命中总数。
 	WithTotal bool `json:"with_total,omitempty"`
 }
@@ -70,7 +74,8 @@ type PeopleQuery struct {
 	Limit int `json:"limit,omitempty"`
 	// Cursor 是上一页返回的游标，空字符串表示从头开始。
 	// 格式与 Query.Cursor 相同，但排序方式固定为人物姓名。
-	Cursor string `json:"cursor,omitempty"`
+	Cursor string                   `json:"cursor,omitempty"`
+	Match  func(*model.Person) bool `json:"-"`
 }
 
 // PeoplePage 是一页人物查询结果。
@@ -104,6 +109,25 @@ func (ix *Index) Items(q Query) (Page, error) {
 	limit := resolveLimit(q.Limit)
 	entries := ix.orders[kind]
 	ranks := ix.ranks[kind]
+	if q.OrderKey != nil {
+		kind = "played"
+		entries = make([]sortEntry, 0, len(ix.items))
+		for position := range ix.items {
+			if !ix.removed.contains(position) {
+				entries = append(entries, sortEntry{key: q.OrderKey(&ix.items[position]), id: ix.items[position].ID, ordinal: position})
+			}
+		}
+		sort.Slice(entries, func(first, second int) bool {
+			if entries[first].key != entries[second].key {
+				return entries[first].key < entries[second].key
+			}
+			return entries[first].id < entries[second].id
+		})
+		ranks = make([]int, len(ix.items))
+		for position, entry := range entries {
+			ranks[entry.ordinal] = position
+		}
+	}
 
 	// 确定本次可返回的名次区间。
 	minRank, maxRank := 0, len(entries)-1
@@ -142,7 +166,7 @@ func (ix *Index) Items(q Query) (Page, error) {
 		return page, nil
 	}
 
-	ordered := ix.orderedMatches(entries, ranks, set, minRank, maxRank, descending, limit)
+	ordered := ix.orderedMatches(entries, ranks, set, minRank, maxRank, descending, limit, max(0, q.Offset))
 	if len(ordered) > limit {
 		lastOrdinal := ordered[limit-1]
 		lastRank := ranks[lastOrdinal]
@@ -246,16 +270,31 @@ func (ix *Index) ForEachPerson(fn func(*model.Person) bool) {
 //
 // 命中集合较小时遍历打开的位，再按紧凑名次表排序；命中集合较大时
 // 直接扫描预排序序列并用 ordinal 做位测试，避免为整库查询排序。
-func (ix *Index) orderedMatches(entries []sortEntry, ranks []int, set bitset, minRank, maxRank int, descending bool, limit int) []int {
+func (ix *Index) orderedMatches(entries []sortEntry, ranks []int, set bitset, minRank, maxRank int, descending bool, limit, offset int) []int {
 	// 多取一条用于判断是否还有下一页，避免把整个剩余序列都扫一遍。
 	want := limit + 1
 	var ordered []int
+	if offset > maxRank-minRank {
+		return nil
+	}
+	if set == nil {
+		if descending {
+			maxRank -= offset
+		} else {
+			minRank += offset
+		}
+		offset = 0
+	}
 	if set == nil || set.count()*2 > len(ix.items) {
 		ordered = make([]int, 0, want)
 		if descending {
 			for position := maxRank; position >= minRank && len(ordered) < want; position-- {
 				ordinal := entries[position].ordinal
 				if set != nil && !set.contains(ordinal) {
+					continue
+				}
+				if offset > 0 {
+					offset--
 					continue
 				}
 				ordered = append(ordered, ordinal)
@@ -267,10 +306,17 @@ func (ix *Index) orderedMatches(entries []sortEntry, ranks []int, set bitset, mi
 			if set != nil && !set.contains(ordinal) {
 				continue
 			}
+			if offset > 0 {
+				offset--
+				continue
+			}
 			ordered = append(ordered, ordinal)
 		}
 		return ordered
 	} else {
+		if offset >= set.count() {
+			return nil
+		}
 		ordered = make([]int, 0, min(set.count(), want))
 		set.forEach(func(ordinal int) {
 			rank := ranks[ordinal]
@@ -286,6 +332,7 @@ func (ix *Index) orderedMatches(entries []sortEntry, ranks []int, set bitset, mi
 			}
 			return left < right
 		})
+		ordered = ordered[min(offset, len(ordered)):]
 	}
 	if len(ordered) > want {
 		ordered = ordered[:want]
@@ -376,6 +423,15 @@ func (ix *Index) matchItems(q Query) bitset {
 			ix.personBits[q.PersonID].unionInto(set)
 		})
 	}
+	if len(q.IDs) > 0 {
+		applyUnion(func(set bitset) {
+			for _, id := range q.IDs {
+				if position, ok := ix.itemIndex[id]; ok {
+					set.set(position)
+				}
+			}
+		})
+	}
 	if terms := searchTerms(q.Query); len(terms) > 0 {
 		applyUnion(func(set bitset) {
 			for position := range ix.items {
@@ -387,6 +443,22 @@ func (ix *Index) matchItems(q Query) bitset {
 				}
 			}
 		})
+	}
+	if q.Match != nil {
+		if result == nil {
+			result = make(bitset, words)
+			for position := range ix.items {
+				if !ix.removed.contains(position) && q.Match(&ix.items[position]) {
+					result.set(position)
+				}
+			}
+		} else {
+			result.forEach(func(position int) {
+				if !q.Match(&ix.items[position]) {
+					result.clear(position)
+				}
+			})
+		}
 	}
 	return result
 }
@@ -522,6 +594,22 @@ func (ix *Index) matchPeople(q PeopleQuery) map[string]struct{} {
 		}
 		apply(ids)
 	}
+	if q.Match != nil {
+		if result == nil {
+			result = make(map[string]struct{})
+			for position := range ix.people {
+				if q.Match(&ix.people[position]) {
+					result[ix.people[position].ID] = struct{}{}
+				}
+			}
+		} else {
+			for id := range result {
+				if position, ok := ix.personIndex[id]; !ok || !q.Match(&ix.people[position]) {
+					delete(result, id)
+				}
+			}
+		}
+	}
 	return result
 }
 
@@ -632,6 +720,8 @@ func resolveSort(value string) string {
 		return SortAdded
 	case SortYear, "production_year", "productionyear":
 		return SortYear
+	case SortRating, SortRuntime, SortIndex, SortPremiere, SortRandom:
+		return strings.ToLower(strings.TrimSpace(value))
 	default:
 		return SortName
 	}

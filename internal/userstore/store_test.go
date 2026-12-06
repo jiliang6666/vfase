@@ -108,6 +108,33 @@ func TestUserDataByItemIDs(t *testing.T) {
 	}
 }
 
+func TestUserFlags(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	for _, value := range []model.UserData{
+		{UserID: DefaultUserID, ItemID: "favorite", IsFavorite: true},
+		{UserID: DefaultUserID, ItemID: "played", Played: true},
+		{UserID: DefaultUserID, ItemID: "played-at", LastPlayedDate: "2026-01-01T00:00:00Z"},
+		{UserID: DefaultUserID, ItemID: "plain", PlayCount: 2},
+		{UserID: "other", ItemID: "favorite", IsFavorite: true},
+	} {
+		if err := store.PutUserData(ctx, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flags, err := store.UserFlags(ctx, DefaultUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flags) != 3 || !flags["favorite"].IsFavorite || !flags["played"].Played ||
+		flags["played-at"].LastPlayedDate == "" {
+		t.Fatalf("flags = %+v", flags)
+	}
+	if _, exists := flags["plain"]; exists {
+		t.Fatalf("plain row should be omitted: %+v", flags)
+	}
+}
+
 func TestUserDataFavoritesPlayedAndResume(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()

@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS people (
   gender TEXT,
   folder TEXT,
   image_path TEXT,
+  tags TEXT,
+  provider_ids TEXT,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_people_name ON people(name);

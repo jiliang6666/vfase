@@ -33,10 +33,12 @@ func (s *Server) handleNativeItemUserDataUpdate(w http.ResponseWriter, r *http.R
 		respondError(w, CodeInternal)
 		return
 	}
-	item, ok := ix.Item(r.PathValue("id"))
-	if !ok {
-		respondError(w, CodeNotFound)
-		return
+	id := r.PathValue("id")
+	if _, ok := ix.Item(id); !ok {
+		if _, person := ix.Person(id); !person {
+			respondError(w, CodeNotFound)
+			return
+		}
 	}
 	raw, code := nativeReadJSONObject(w, r, nativeUserDataBodyLimit)
 	if code != CodeOK {
@@ -134,7 +136,7 @@ func (s *Server) handleNativeItemUserDataUpdate(w http.ResponseWriter, r *http.R
 		respondCode(w, CodeInvalidParam, map[string]string{"error": "没有需要保存的字段。"})
 		return
 	}
-	value, err := s.users.ApplyUserDataPatch(r.Context(), userID, item.ID, changes)
+	value, err := s.users.ApplyUserDataPatch(r.Context(), userID, id, changes)
 	if err != nil {
 		respondError(w, CodeInternal)
 		return

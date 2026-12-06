@@ -360,11 +360,12 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		RequestHeaders: imageHeaders, Responses: imageResponses,
 	}
 	setBody("POST", "/api/v1/items/{id}/playback", "按客户端直放支持与分辨率/码率限制协商最优播放方案（direct、remux 或 transcode），返回播放 URL、音字幕轨列表与转码决策。",
-		`{"mode":"remux","url":"/api/v1/items/<item-id>/master.m3u8","play_session_id":"<session-id>","direct_url":"/api/v1/items/<item-id>/stream","hls_url":"/api/v1/items/<item-id>/master.m3u8","container":"mkv","duration_ticks":0,"bitrate":0,"media_source":{},"streams":[],"subtitles":[]}`,
+		`{"mode":"remux","url":"/api/v1/items/<item-id>/master.m3u8","play_session_id":"<session-id>","direct_url":"/api/v1/items/<item-id>/stream","hls_url":"/api/v1/items/<item-id>/master.m3u8","container":"mkv","duration_ticks":0,"bitrate":0,"media_source":{},"media_sources":[],"streams":[],"subtitles":[]}`,
 		`{"video_codecs":["h264","hevc"],"audio_codecs":["aac"],"allow_transcode":true}`, false,
 		id,
 		body("media_source_id", "string", "指定媒体源 ID；省略时选择条目的主媒体源。", false),
 		body("direct_play_containers", "string[]", "客户端支持直放的容器列表。", false),
+		body("enable_direct_play", "boolean", "是否允许直放，默认 true。", false),
 		body("allow_transcode", "boolean", "是否允许视频转码，默认 true。", false),
 		body("allow_video_stream_copy", "boolean", "是否允许视频流复制，默认 true。", false),
 		body("allow_audio_stream_copy", "boolean", "是否允许音频流复制，默认 true。", false),

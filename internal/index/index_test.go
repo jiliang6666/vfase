@@ -710,6 +710,39 @@ func TestPersonQueries(t *testing.T) {
 	if filtered.Total != 10 {
 		t.Fatalf("People 关键词期望 10 人，实际 %d", filtered.Total)
 	}
+	libraryFiltered, err := ix.People(PeopleQuery{LibraryIDs: []string{"lib-a"}, Limit: 500})
+	if err != nil || libraryFiltered.Total == 0 || libraryFiltered.Total >= 20 {
+		t.Fatalf("People 媒体库过滤异常: total=%d err=%v", libraryFiltered.Total, err)
+	}
+	matched, err := ix.People(PeopleQuery{
+		Limit: 500,
+		Match: func(person *model.Person) bool { return person.ID == "p00" },
+	})
+	if err != nil || matched.Total != 1 || len(matched.Items) != 1 || matched.Items[0].ID != "p00" {
+		t.Fatalf("People Match 过滤异常: %+v err=%v", matched, err)
+	}
+}
+
+func TestPersonHasType(t *testing.T) {
+	ix := Build([]model.Item{{
+		ID: "item", Name: "Item", LibraryID: "lib", Type: model.TypeMovie,
+		People: []model.ItemPerson{
+			{PersonID: "actor", Name: "Actor", Type: model.RoleActor},
+			{PersonID: "director", Name: "Director", Type: model.RoleDirector},
+		},
+	}}, []model.Person{{ID: "actor", Name: "Actor"}, {ID: "director", Name: "Director"}})
+	if !ix.PersonHasType("actor", model.RoleActor) {
+		t.Fatal("actor role not found")
+	}
+	if ix.PersonHasType("director", model.RoleActor) {
+		t.Fatal("director incorrectly reported as actor")
+	}
+	if !ix.PersonHasType("director", model.RoleDirector) || !ix.PersonHasType("director", "director") {
+		t.Fatal("director role not found")
+	}
+	if ix.PersonHasType("missing", model.RoleActor) {
+		t.Fatal("missing person reported as actor")
+	}
 }
 
 func TestIncomplete(t *testing.T) {

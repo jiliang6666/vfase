@@ -19,32 +19,65 @@ type ValueCount struct {
 // kind 支持 genres、tags、studios、years；结果按计数降序，
 // 计数相同时按名称升序。years 的 Value 是年份的字符串形式。
 func (ix *Index) Values(kind string) []ValueCount {
+	return ix.ValuesFiltered(kind, Query{})
+}
+
+// ValuesFiltered returns aggregate values for the items matching q. The
+// dimensions are counted once per item, matching the unfiltered behavior.
+func (ix *Index) ValuesFiltered(kind string, q Query) []ValueCount {
 	var labels map[string]string
 	counts := make(map[string]int)
+	seen := make(map[string]struct{})
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		key := normalizeValue(value)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		counts[key]++
+	}
+	reset := func() {
+		clear(seen)
+	}
 
-	switch strings.ToLower(strings.TrimSpace(kind)) {
+	normalizedKind := strings.ToLower(strings.TrimSpace(kind))
+	switch normalizedKind {
 	case "genres", "genre":
 		labels = ix.genreLabels
-		for key, set := range ix.genreBits {
-			counts[key] = set.count()
-		}
 	case "tags", "tag":
 		labels = ix.tagLabels
-		for key, set := range ix.tagBits {
-			counts[key] = set.count
-		}
 	case "studios", "studio":
 		labels = ix.studioLabels
-		for key, set := range ix.studioBits {
-			counts[key] = set.count
-		}
 	case "years", "year":
-		for year, set := range ix.yearBits {
-			counts[strconv.Itoa(year)] = set.count()
-		}
 	default:
 		return nil
 	}
+	ix.ForEachMatch(q, func(item *model.Item) bool {
+		reset()
+		switch normalizedKind {
+		case "genres", "genre":
+			for _, value := range item.Genres {
+				add(value)
+			}
+		case "tags", "tag":
+			for _, value := range item.Tags {
+				add(value)
+			}
+		case "studios", "studio":
+			for _, value := range item.Studios {
+				add(value)
+			}
+		case "years", "year":
+			if item.ProductionYear > 0 {
+				add(strconv.Itoa(item.ProductionYear))
+			}
+		}
+		return true
+	})
 
 	values := make([]ValueCount, 0, len(counts))
 	for key, count := range counts {

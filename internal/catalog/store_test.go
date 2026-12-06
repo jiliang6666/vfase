@@ -26,18 +26,24 @@ func newStore(t *testing.T) *Store {
 func TestStoreUpsertPerson(t *testing.T) {
 	store := newStore(t)
 	ctx := context.Background()
-	person := model.Person{ID: "person", Name: "One", Overview: "First", UpdatedAt: 1}
+	person := model.Person{
+		ID: "person", Name: "One", Overview: "First",
+		Tags: []string{"lead"}, ProviderIDs: map[string]string{"tmdb": "42"}, UpdatedAt: 1,
+	}
 	if err := store.UpsertPerson(ctx, person); err != nil {
 		t.Fatal(err)
 	}
 	person.Name = "Two"
 	person.Overview = "Second"
+	person.Tags = []string{"updated"}
 	if err := store.UpsertPerson(ctx, person); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := store.LoadSnapshot(ctx)
 	if err != nil || len(snapshot.People) != 1 ||
-		snapshot.People[0].Name != "Two" || snapshot.People[0].Overview != "Second" {
+		snapshot.People[0].Name != "Two" || snapshot.People[0].Overview != "Second" ||
+		len(snapshot.People[0].Tags) != 1 || snapshot.People[0].Tags[0] != "updated" ||
+		snapshot.People[0].ProviderIDs["tmdb"] != "42" {
 		t.Fatalf("people = %+v err=%v", snapshot.People, err)
 	}
 }

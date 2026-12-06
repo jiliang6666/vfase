@@ -7,6 +7,7 @@ package index
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"sort"
@@ -25,8 +26,15 @@ const (
 	// SortAdded 按 date_created 排序，缺失时回退 updated_at。
 	SortAdded = "added"
 	// SortYear 按 production_year 排序。
-	SortYear = "year"
+	SortYear     = "year"
+	SortRating   = "rating"
+	SortRuntime  = "runtime"
+	SortIndex    = "index"
+	SortPremiere = "premiere"
+	SortRandom   = "random"
 )
+
+var itemSortKinds = [...]string{SortName, SortAdded, SortYear, SortRating, SortRuntime, SortIndex, SortPremiere, SortRandom}
 
 // 分页默认值与上限。
 const (
@@ -409,7 +417,7 @@ func (ix *Index) buildFeatureIDF() {
 
 // buildOrders 生成各排序方式的预排序序列与名次表。
 func (ix *Index) buildOrders() {
-	for _, kind := range []string{SortName, SortAdded, SortYear} {
+	for _, kind := range itemSortKinds {
 		entries := make([]sortEntry, len(ix.items))
 		for position := range ix.items {
 			entries[position] = sortEntry{
@@ -500,6 +508,27 @@ func (ix *Index) Person(id string) (model.Person, bool) {
 	return ix.people[position], true
 }
 
+// PersonHasType reports whether a person is credited with any of the given
+// item-person roles. Actor lookup uses the compact actor posting set.
+func (ix *Index) PersonHasType(id string, types ...string) bool {
+	for _, kind := range types {
+		if strings.EqualFold(strings.TrimSpace(kind), model.RoleActor) {
+			if len(ix.actorItems[id]) > 0 {
+				return true
+			}
+			continue
+		}
+		for _, item := range ix.PersonItems(id, 0) {
+			for _, credit := range item.People {
+				if credit.PersonID == id && strings.EqualFold(credit.Type, kind) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // sortKey 返回条目在指定排序方式下的排序键。
 func (ix *Index) sortKey(kind string, item *model.Item) string {
 	switch kind {
@@ -507,6 +536,30 @@ func (ix *Index) sortKey(kind string, item *model.Item) string {
 		return addedKey(item)
 	case SortYear:
 		return yearKey(item)
+	case SortRating:
+		rating := item.CommunityRating
+		if math.IsNaN(rating) || rating <= 0 {
+			rating = 0
+		}
+		return fmt.Sprintf("%016x", math.Float64bits(rating))
+	case SortRuntime:
+		return fmt.Sprintf("%020d", max(0, item.RuntimeTicks))
+	case SortIndex:
+		season, episode := -1, -1
+		if item.SeasonNumber != nil {
+			season = *item.SeasonNumber
+		}
+		if item.EpisodeNumber != nil {
+			episode = *item.EpisodeNumber
+		}
+		return fmt.Sprintf("%020d:%020d", max(-1, season)+1, max(-1, episode)+1)
+	case SortPremiere:
+		if seconds, ok := parseTime(item.PremiereDate); ok {
+			return fmt.Sprintf("%020d", seconds)
+		}
+		return strings.Repeat("0", 20)
+	case SortRandom:
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(item.ID)))
 	default:
 		return nameKey(item)
 	}

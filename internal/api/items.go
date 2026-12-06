@@ -16,6 +16,8 @@ const relatedLimitMaximum = 200
 // itemView 在条目上附加元数据完整度信息。
 type itemView struct {
 	model.Item
+	UserData  *model.UserData `json:"user_data,omitempty"`
+	CanDelete *bool           `json:"can_delete,omitempty"`
 	// MissingFields 是影响刮削完整度的缺失字段列表。
 	MissingFields []string `json:"missing_fields,omitempty"`
 	// MetadataStatus 为 complete 或 incomplete。
@@ -76,7 +78,19 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		respondError(w, yearCode)
 		return
 	}
+	offset, code := nativeOffset(query)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	filters, code := s.nativeItemFilters(r)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	withTotal := query.Has("offset") || query.Get("with_total") == "true"
 	page, err := ix.Items(index.Query{
+		IDs:        splitCSV(query.Get("ids")),
 		LibraryIDs: splitCSV(query.Get("library")),
 		Type:       query.Get("type"),
 		Years:      years,
@@ -89,7 +103,10 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		Order:      query.Get("order"),
 		Limit:      limit,
 		Cursor:     query.Get("cursor"),
-		WithTotal:  query.Get("with_total") == "true",
+		Offset:     offset,
+		Match:      filters.match,
+		OrderKey:   filters.orderKey,
+		WithTotal:  withTotal,
 	})
 	if errors.Is(err, index.ErrInvalidCursor) {
 		respondError(w, CodeInvalidCursor)
@@ -99,11 +116,37 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeInternal)
 		return
 	}
-	respondOK(w, listData{
-		Items:      viewItems(page.Items),
-		NextCursor: page.NextCursor,
-		Total:      page.Total,
-	})
+	items := viewItems(page.Items)
+	for position := range items {
+		canDelete := s.nativeCanDelete(r, items[position].Item)
+		items[position].CanDelete = &canDelete
+	}
+	if filters.userID != "" && len(items) > 0 {
+		ids := make([]string, len(items))
+		for position, item := range items {
+			ids[position] = item.ID
+		}
+		data, err := s.users.UserDataByItemIDs(r.Context(), filters.userID, ids)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		for position, id := range ids {
+			items[position].UserData = nativeUserDataOrDefault(data, filters.userID, id)
+		}
+	}
+	response := struct {
+		Items      []itemView `json:"items"`
+		NextCursor string     `json:"next_cursor,omitempty"`
+		Total      *int       `json:"total,omitempty"`
+	}{Items: items, NextCursor: page.NextCursor}
+	if withTotal {
+		response.Total = &page.Total
+	}
+	if query.Has("offset") {
+		response.NextCursor = ""
+	}
+	respondOK(w, response)
 }
 
 // handleItem 处理 GET /api/v1/items/{id}。
@@ -120,7 +163,38 @@ func (s *Server) handleItem(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
-	respondOK(w, viewItem(item))
+	view := viewItem(item)
+	userID, code := s.nativeReadUserID(r, false)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	if userID != "" {
+		data, err := s.users.UserData(r.Context(), userID, item.ID)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		view.UserData = &data
+	}
+	if r.URL.Query().Get("view") == "playback_state" {
+		respondOK(w, struct {
+			ID           string          `json:"id"`
+			Name         string          `json:"name"`
+			Type         string          `json:"type"`
+			LibraryID    string          `json:"library_id"`
+			RuntimeTicks int64           `json:"runtime_ticks"`
+			UserData     *model.UserData `json:"user_data,omitempty"`
+		}{item.ID, item.Name, item.Type, item.LibraryID, item.RuntimeTicks, view.UserData})
+		return
+	}
+	if r.URL.Query().Get("view") != "" {
+		respondError(w, CodeInvalidParam)
+		return
+	}
+	canDelete := s.nativeCanDelete(r, item)
+	view.CanDelete = &canDelete
+	respondOK(w, view)
 }
 
 // handleItemRelated 处理 GET /api/v1/items/{id}/related。
@@ -151,9 +225,14 @@ func (s *Server) handleItemRelated(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type personView struct {
+	model.Person
+	UserData *model.UserData `json:"user_data,omitempty"`
+}
+
 // handlePeople 处理 GET /api/v1/people。
 //
-// 权限：read。支持 q 关键词、library 过滤与 limit/cursor 分页。
+// 权限：read。支持 q/library/person_type/favorite 过滤与 limit/cursor 分页。
 // 参数非法返回 1001，游标无效返回 1006。
 func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
@@ -171,11 +250,41 @@ func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = value
 	}
+	personTypes := splitCSV(query.Get("person_type"))
+	favorite, code := nativeOptionalQueryBool(query, "favorite")
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	userID, code := s.nativeReadUserID(r, false)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	if favorite != nil && userID == "" {
+		respondError(w, CodeInvalidParam)
+		return
+	}
+	var flags map[string]model.UserData
+	if userID != "" {
+		var err error
+		flags, err = s.users.UserFlags(r.Context(), userID)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+	}
 	page, err := ix.People(index.PeopleQuery{
 		Query:      query.Get("q"),
 		LibraryIDs: splitCSV(query.Get("library")),
 		Limit:      limit,
 		Cursor:     query.Get("cursor"),
+		Match: func(person *model.Person) bool {
+			if len(personTypes) > 0 && !ix.PersonHasType(person.ID, personTypes...) {
+				return false
+			}
+			return favorite == nil || flags[person.ID].IsFavorite == *favorite
+		},
 	})
 	if errors.Is(err, index.ErrInvalidCursor) {
 		respondError(w, CodeInvalidCursor)
@@ -185,7 +294,15 @@ func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeInternal)
 		return
 	}
-	respondOK(w, listData{Items: page.Items, NextCursor: page.NextCursor, Total: page.Total})
+	items := make([]personView, 0, len(page.Items))
+	for _, person := range page.Items {
+		view := personView{Person: person}
+		if userID != "" {
+			view.UserData = nativeUserDataOrDefault(flags, userID, person.ID)
+		}
+		items = append(items, view)
+	}
+	respondOK(w, listData{Items: items, NextCursor: page.NextCursor, Total: page.Total})
 }
 
 // handlePerson 处理 GET /api/v1/people/{id}。
@@ -202,7 +319,21 @@ func (s *Server) handlePerson(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
-	respondOK(w, person)
+	view := personView{Person: person}
+	userID, code := s.nativeReadUserID(r, false)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	if userID != "" {
+		data, err := s.users.UserData(r.Context(), userID, person.ID)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		view.UserData = &data
+	}
+	respondOK(w, view)
 }
 
 // handlePersonItems 处理 GET /api/v1/people/{id}/items。
@@ -226,9 +357,29 @@ func (s *Server) handlePersonItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := ix.PersonItems(person.ID, limit)
+	views := viewItems(items)
+	userID, code := s.nativeReadUserID(r, false)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	if userID != "" && len(views) > 0 {
+		ids := make([]string, len(views))
+		for position := range views {
+			ids[position] = views[position].ID
+		}
+		data, err := s.users.UserDataByItemIDs(r.Context(), userID, ids)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		for position, id := range ids {
+			views[position].UserData = nativeUserDataOrDefault(data, userID, id)
+		}
+	}
 	respondOK(w, map[string]interface{}{
 		"person": person,
-		"items":  viewItems(items),
+		"items":  views,
 	})
 }
 
@@ -368,7 +519,7 @@ func (s *Server) handleIncomplete(w http.ResponseWriter, r *http.Request) {
 // validItemType 校验条目类型查询参数；空值表示不限制。
 func validItemType(value string) bool {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "movie", "series", "episode":
+	case "", "movie", "series", "season", "episode":
 		return true
 	default:
 		return false

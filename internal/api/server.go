@@ -492,13 +492,15 @@ func (s *Server) Handler() http.Handler {
 	// 条目查询、详情、关联、相似检索与图片。
 	s.route(mux, "GET /api/v1/items", s.require(accessRead, s.handleItems))
 	s.route(mux, "GET /api/v1/items/{id}", s.require(accessRead, s.handleItem))
+	mux.HandleFunc("DELETE /api/v1/items/{id}", s.requireBearer(accessWrite, s.handleNativeDeleteItem))
 	s.route(mux, "GET /api/v1/items/{id}/related", s.require(accessRead, s.handleItemRelated))
 	s.route(mux, "GET /api/v1/items/{id}/similar", s.require(accessRead, s.handleItemSimilar))
 	s.route(mux, "GET /api/v1/items/{id}/images/{type}", s.require(accessRead, s.handleItemImage))
 	mux.HandleFunc("POST /api/v1/items/{id}/images/{type}", s.requireBearer(accessWrite, s.handleNativeItemImageUpload))
 	mux.HandleFunc("DELETE /api/v1/items/{id}/images/{type}", s.requireBearer(accessWrite, s.handleNativeItemImageDelete))
 	s.route(mux, "PUT /api/v1/items/{id}/metadata", s.requireBearer(accessWrite, s.handleNativeItemMetadata))
-	s.route(mux, "PUT /api/v1/items/{id}/user-data", s.requireBearer(accessWrite, s.handleNativeItemUserDataUpdate))
+	s.route(mux, "GET /api/v1/items/{id}/user-data", s.require(accessRead, s.handleNativeItemUserData))
+	mux.HandleFunc("PUT /api/v1/items/{id}/user-data", s.requireBearer(accessWrite, s.handleNativeItemUserDataUpdate))
 	// 这两个字面路径与 /api/v1/items/{id} 共用前缀；不能再注册无方法兜底，
 	// 否则会和 items/{id} 的兜底模式冲突。错误方法由后者的兜底返回 1008。
 	mux.HandleFunc("GET /api/v1/items/resume", s.require(accessRead, s.handleNativeResume))
@@ -531,6 +533,9 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/people/{id}/items", s.require(accessRead, s.handlePersonItems))
 	s.route(mux, "GET /api/v1/people/{id}/related", s.require(accessRead, s.handlePersonRelated))
 	s.route(mux, "GET /api/v1/people/{id}/images/{type}", s.require(accessRead, s.handlePersonImage))
+	s.route(mux, "GET /api/v1/people/{id}/user-data", s.require(accessRead, s.handleNativeItemUserData))
+	mux.HandleFunc("PUT /api/v1/people/{id}/user-data", s.requireBearer(accessWrite, s.handleNativeItemUserDataUpdate))
+	mux.HandleFunc("PUT /api/v1/people/{id}/metadata", s.requireBearer(accessWrite, s.handleNativePersonMetadata))
 
 	// 聚合维度：类型标签、用户标签、工作室与年份。
 	s.route(mux, "GET /api/v1/genres", s.require(accessRead, s.handleValue("genres")))
@@ -732,6 +737,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLibraries(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	var items []map[string]interface{}
+	typeCounts := make(map[string]map[string]int)
+	if ix != nil {
+		ix.ForEachMatch(index.Query{}, func(item *model.Item) bool {
+			if typeCounts[item.LibraryID] == nil {
+				typeCounts[item.LibraryID] = make(map[string]int)
+			}
+			typeCounts[item.LibraryID][item.Type]++
+			return true
+		})
+	}
 	for _, library := range s.currentLibraries() {
 		count := 0
 		if ix != nil {
@@ -740,12 +755,17 @@ func (s *Server) handleLibraries(w http.ResponseWriter, r *http.Request) {
 				count = page.Total
 			}
 		}
+		types := typeCounts[library.ID]
+		if types == nil {
+			types = map[string]int{}
+		}
 		items = append(items, map[string]interface{}{
 			"id":      library.ID,
 			"name":    library.Name,
 			"enabled": library.IsEnabled(),
 			"roots":   library.Roots,
 			"items":   count,
+			"types":   types,
 		})
 	}
 	respondOK(w, map[string]interface{}{"items": items})
@@ -994,7 +1014,15 @@ func (s *Server) handleValue(kind string) http.HandlerFunc {
 			respondError(w, CodeInternal)
 			return
 		}
-		respondOK(w, map[string]interface{}{"items": ix.Values(kind)})
+		query := index.Query{
+			LibraryIDs: splitCSV(r.URL.Query().Get("library")),
+			Type:       r.URL.Query().Get("type"),
+		}
+		if !validItemType(query.Type) {
+			respondError(w, CodeInvalidParam)
+			return
+		}
+		respondOK(w, map[string]interface{}{"items": ix.ValuesFiltered(kind, query)})
 	}
 }
 

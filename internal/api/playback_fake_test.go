@@ -198,6 +198,18 @@ func TestNativePlaybackWithFakeTranscoder(t *testing.T) {
 	if direct.Mode != "direct" || direct.URL != direct.DirectURL || len(direct.Subtitles) != 3 {
 		t.Fatalf("direct playback response = %+v", direct)
 	}
+	_, forcedHLS := doRequest(t, http.MethodPost, base+"/api/v1/items/"+item.ID+"/playback",
+		"read-token", `{"enable_direct_play":false,"direct_play_containers":["mkv"],"video_codecs":["h264"],"audio_codecs":["aac"]}`)
+	var forced struct {
+		Mode    string              `json:"mode"`
+		Sources []model.MediaSource `json:"media_sources"`
+	}
+	if err := json.Unmarshal(forcedHLS.Data, &forced); err != nil {
+		t.Fatal(err)
+	}
+	if forcedHLS.Code != CodeOK || forced.Mode != "remux" || len(forced.Sources) != 1 || forced.Sources[0].ID != sourceID {
+		t.Fatalf("forced native HLS response = %+v, code = %d", forced, forcedHLS.Code)
+	}
 	stream, streamBytes := doRawGet(t, base+direct.DirectURL, "read-token",
 		map[string]string{"Range": "bytes=0-1"})
 	if stream.StatusCode != http.StatusPartialContent || string(streamBytes) != "vi" {

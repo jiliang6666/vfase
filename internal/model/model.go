@@ -94,15 +94,17 @@ type ItemPerson struct {
 
 // Person 是一个归一化的人物条目，跨库聚合。
 type Person struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	OriginalName string `json:"original_name,omitempty"`
-	Overview     string `json:"overview,omitempty"`
-	BirthDate    string `json:"birth_date,omitempty"`
-	Gender       string `json:"gender,omitempty"`
-	Folder       string `json:"folder,omitempty"`
-	ImagePath    string `json:"image_path,omitempty"`
-	UpdatedAt    int64  `json:"updated_at"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	OriginalName string            `json:"original_name,omitempty"`
+	Overview     string            `json:"overview,omitempty"`
+	BirthDate    string            `json:"birth_date,omitempty"`
+	Gender       string            `json:"gender,omitempty"`
+	Folder       string            `json:"folder,omitempty"`
+	ImagePath    string            `json:"image_path,omitempty"`
+	Tags         []string          `json:"tags,omitempty"`
+	ProviderIDs  map[string]string `json:"provider_ids,omitempty"`
+	UpdatedAt    int64             `json:"updated_at"`
 }
 
 // Image 是磁盘上的一张图片。服务不存图片二进制，只存路径与校验信息。

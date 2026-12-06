@@ -142,6 +142,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "items", "change_revision", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate item revisions: %w", err)
 	}
+	if err := s.ensureColumn(ctx, "people", "tags", "TEXT"); err != nil {
+		return fmt.Errorf("migrate person tags: %w", err)
+	}
+	if err := s.ensureColumn(ctx, "people", "provider_ids", "TEXT"); err != nil {
+		return fmt.Errorf("migrate person provider ids: %w", err)
+	}
 	if err := s.ensureTVColumns(ctx); err != nil {
 		return err
 	}
@@ -564,15 +570,24 @@ func (s *Store) DeleteItems(ctx context.Context, ids []string) error {
 
 // UpsertPerson updates a normalized person without touching item relations.
 func (s *Store) UpsertPerson(ctx context.Context, person model.Person) error {
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO people(id, name, original_name, overview, birth_date, gender, folder, image_path, updated_at)
-VALUES(?,?,?,?,?,?,?,?,?)
+	tags, err := json.Marshal(person.Tags)
+	if err != nil {
+		return fmt.Errorf("marshal person tags: %w", err)
+	}
+	providerIDs, err := json.Marshal(person.ProviderIDs)
+	if err != nil {
+		return fmt.Errorf("marshal person provider ids: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO people(id, name, original_name, overview, birth_date, gender, folder, image_path, tags, provider_ids, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
   name=excluded.name, original_name=excluded.original_name, overview=excluded.overview,
   birth_date=excluded.birth_date, gender=excluded.gender, folder=excluded.folder,
-  image_path=excluded.image_path, updated_at=excluded.updated_at`,
+  image_path=excluded.image_path, tags=excluded.tags, provider_ids=excluded.provider_ids,
+  updated_at=excluded.updated_at`,
 		person.ID, person.Name, person.OriginalName, person.Overview, person.BirthDate,
-		person.Gender, person.Folder, person.ImagePath, person.UpdatedAt)
+		person.Gender, person.Folder, person.ImagePath, string(tags), string(providerIDs), person.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert person %s: %w", person.ID, err)
 	}
@@ -836,7 +851,7 @@ FROM items`+suffix, args...)
 // loadPeople 读取 people 表并处理可空字段。
 func (s *Store) loadPeople(ctx context.Context, db queryer) ([]model.Person, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT id, name, original_name, overview, birth_date, gender, folder, image_path, updated_at
+SELECT id, name, original_name, overview, birth_date, gender, folder, image_path, tags, provider_ids, updated_at
 FROM people`)
 	if err != nil {
 		return nil, fmt.Errorf("query people: %w", err)
@@ -846,9 +861,9 @@ FROM people`)
 	var people []model.Person
 	for rows.Next() {
 		var person model.Person
-		var originalName, overview, birthDate, gender, folder, imagePath sql.NullString
+		var originalName, overview, birthDate, gender, folder, imagePath, tags, providerIDs sql.NullString
 		if err := rows.Scan(&person.ID, &person.Name, &originalName, &overview, &birthDate,
-			&gender, &folder, &imagePath, &person.UpdatedAt); err != nil {
+			&gender, &folder, &imagePath, &tags, &providerIDs, &person.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan person: %w", err)
 		}
 		person.OriginalName = originalName.String
@@ -857,6 +872,12 @@ FROM people`)
 		person.Gender = gender.String
 		person.Folder = folder.String
 		person.ImagePath = imagePath.String
+		if tags.Valid && tags.String != "" {
+			_ = json.Unmarshal([]byte(tags.String), &person.Tags)
+		}
+		if providerIDs.Valid && providerIDs.String != "" {
+			_ = json.Unmarshal([]byte(providerIDs.String), &person.ProviderIDs)
+		}
 		people = append(people, person)
 	}
 	return people, rows.Err()

@@ -341,6 +341,7 @@ func (s *Server) handleNativePlayback(w http.ResponseWriter, r *http.Request) {
 		MaxWidth             int      `json:"max_width"`
 		MaxHeight            int      `json:"max_height"`
 		MaxBitrate           int64    `json:"max_bitrate"`
+		EnableDirectPlay     *bool    `json:"enable_direct_play"`
 		AllowTranscode       *bool    `json:"allow_transcode"`
 		AllowVideoStreamCopy *bool    `json:"allow_video_stream_copy"`
 		AllowAudioStreamCopy *bool    `json:"allow_audio_stream_copy"`
@@ -384,7 +385,7 @@ func (s *Server) handleNativePlayback(w http.ResponseWriter, r *http.Request) {
 		caps = s.transcoder.Status().Capabilities
 	}
 	decision := transcode.Negotiate(source, transcode.NegotiateRequest{
-		EnableDirectPlay:     true,
+		EnableDirectPlay:     body.EnableDirectPlay == nil || *body.EnableDirectPlay,
 		EnableDirectStream:   true,
 		EnableTranscoding:    allowTranscode,
 		AllowVideoStreamCopy: allowVideoCopy,
@@ -470,6 +471,7 @@ func (s *Server) handleNativePlayback(w http.ResponseWriter, r *http.Request) {
 		"duration_ticks":     mediaRuntimeTicks(item, source),
 		"bitrate":            source.Bitrate,
 		"media_source":       source,
+		"media_sources":      item.Sources,
 		"streams":            source.Streams,
 		"audio_stream_index": audioIdx,
 		"subtitles":          subs,

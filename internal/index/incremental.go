@@ -438,7 +438,7 @@ func planItemDelete(plan *mutationPlan, item model.Item) {
 	plan.updatedOrder = true
 	plan.incompleteOrder = true
 	plan.statsTypes = true
-	for _, kind := range []string{SortName, SortAdded, SortYear} {
+	for _, kind := range itemSortKinds {
 		plan.orders[kind] = struct{}{}
 	}
 	people := itemPersonKeys(item.People, false)
@@ -552,7 +552,7 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 		)
 	}
 
-	for _, kind := range []string{SortName, SortAdded, SortYear} {
+	for _, kind := range itemSortKinds {
 		if ix.sortKey(kind, &old) != ix.sortKey(kind, &item) {
 			plan.orders[kind] = struct{}{}
 		}

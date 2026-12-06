@@ -503,15 +503,15 @@ func TestIncrementalUnindexedMetadataOnlyCopiesItems(t *testing.T) {
 	}
 	base := Build(items, nil)
 	updated := items[0]
-	updated.CommunityRating = 8.5
+	updated.Overview = "updated overview"
 
 	next := base.WithUpsertedItem(updated)
 
-	if got, _ := base.Item("a"); got.CommunityRating != 0 {
-		t.Fatalf("old snapshot rating changed: %v", got.CommunityRating)
+	if got, _ := base.Item("a"); got.Overview != "complete" {
+		t.Fatalf("old snapshot overview changed: %v", got.Overview)
 	}
-	if got, _ := next.Item("a"); got.CommunityRating != 8.5 {
-		t.Fatalf("new snapshot rating = %v", got.CommunityRating)
+	if got, _ := next.Item("a"); got.Overview != "updated overview" {
+		t.Fatalf("new snapshot overview = %v", got.Overview)
 	}
 	if sameSlicePointer(base.items, next.items) {
 		t.Fatal("item update reused the old items slice")

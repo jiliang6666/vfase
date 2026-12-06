@@ -72,6 +72,9 @@ func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		limit = value
 	}
 	libraryID := query.Get("library_id")
+	if libraryID == "" {
+		libraryID = query.Get("library")
+	}
 	if libraryID != "" {
 		if _, ok := s.libraryByID(libraryID); !ok {
 			respondError(w, CodeLibraryNotFound)
