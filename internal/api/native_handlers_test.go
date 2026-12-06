@@ -363,10 +363,13 @@ func TestNativeResume(t *testing.T) {
 	episode := env.addItem(t, model.Item{
 		ID: "resume-episode", Type: model.TypeEpisode, LibraryID: "lib2", RuntimeTicks: 100,
 	})
+	finished := env.addItem(t, model.Item{ID: "resume-finished", RuntimeTicks: 1000})
 	for _, data := range []model.UserData{
 		{UserID: userstore.DefaultUserID, ItemID: movie.ID, PlaybackPositionTicks: 250, UpdatedAt: 200},
 		{UserID: userstore.DefaultUserID, ItemID: episode.ID, PlaybackPositionTicks: 10, UpdatedAt: 100},
 		{UserID: userstore.DefaultUserID, ItemID: "missing-item", PlaybackPositionTicks: 30, UpdatedAt: 300},
+		// 历史同步可能留下 played=true 的残留进度，继续观看不能包含已看完条目。
+		{UserID: userstore.DefaultUserID, ItemID: finished.ID, PlaybackPositionTicks: 100, Played: true, UpdatedAt: 400},
 	} {
 		if err := env.srv.users.PutUserData(context.Background(), data); err != nil {
 			t.Fatal(err)

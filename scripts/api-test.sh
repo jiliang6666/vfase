@@ -1595,7 +1595,15 @@ expect_contains '"playback_position_ticks":420000000' "native resume position"
 request GET '/api/v1/items/resume?limit=0' "$READ"
 expect_status 400 "native resume bad limit"
 expect_code 1002 "native resume bad limit"
-request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"playback_position_ticks":0}'
+# 已看完但残留进度的历史记录不能出现在继续观看。
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"played":true}'
+expect_status 200 "native resume mark played"
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"playback_position_ticks":100}'
+expect_status 200 "native resume residual position"
+request GET '/api/v1/items/resume?limit=10' "$READ"
+expect_status 200 "native resume excludes played"
+expect_not_contains "$ITEM_ID" "native resume excludes played item"
+request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"played":false,"playback_position_ticks":0}'
 expect_status 200 "native user data reset"
 
 request POST /api/v1/items/lookup "$READ" \

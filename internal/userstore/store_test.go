@@ -253,6 +253,39 @@ VALUES(?, 'valid-tail', 1, 1)`, DefaultUserID); err != nil {
 	}
 }
 
+func TestVisitResumeExcludesPlayedWithResidualPosition(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	if err := store.PutUserData(ctx, model.UserData{
+		UserID: DefaultUserID, ItemID: "unfinished",
+		PlaybackPositionTicks: 42, UpdatedAt: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 历史同步可能导入 played=true 但仍有播放位置的记录；已看完不属于续播。
+	if err := store.PutUserData(ctx, model.UserData{
+		UserID: DefaultUserID, ItemID: "finished",
+		PlaybackPositionTicks: 80, Played: true, UpdatedAt: 20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var seen []string
+	if err := store.VisitResume(ctx, DefaultUserID, func(value model.UserData) (bool, error) {
+		seen = append(seen, value.ItemID)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || seen[0] != "unfinished" {
+		t.Fatalf("resume = %v, want only unfinished", seen)
+	}
+	if resume, err := store.Resume(ctx, DefaultUserID, 10); err != nil ||
+		len(resume) != 1 || resume[0].ItemID != "unfinished" {
+		t.Fatalf("resume = %+v err=%v", resume, err)
+	}
+}
+
 func TestPlaybackSessionsAndCountIdempotence(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()

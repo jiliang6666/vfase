@@ -828,7 +828,7 @@ func (s *Store) VisitResume(ctx context.Context, userID string, visit func(model
 SELECT item_id, playback_position_ticks, play_count, played, is_favorite,
        last_played_date, updated_at, rating_half_steps
 FROM jellyfin_user_data
-WHERE user_id = ? AND playback_position_ticks > 0
+WHERE user_id = ? AND playback_position_ticks > 0 AND played = 0
 `
 	var lastUpdated int64
 	var lastItemID string
