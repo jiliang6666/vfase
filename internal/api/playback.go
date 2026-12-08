@@ -87,6 +87,10 @@ func (s *Server) resolveItemMediaSource(itemID, sourceID string) (model.Item, mo
 // moov 动辄十几 MB，每次请求都重新解析不可接受。
 var hev1PatchCache = mp4fix.NewCache()
 
+// mediaETagVersion 是改写表示形式的版本号。
+// 改写规则变化时必须递增，否则客户端会复用旧表示形式的缓存。
+const mediaETagVersion = "mp4fix-1"
+
 func serveMediaFile(w http.ResponseWriter, r *http.Request, path string) bool {
 	if path == "" {
 		return false
@@ -100,27 +104,40 @@ func serveMediaFile(w http.ResponseWriter, r *http.Request, path string) bool {
 	if err != nil || info.IsDir() {
 		return false
 	}
+	content, patched := mediaContent(file, path, info)
 	w.Header().Set("Content-Type", mediaContentType(path))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
-	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), mediaContent(file, path, info))
+	if patched {
+		// 改写后的内容不再是文件原始字节，文件的 mtime 无法代表这份表示形式。
+		// 继续用 mtime 做条件请求，客户端会拿到 304 并复用改写前缓存的 moov，
+		// 里面仍然是 hev1，改写等于没生效。改用 ETag 校验，并忽略按 mtime 的条件请求。
+		w.Header().Set("ETag", mediaETag(info))
+		r.Header.Del("If-Modified-Since")
+	}
+	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), content)
 	return true
 }
 
-// mediaContent 返回媒体读取器。
+// mediaETag 返回改写后表示形式的 ETag。
+func mediaETag(info os.FileInfo) string {
+	return fmt.Sprintf("\"%s-%d-%d\"", mediaETagVersion, info.Size(), info.ModTime().Unix())
+}
+
+// mediaContent 返回媒体读取器，以及该响应是否经过改写。
 //
 // HEVC 的 MP4 会把 stsd 里的 hev1 就地改写成 hvc1：
 // AVFoundation 只认 hvc1，遇到 hev1 会直接报 AVErrorNoSourceTrack(-11869)，
 // 导致拖动进度条时完全取不到预览图。改写是等长替换，原始文件不受影响。
-func mediaContent(file *os.File, path string, info os.FileInfo) io.ReadSeeker {
+func mediaContent(file *os.File, path string, info os.FileInfo) (io.ReadSeeker, bool) {
 	if !mp4fix.IsPatchablePath(path) {
-		return file
+		return file, false
 	}
 	offsets, err := hev1PatchCache.Locate(file, path, info.Size(), info.ModTime())
 	if err != nil || len(offsets) == 0 {
-		return file
+		return file, false
 	}
-	return mp4fix.NewPatchReader(file, offsets)
+	return mp4fix.NewPatchReader(file, offsets), true
 }
 
 func appendAPIKeyQuery(rawURL, apiKey string) string {

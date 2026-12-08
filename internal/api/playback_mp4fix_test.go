@@ -145,3 +145,95 @@ func TestServeMediaFileLeavesNonMP4Untouched(t *testing.T) {
 		t.Fatalf("body = %q", recorder.Body.String())
 	}
 }
+
+func TestServeMediaFileSetsETagForPatchedFile(t *testing.T) {
+	data := buildHEVCMP4()
+	path := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/video.mp4", nil)
+	if !serveMediaFile(recorder, request, path) {
+		t.Fatal("serveMediaFile returned false")
+	}
+	if recorder.Header().Get("ETag") == "" {
+		t.Fatal("ETag not set for patched file")
+	}
+	if recorder.Header().Get("Last-Modified") == "" {
+		t.Fatal("Last-Modified not set")
+	}
+}
+
+func TestServeMediaFileIgnoresIfModifiedSinceForPatchedFile(t *testing.T) {
+	data := buildHEVCMP4()
+	offset := hev1Offset(t, data)
+	path := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/video.mp4", nil)
+	request.Header.Set("If-Modified-Since", info.ModTime().UTC().Format(http.TimeFormat))
+	if !serveMediaFile(recorder, request, path) {
+		t.Fatal("serveMediaFile returned false")
+	}
+	// 文件 mtime 不再代表改写后的表示形式，不能回 304 让客户端复用旧缓存。
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	body := recorder.Body.Bytes()
+	if got := string(body[offset : offset+4]); got != "hvc1" {
+		t.Fatalf("fourcc = %q, want hvc1", got)
+	}
+}
+
+func TestServeMediaFileHonoursIfNoneMatchForPatchedFile(t *testing.T) {
+	data := buildHEVCMP4()
+	path := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := httptest.NewRecorder()
+	if !serveMediaFile(first, httptest.NewRequest(http.MethodGet, "/video.mp4", nil), path) {
+		t.Fatal("serveMediaFile returned false")
+	}
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("ETag not set")
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/video.mp4", nil)
+	request.Header.Set("If-None-Match", etag)
+	if !serveMediaFile(recorder, request, path) {
+		t.Fatal("serveMediaFile returned false")
+	}
+	if recorder.Code != http.StatusNotModified {
+		t.Fatalf("status = %d, want 304", recorder.Code)
+	}
+}
+
+func TestServeMediaFileKeepsConditionalBehaviourForPlainFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(path, []byte("video-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/video.mp4", nil)
+	request.Header.Set("If-Modified-Since", info.ModTime().UTC().Format(http.TimeFormat))
+	if !serveMediaFile(recorder, request, path) {
+		t.Fatal("serveMediaFile returned false")
+	}
+	// 没有改写的文件仍然按文件 mtime 做条件请求。
+	if recorder.Code != http.StatusNotModified {
+		t.Fatalf("status = %d, want 304", recorder.Code)
+	}
+}
