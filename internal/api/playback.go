@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"vfast/internal/model"
+	"vfast/internal/mp4fix"
 	"vfast/internal/transcode"
 )
 
@@ -81,6 +83,10 @@ func (s *Server) resolveItemMediaSource(itemID, sourceID string) (model.Item, mo
 	return item, model.MediaSource{}, CodeMediaSourceMissing
 }
 
+// hev1PatchCache 缓存 MP4 文件里 hev1 fourcc 的位置。
+// moov 动辄十几 MB，每次请求都重新解析不可接受。
+var hev1PatchCache = mp4fix.NewCache()
+
 func serveMediaFile(w http.ResponseWriter, r *http.Request, path string) bool {
 	if path == "" {
 		return false
@@ -97,8 +103,24 @@ func serveMediaFile(w http.ResponseWriter, r *http.Request, path string) bool {
 	w.Header().Set("Content-Type", mediaContentType(path))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
-	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), file)
+	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), mediaContent(file, path, info))
 	return true
+}
+
+// mediaContent 返回媒体读取器。
+//
+// HEVC 的 MP4 会把 stsd 里的 hev1 就地改写成 hvc1：
+// AVFoundation 只认 hvc1，遇到 hev1 会直接报 AVErrorNoSourceTrack(-11869)，
+// 导致拖动进度条时完全取不到预览图。改写是等长替换，原始文件不受影响。
+func mediaContent(file *os.File, path string, info os.FileInfo) io.ReadSeeker {
+	if !mp4fix.IsPatchablePath(path) {
+		return file
+	}
+	offsets, err := hev1PatchCache.Locate(file, path, info.Size(), info.ModTime())
+	if err != nil || len(offsets) == 0 {
+		return file
+	}
+	return mp4fix.NewPatchReader(file, offsets)
 }
 
 func appendAPIKeyQuery(rawURL, apiKey string) string {
