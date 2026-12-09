@@ -50,6 +50,19 @@ const (
 	ModeTranscode Mode = "transcode"
 )
 
+// softwareBackend 是没有硬件加速时使用的软件编码后端。
+const softwareBackend = "software"
+
+// 软件转码的输出上限。
+//
+// 目标机器（J3455）只有软件后端可用：实测 1080p VC1 输出只有 0.7 倍速，
+// 降到 720p 才有 1.15 倍速；4K VP9 即使降到 720p 也只有 0.5 倍速。
+// 输出再高就跟不上实时播放，播放器只能一段一段地等。
+const (
+	softwareMaxWidth  = 1280
+	softwareMaxHeight = 720
+)
+
 // Capabilities 描述服务端可用的 ffmpeg 编码能力与硬件加速设备状态。
 type Capabilities struct {
 	Available        bool     `json:"available"`
@@ -125,9 +138,9 @@ func selectPreferredBackend(caps Capabilities, pref string) string {
 			return "vaapi"
 		}
 		return "none"
-	case "software":
+	case softwareBackend:
 		if hasSW || len(caps.Encoders) == 0 {
-			return "software"
+			return softwareBackend
 		}
 		return "none"
 	default:
@@ -137,7 +150,7 @@ func selectPreferredBackend(caps Capabilities, pref string) string {
 		if hasVAAPI {
 			return "vaapi"
 		}
-		return "software"
+		return softwareBackend
 	}
 }
 
@@ -513,9 +526,7 @@ func (m *Manager) EnsureSession(itemID string, source model.MediaSource, duratio
 		withinBitrate(source.Bitrate, req.MaxStreamingBitrate)
 
 	mode := ModeTranscode
-	outVideo := pickOutputVideoCodec(video, NegotiateRequest{
-		VideoCodecs: wantedVideo, MaxWidth: req.MaxWidth, MaxHeight: req.MaxHeight,
-	})
+	var outVideo string
 	outAudio := pickAudioCodec(wantedAudio)
 	backend := selectPreferredBackend(caps, policy.HWAccel)
 
@@ -538,6 +549,16 @@ func (m *Manager) EnsureSession(itemID string, source model.MediaSource, duratio
 		if backend == "none" {
 			return nil, ErrUnavailable
 		}
+		if backend == softwareBackend {
+			// 软转在 J3455 这类机器上带不动 1080p+：实测 1080p 输出只有 0.7 倍速，
+			// 720p 才有 1.15 倍速。输出压到 720p，播放才不会一段一段地等。
+			if w, h := effectiveOutputSize(video.Width, video.Height, req.MaxWidth, req.MaxHeight); w > softwareMaxWidth || h > softwareMaxHeight {
+				req.MaxWidth, req.MaxHeight = softwareMaxWidth, softwareMaxHeight
+			}
+		}
+		outVideo = pickOutputVideoCodec(video, NegotiateRequest{
+			VideoCodecs: wantedVideo, MaxWidth: req.MaxWidth, MaxHeight: req.MaxHeight,
+		})
 	}
 
 	tier := classifyTier(mode, video, req.MaxWidth, req.MaxHeight)
@@ -1351,7 +1372,9 @@ func videoEncodeArgs(backend, codec string, maxW, maxH int, maxBitrate int64, se
 	var args []string
 	var filters []string
 	if maxW > 0 && maxH > 0 {
-		filters = append(filters, fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease", maxW, maxH))
+		// force_divisible_by=2 不能省：按比例缩放后的宽度可能是奇数，
+		// 而 yuv420p 要求宽高都是偶数，ffmpeg 会直接失败（整场转码起不来）。
+		filters = append(filters, fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2", maxW, maxH))
 	}
 	useHEVC := strings.EqualFold(codec, "hevc")
 	switch backend {

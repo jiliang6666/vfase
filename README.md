@@ -217,7 +217,7 @@ go build ./cmd/vfast
 | `internal/sidecar` | 95.8% |
 | `internal/thumbnail` | 96.2% |
 | `internal/tokenstore` | 87.9% |
-| `internal/transcode` | 87.7% |
+| `internal/transcode` | 87.9% |
 | `internal/userstore` | 90.9% |
 | `cmd/vfast` | 88.9% |
 | 合计 | 90.2% |

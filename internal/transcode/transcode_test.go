@@ -318,6 +318,70 @@ printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg_%05d.ts\n' "$start" > "$las
 	}
 }
 
+func TestSoftwareBackendClampsTranscodeOutputTo720p(t *testing.T) {
+	dir := t.TempDir()
+	// 没有硬件设备 → 只能软转。
+	ffmpeg := writeFakeFFmpeg(t, dir, " V..... libx264\n V..... libx265\n", "")
+	policy := settings.DefaultPlayback()
+	policy.HardwareDevice = filepath.Join(dir, "missing-dev")
+	mgr := NewManager(ffmpeg, filepath.Join(dir, "work"), policy)
+	defer mgr.StopAll()
+
+	source := model.MediaSource{
+		ID: "src-4k", Container: "mp4", Bitrate: 8_000_000, Path: "/media/4k.mp4",
+		Streams: []model.MediaStream{
+			{Index: 0, Type: "Video", Codec: "vp9", Width: 3840, Height: 2160},
+			{Index: 1, Type: "Audio", Codec: "aac", Channels: 2},
+		},
+	}
+	sess, err := mgr.EnsureSession("item-4k", source, 60_000_000, StreamRequest{
+		PlaySessionID: "sess-4k", MediaSourceID: "src-4k",
+		VideoCodec: "h264", AudioCodec: "aac", AudioStreamIndex: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 软转只有 720p 能跟上实时播放（实测 1080p 只有 0.7 倍速）。
+	if sess.MaxWidth != softwareMaxWidth || sess.MaxHeight != softwareMaxHeight {
+		t.Fatalf("software output = %dx%d", sess.MaxWidth, sess.MaxHeight)
+	}
+	if sess.Tier != "720p" {
+		t.Fatalf("tier = %s", sess.Tier)
+	}
+	if sess.VideoCodec != "h264" {
+		t.Fatalf("video codec = %s", sess.VideoCodec)
+	}
+	// 缩放后的宽高必须对齐到偶数，否则 yuv420p 会让整场转码失败。
+	args := strings.Join(videoEncodeArgs("software", "h264", sess.MaxWidth, sess.MaxHeight, 0, 2), " ")
+	if !strings.Contains(args, "force_divisible_by=2") {
+		t.Fatalf("scale filter missing even alignment: %s", args)
+	}
+
+	// 有硬件设备时不压分辨率：QSV 能实时处理更高输出。
+	device := filepath.Join(dir, "renderD128")
+	if err := os.WriteFile(device, []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hwFFmpeg := writeFakeFFmpeg(t, dir, " V..... h264_qsv\n V..... libx264\n", "")
+	hwPolicy := settings.DefaultPlayback()
+	hwPolicy.HardwareDevice = device
+	hwMgr := NewManager(hwFFmpeg, filepath.Join(dir, "work-hw"), hwPolicy)
+	defer hwMgr.StopAll()
+	hwSess, err := hwMgr.EnsureSession("item-hw", source, 60_000_000, StreamRequest{
+		PlaySessionID: "sess-hw", MediaSourceID: "src-4k",
+		VideoCodec: "h264", AudioCodec: "aac", AudioStreamIndex: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hwSess.MaxWidth != 0 || hwSess.MaxHeight != 0 {
+		t.Fatalf("hardware output should keep source size: %dx%d", hwSess.MaxWidth, hwSess.MaxHeight)
+	}
+	if hwSess.Backend != "qsv" {
+		t.Fatalf("backend = %s", hwSess.Backend)
+	}
+}
+
 func TestHEVCRemuxUsesFMP4PlaylistAndInit(t *testing.T) {
 	dir := t.TempDir()
 	ffprobe := filepath.Join(dir, "ffprobe")
