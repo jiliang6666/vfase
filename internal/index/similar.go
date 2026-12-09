@@ -63,8 +63,10 @@ type similarityCandidate struct {
 	sharedCast    bool
 	rating        float64
 	ratingSet     bool
-	values        [similarityChannelCount]float64
-	score         float64
+	// seedMatches 是候选与多少个推荐种子口味重合；单条目相似度始终为 0。
+	seedMatches int
+	values      [similarityChannelCount]float64
+	score       float64
 }
 
 // featureBlock 把一个特征通道按固定 stride 连续存放，供 ordinal 直接索引。
@@ -73,6 +75,18 @@ type featureBlock struct {
 	lengths []int32
 	norms   []float64
 	values  []float32
+}
+
+// at 返回指定特征槽的向量。
+func (block featureBlock) at(slot int) []float32 {
+	if slot < 0 || slot >= len(block.lengths) {
+		return nil
+	}
+	length := int(block.lengths[slot])
+	if length <= 0 {
+		return nil
+	}
+	return block.values[slot*block.stride : slot*block.stride+length]
 }
 
 // phashBlock 把采样帧 pHash 连续存放，offsets 为每个特征槽的区间边界。
@@ -158,21 +172,10 @@ func (ix *Index) SimilarInLibraryFiltered(itemID string, limit int, libraryID st
 		candidates = append(candidates, candidate)
 	}
 
-	ix.percentileCandidates(candidates)
+	ix.scoreCandidates(candidates)
 	for index := range candidates {
-		candidate := &candidates[index]
-		candidate.score = ix.weights.Visual*candidate.values[similarityVisual] +
-			ix.weights.Rhythm*candidate.values[similarityRhythm] +
-			ix.weights.Audio*candidate.values[similarityAudio] +
-			ix.weights.Tag*candidate.values[similarityTag] +
-			ix.weights.Genre*candidate.values[similarityGenre] +
-			ix.weights.Cast*candidate.values[similarityCast] +
-			ix.weights.SeriesStudio*candidate.values[similaritySeriesStudio] +
-			ix.weights.Quality*candidate.values[similarityQuality] +
-			ix.weights.Rating*candidate.values[similarityRating] +
-			ix.weights.Feedback*candidate.values[similarityFeedback]
-		if candidate.duplicate {
-			candidate.score = 1
+		if candidates[index].duplicate {
+			candidates[index].score = 1
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
@@ -498,6 +501,26 @@ func (ix *Index) percentileCandidates(candidates []similarityCandidate) {
 			position := sort.SearchFloat64s(sorted, candidates[index].values[channel])
 			candidates[index].values[channel] = float64(position) / float64(len(sorted)-1)
 		}
+	}
+}
+
+// scoreCandidates 把各通道得分转成候选集内百分位，再按权重合成总分。
+//
+// 单条目相似度与多种子推荐共用这套打分，保证两条链路的排序口径一致。
+func (ix *Index) scoreCandidates(candidates []similarityCandidate) {
+	ix.percentileCandidates(candidates)
+	for index := range candidates {
+		candidate := &candidates[index]
+		candidate.score = ix.weights.Visual*candidate.values[similarityVisual] +
+			ix.weights.Rhythm*candidate.values[similarityRhythm] +
+			ix.weights.Audio*candidate.values[similarityAudio] +
+			ix.weights.Tag*candidate.values[similarityTag] +
+			ix.weights.Genre*candidate.values[similarityGenre] +
+			ix.weights.Cast*candidate.values[similarityCast] +
+			ix.weights.SeriesStudio*candidate.values[similaritySeriesStudio] +
+			ix.weights.Quality*candidate.values[similarityQuality] +
+			ix.weights.Rating*candidate.values[similarityRating] +
+			ix.weights.Feedback*candidate.values[similarityFeedback]
 	}
 }
 

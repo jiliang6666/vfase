@@ -229,6 +229,35 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	addErrors("GET", "/api/v1/items/{id}/similar", notFound, nativeDocError(CodeInvalidParam, "limit 不是整数。"),
 		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
 		nativeDocError(CodeOutOfRange, "权重超出 0–1。"))
+	set("GET", "/api/v1/items/{id}/recommendations", "以当前条目为种子给出同类项推荐，用于影片详情页。item 为当前条目；items 是按综合得分降序排列的未看候选；默认排除已看、在看以及与当前条目近重复的条目。",
+		`{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1},"score":0.9,"visual_score":0.9,"rhythm_score":0.8,"audio_score":0.7,"tag_score":1,"genre_score":1,"cast_score":1,"rating_score":0.875,"feedback_score":0.62,"seed_matches":1,"reasons":["题材: 动作"]}],"next_cursor":"<cursor>"}`,
+		id, query("library_id", "string", "只在指定媒体库内筛选和排序候选，当前条目可来自其他库；省略或为空时搜索整个索引。"),
+		query("user_id", "string", "读取谁的观看记录与个人星级；省略时使用默认用户。"),
+		query("include_watched", "boolean", "设为 true 时已看与在看的条目也可作为候选。"),
+		query("quality_weight", "number", "社区评分的附加权重，0–1；默认 0。"),
+		query("freshness_weight", "number", "最近上架的附加权重，0–1；默认 0。"),
+		query("freshness_half_life_days", "integer", "新鲜度半衰期天数 1–365，默认 30。"),
+		query("max_per_actor", "integer", "单页内同一演员最多出现的次数 0–10；0 表示不限制。"),
+		query("rating_weight", "number", "本次请求的星级通道权重覆盖，0–1。"),
+		query("feedback_weight", "number", "本次请求的推荐反馈通道权重覆盖，0–1。"),
+		query("track", "boolean", "设为 false 时不记录本次候选曝光。"),
+		query("cursor", "string", "上一页的 next_cursor；省略时取第一页。"),
+		query("limit", "integer", "返回数量 1–200，默认 20。"))
+	addErrors("GET", "/api/v1/items/{id}/recommendations", notFound,
+		nativeDocError(CodeInvalidParam, "用户不存在，limit、include_watched 或权重参数非法。"),
+		nativeDocError(CodeOutOfRange, "limit、max_per_actor 超出范围或权重超出 0–1。"),
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+		nativeDocError(CodeInvalidCursor, "分页游标无效。"))
+	set("GET", "/api/v1/items/{id}/series-recommendations", "同剧集与同系列的其它内容，用于“看完这部看那部”。item 为当前条目；episodes 是同一剧集的其它分集，按季与集号排序；titles 是同系列的其它作品，按年份与名称排序。",
+		`{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"series":"Trilogy","episodes":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1},"score":0,"seed_matches":0,"reasons":["同系列: Trilogy"]}],"titles":[]}`,
+		id, query("library_id", "string", "只在指定媒体库内挑选；省略或为空时搜索整个索引。"),
+		query("user_id", "string", "读取谁的观看记录；省略时使用默认用户。"),
+		query("include_watched", "boolean", "设为 true 时已看与在看的条目也会返回。"),
+		query("limit", "integer", "两个列表各自的返回数量 1–200，默认 20。"))
+	addErrors("GET", "/api/v1/items/{id}/series-recommendations", notFound,
+		nativeDocError(CodeInvalidParam, "用户不存在，limit 或 include_watched 非法。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"),
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"))
 	imageResponses := []apiDocResponse{
 		{Status: 200, ContentType: "image/*", Description: "图片二进制，具体媒体类型取决于文件；响应包含 ETag 和缓存头。"},
 		{Status: 206, ContentType: "image/*", Description: "响应 Range 请求的部分图片字节。"},
@@ -304,6 +333,29 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		query("limit", "integer", "返回数量 1–200，默认 50。"))
 	addErrors("GET", "/api/v1/items/resume", nativeDocError(CodeInvalidParam, "用户、类型或 limit 非法。"),
 		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
+	set("GET", "/api/v1/recommendations", "推荐列表。mode=match 按已看完与收藏的影片聚合口味画像给未看条目排序；mode=diverse 按与画像的距离推荐，用于换换口味；mode=rewatch 列出已看完且评分高的条目；mode=watchlist 列出收藏里没看完的条目。默认排除已看、在看以及与种子近重复的条目。",
+		`{"user_id":"<user-id>","mode":"match","seed_count":2,"seeds":[{"item":{"id":"<seed-id>","name":"Example","metadata_status":"complete"},"rating":5,"weight":0.6,"source":"watched"}],"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1},"score":0.9,"visual_score":0.9,"rhythm_score":0.8,"audio_score":0.7,"tag_score":1,"genre_score":1,"cast_score":1,"rating_score":0.875,"feedback_score":0.62,"seed_matches":2,"reasons":["题材: 动作"]}],"next_cursor":"<cursor>"}`,
+		query("user_id", "string", "读取谁的观看记录；省略时使用默认用户。"),
+		query("mode", "string", "match、diverse、rewatch 或 watchlist；默认 match。"),
+		query("library_id", "string", "只在指定媒体库内挑选候选；省略或为空时搜索整个索引。"),
+		query("seed_limit", "integer", "参与口味画像的种子影片数量 1–200，默认 50。"),
+		query("include_watched", "boolean", "设为 true 时已看与在看的条目也可作为候选。"),
+		query("quality_weight", "number", "社区评分的附加权重，0–1；默认 0。"),
+		query("freshness_weight", "number", "最近上架的附加权重，0–1；默认 0。"),
+		query("freshness_half_life_days", "integer", "新鲜度半衰期天数 1–365，默认 30。"),
+		query("max_per_actor", "integer", "单页内同一演员最多出现的次数 0–10；0 表示不限制。"),
+		query("min_rating", "number", "重温模式的评分下限 1–5，默认 4。"),
+		query("offset", "integer", "重温与待看完模式的偏移量，默认 0。"),
+		query("rating_weight", "number", "本次请求的星级通道权重覆盖，0–1。"),
+		query("feedback_weight", "number", "本次请求的推荐反馈通道权重覆盖，0–1。"),
+		query("track", "boolean", "设为 false 时不记录本次候选曝光。"),
+		query("cursor", "string", "上一页的 next_cursor；省略时取第一页。"),
+		query("limit", "integer", "返回数量 1–200，默认 20。"))
+	addErrors("GET", "/api/v1/recommendations",
+		nativeDocError(CodeInvalidParam, "用户不存在，mode、limit、seed_limit、include_watched、offset 或权重参数非法。"),
+		nativeDocError(CodeOutOfRange, "limit、seed_limit、max_per_actor 超出范围或权重超出 0–1。"),
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+		nativeDocError(CodeInvalidCursor, "分页游标无效。"))
 	set("GET", "/api/v1/recommendations/attributions", "用户最近的推荐播放归因，按时间倒序。source_item_id 是推荐来源条目，item_id 是被推荐并播放的条目，rank 是该次推荐里的排序位置。",
 		`{"items":[{"recommendation_id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1,"play_session_id":"<session-id>","at":1760000000,"rating":4.5,"user_data":{"user_id":"<user-id>","item_id":"<item-id>"}}],"total":1}`,
 		query("user_id", "string", "用户 ID；省略时使用默认用户。"), query("limit", "integer", "返回数量 1–200，默认 50。"))

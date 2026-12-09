@@ -24,6 +24,9 @@
 - 基于条目 ID 的游标分页（索引重建后仍可用）
 - 零模型视频相似：采样帧 pHash、低层视觉、镜头节奏、音频特征，`analysis.db` 持久化
 - 相似影片（内容优先 + 标签/题材 + 低权重演员）、相似演员、复合查询
+- 推荐：按条目的同类项推荐、按观看画像（已看完/收藏）聚合口味推荐、同剧集与同系列
+  续作、换换口味（多样性）、口碑与新鲜度加权、重温与待看完清单，都用同一套相似度
+  权重打分并带游标分页
 - 原生 `/api/v1/*`：条目、人物、聚合维度、变更、待补刮、图片（服务端降采样与磁盘/内存缓存）、
   元数据写回、图片上传/删除、续播、观看数据、批量定位、统一播放上报与扫描任务
 - Jellyfin 兼容根路径：覆盖 AV Scrape 实际调用的系统、用户、媒体库、条目、人物、
@@ -131,6 +134,9 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 | GET | `/api/v1/items/{id}` | 只读 |
 | GET | `/api/v1/items/{id}/related` | 只读 |
 | GET | `/api/v1/items/{id}/similar` | 只读，返回分数与相似原因 |
+| GET | `/api/v1/items/{id}/recommendations` | 只读，按条目给出同类项推荐，分页 |
+| GET | `/api/v1/items/{id}/series-recommendations` | 只读，同剧集的其它分集与同系列的其它作品 |
+| GET | `/api/v1/recommendations` | 只读，推荐列表：同口味、换换口味、重温与待看完，分页 |
 | GET | `/api/v1/items/{id}/images/{type}` | 只读 |
 | POST | `/api/v1/items/{id}/playback` | 只读，协商直放 / Remux / 转码与外挂字幕 |
 | GET | `/api/v1/items/{id}/stream` | 只读，直放视频流（Range/206） |
@@ -194,26 +200,27 @@ go build ./cmd/vfast
 接口测试矩阵见 [`docs/API_TEST_MATRIX.md`](docs/API_TEST_MATRIX.md)，包含每个端点的
 成功/失败覆盖与已知缺口。
 
-当前覆盖率（`go test -cover ./internal/... ./cmd/...`，2026-12-04）：
+当前覆盖率（`go test -cover ./internal/... ./cmd/...`，2026-12-09）：
 
 | 包 | 覆盖率 |
 |---|---|
-| `internal/api` | 90.2% |
-| `internal/catalog` | 88.0% |
+| `internal/api` | 88.5% |
+| `internal/catalog` | 85.9% |
 | `internal/config` | 98.1% |
 | `internal/feature` | 93.7% |
-| `internal/featurestore` | 93.0% |
-| `internal/index` | 93.8% |
-| `internal/model` | 100% |
-| `internal/scanner` | 89.3% |
+| `internal/featurestore` | 93.1% |
+| `internal/index` | 92.6% |
+| `internal/model` | 96.2% |
+| `internal/mp4fix` | 91.3% |
+| `internal/scanner` | 90.9% |
 | `internal/settings` | 94.7% |
-| `internal/sidecar` | 95.1% |
-| `internal/thumbnail` | 96.6% |
+| `internal/sidecar` | 95.8% |
+| `internal/thumbnail` | 96.2% |
 | `internal/tokenstore` | 87.9% |
-| `internal/transcode` | 89.6% |
-| `internal/userstore` | 91.0% |
-| `cmd/vfast` | 89.7% |
-| 合计 | 91.3% |
+| `internal/transcode` | 87.7% |
+| `internal/userstore` | 90.9% |
+| `cmd/vfast` | 88.9% |
+| 合计 | 90.2% |
 
 `cmd/vfast` 的启动、停机、配置失败、监听冲突与扫描失败路径由
 `run(ctx, args, stdout, stderr)` 单测覆盖；真实二进制另由 `scripts/api-test.sh` 验证。

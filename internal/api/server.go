@@ -495,6 +495,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/items/{id}", s.requireBearer(accessWrite, s.handleNativeDeleteItem))
 	s.route(mux, "GET /api/v1/items/{id}/related", s.require(accessRead, s.handleItemRelated))
 	s.route(mux, "GET /api/v1/items/{id}/similar", s.require(accessRead, s.handleItemSimilar))
+	s.route(mux, "GET /api/v1/items/{id}/recommendations", s.require(accessRead, s.handleItemRecommendations))
+	s.route(mux, "GET /api/v1/items/{id}/series-recommendations", s.require(accessRead, s.handleItemSeriesRecommendations))
 	s.route(mux, "GET /api/v1/items/{id}/images/{type}", s.require(accessRead, s.handleItemImage))
 	mux.HandleFunc("POST /api/v1/items/{id}/images/{type}", s.requireBearer(accessWrite, s.handleNativeItemImageUpload))
 	mux.HandleFunc("DELETE /api/v1/items/{id}/images/{type}", s.requireBearer(accessWrite, s.handleNativeItemImageDelete))
@@ -504,6 +506,7 @@ func (s *Server) Handler() http.Handler {
 	// 这两个字面路径与 /api/v1/items/{id} 共用前缀；不能再注册无方法兜底，
 	// 否则会和 items/{id} 的兜底模式冲突。错误方法由后者的兜底返回 1008。
 	mux.HandleFunc("GET /api/v1/items/resume", s.require(accessRead, s.handleNativeResume))
+	s.route(mux, "GET /api/v1/recommendations", s.require(accessRead, s.handleNativeRecommendations))
 	s.route(mux, "GET /api/v1/recommendations/attributions", s.require(accessRead, s.handleNativeRecommendationAttributions))
 	s.route(mux, "GET /api/v1/recommendations/feedback", s.require(accessRead, s.handleNativeRecommendationFeedback))
 	mux.HandleFunc("POST /api/v1/recommendations/feedback/rebuild", s.requireBearer(accessWrite, s.handleNativeRecommendationFeedbackRebuild))

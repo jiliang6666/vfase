@@ -421,3 +421,189 @@ PUT /api/v1/items/{id}/user-data
 
 反馈数据链路：`/similar` 每次返回候选会累加曝光；播放 `start` 携带 `recommendation` 记录点击归因。调用 `POST /api/v1/recommendations/feedback/rebuild` 后生成候选接受率与种子点击率，`GET /api/v1/recommendations/feedback` 可读取。两者都使用 Laplace 平滑 `(clicks+1)/(impressions+2)`，避免小样本直接给出极端权重。
 
+
+---
+
+## 16. 推荐列表
+
+推荐有两条线：按单个条目给出同类项（影片详情页），以及按用户的观看画像给出推荐（首页 / 观看记录分析）。两者都用运行设置 `similarity` 里的权重打分，都分页，都默认排除已看与在看的条目。
+
+### 16.1 按条目推荐
+
+`GET /api/v1/items/{id}/recommendations?limit=20`
+
+以该条目为种子聚合口味，给同类候选排序。
+
+| 参数 | 说明 |
+|---|---|
+| `user_id` | 读取谁的观看记录与个人星级；省略时使用默认用户。用户不存在返回 `1001`。 |
+| `library_id` | 只在该媒体库内挑选候选；省略时搜索整个索引。媒体库不存在返回 `1700`。 |
+| `include_watched` | 设为 `true` 时已看与在看的条目也可作为候选。 |
+| `limit` | 单页返回数量 1–200，默认 20。 |
+| `cursor` | 上一页的 `next_cursor`；游标无效返回 `1006`。 |
+| `rating_weight` / `feedback_weight` | 单次覆盖星级、反馈通道权重，0–1。 |
+| `track` | 设为 `false` 时不记录本次曝光。 |
+
+条目不存在返回 `1200`。
+
+```json
+{
+  "code": 0,
+  "data": {
+    "item": { "id": "..." },
+    "items": [
+      {
+        "item": { "id": "..." },
+        "recommendation": {
+          "id": "<recommendation-id>",
+          "source_item_id": "<当前条目>",
+          "item_id": "<被推荐的条目>",
+          "rank": 1
+        },
+        "score": 0.82,
+        "visual_score": 0.94,
+        "rhythm_score": 0.71,
+        "audio_score": 0.63,
+        "tag_score": 0.55,
+        "genre_score": 0.48,
+        "cast_score": 0.12,
+        "rating_score": 0.5,
+        "feedback_score": 0.5,
+        "seed_matches": 1,
+        "reasons": ["题材: 动作", "口味匹配已看影片: 1"]
+      }
+    ],
+    "next_cursor": "<opaque-cursor>"
+  },
+  "message": "ok"
+}
+```
+
+### 16.2 按观看画像推荐
+
+`GET /api/v1/recommendations?limit=20`
+
+把该用户已看完与收藏的影片聚合成口味画像，再给未看条目排序。
+
+| 参数 | 说明 |
+|---|---|
+| `user_id` | 读取谁的观看记录；省略时使用默认用户。用户不存在返回 `1001`。 |
+| `library_id` | 只在该媒体库内挑选候选；省略时搜索整个索引。媒体库不存在返回 `1700`。 |
+| `seed_limit` | 参与画像的种子影片数量 1–200，默认 50。 |
+| `include_watched` | 设为 `true` 时已看与在看的条目也可作为候选。 |
+| `limit` | 单页返回数量 1–200，默认 20。 |
+| `cursor` | 上一页的 `next_cursor`；游标无效返回 `1006`。 |
+| `rating_weight` / `feedback_weight` | 单次覆盖星级、反馈通道权重，0–1。 |
+| `track` | 设为 `false` 时不记录本次曝光。 |
+
+```json
+{
+  "code": 0,
+  "data": {
+    "user_id": "...",
+    "seed_count": 12,
+    "seeds": [
+      { "item": { "id": "..." }, "rating": 5, "weight": 0.6, "source": "watched" },
+      { "item": { "id": "..." }, "weight": 1, "source": "favorite" }
+    ],
+    "items": [
+      {
+        "item": { "id": "..." },
+        "recommendation": {
+          "id": "<recommendation-id>",
+          "source_item_id": "<与该候选最接近的已看影片>",
+          "item_id": "<被推荐的条目>",
+          "rank": 1
+        },
+        "score": 0.83,
+        "seed_matches": 7,
+        "reasons": ["题材: 动作", "共同演员: 张三", "口味匹配已看影片: 7"]
+      }
+    ],
+    "next_cursor": "<opaque-cursor>"
+  },
+  "message": "ok"
+}
+```
+
+### 16.3 四种推荐模式
+
+`GET /api/v1/recommendations` 用 `mode` 切换场景：
+
+| mode | 场景 | 说明 |
+|---|---|---|
+| `match`（默认） | 同口味 | 按已看完与收藏的影片聚合画像，给未看条目排序 |
+| `diverse` | 换换口味 | 按与画像的**距离**排序，最不相关的排前面，避免推荐单一；此时 `score` 表示与口味的距离，越大越不相关 |
+| `rewatch` | 重温提醒 | 已看完且评分高的条目；评分优先取个人星级，没有时用社区评分折算到 1–5，默认下限 `min_rating=4` |
+| `watchlist` | 待看完 | 收藏里还没看完的条目，按观看进度降序，最近更新的靠前 |
+
+`rewatch` 与 `watchlist` 用 `offset` + `limit` 分页，响应带 `total`；`match` 与 `diverse` 用游标分页，响应带 `next_cursor`。这两种模式没有推荐来源条目，条目不带 `recommendation` 对象。
+
+`diverse` 模式复用同一套画像打分：画像得分取反后作为距离，因此"完全不相关"的内容排在最前。口碑与新鲜度加权在两种模式下都生效，可以避免推出一批没有评分的新条目。
+
+### 16.4 系列续作
+
+`GET /api/v1/items/{id}/series-recommendations?limit=20`
+
+"看完这部看那部"：返回同一剧集的其它分集与同系列的其它作品。
+
+```json
+{
+  "code": 0,
+  "data": {
+    "item": { "id": "..." },
+    "series": "Trilogy",
+    "episodes": [
+      {
+        "item": { "id": "..." },
+        "recommendation": {
+          "id": "<recommendation-id>",
+          "source_item_id": "<当前条目>",
+          "item_id": "<被推荐的条目>",
+          "rank": 1
+        },
+        "reasons": ["同系列: Trilogy"]
+      }
+    ],
+    "titles": []
+  },
+  "message": "ok"
+}
+```
+
+分集按季号、集号排序（没有季号与集号的条目排在最前）；同系列作品按年份与名称排序。默认排除用户已看与在看的条目，`include_watched=true` 可放开；`library_id` 限制媒体库，`limit` 分别限制两个列表的条数。
+
+### 16.5 口碑、新鲜度与多样性
+
+同口味的两个推荐接口都支持：
+
+| 参数 | 说明 |
+|---|---|
+| `quality_weight` | 社区评分（`community_rating`）的附加权重，0–1，默认 0 |
+| `freshness_weight` | 最近上架的附加权重，0–1，默认 0 |
+| `freshness_half_life_days` | 新鲜度半衰期天数 1–365，默认 30 |
+| `max_per_actor` | 单页内同一演员最多出现几次，0–10，默认 0（不限制） |
+
+综合得分按 `(画像得分 + quality_weight × 口碑 + freshness_weight × 新鲜度) / (1 + quality_weight + freshness_weight)` 计算，因此始终落在 0–1，权重越大越偏向口碑与新片。
+
+新鲜度按上架时间的半衰期衰减：上架 30 天得 0.5，60 天得 0.25；没有上架时间的条目按 0 计。
+
+`max_per_actor` 用于打散：某演员在一页里出现的次数达到上限后，该演员的其它候选会被跳过，用后面的候选补满页面。上限按页计算，因此下一页会重新计数。
+
+### 16.6 打分口径
+
+两条线共用同一套打分，和 `/api/v1/items/{id}/similar` 也一致：
+
+- 种子按权重聚合成口味画像：视觉、节奏、音频通道取种子向量的加权平均；标签、题材、演员、系列、工作室按“出现在多少比例的种子里”计权，稀有演员与稀有题材权重更高。
+- 候选先逐通道打分，再转成候选集内百分位，最后按运行设置 `similarity` 的权重合成 `score`；各通道得分含义与 `/similar` 相同，分数是候选集内的相对值。
+- 星级通道用用户的个人评分，权重来自 `similarity.rating`；反馈通道用离线统计的候选接受率，权重来自 `similarity.feedback`。
+
+种子权重：最爱（收藏）为 1，已看完为 0.6，两者同时命中时取 1；个人评分再按 `(rating-1)/4` 折算到 0.5–1 的系数，与基础权重相乘。`seeds[].source` 是 `watched`、`favorite` 或 `both`。`seed_matches` 是与该候选口味重合的种子数量，用于同分排序。
+
+候选排除规则：种子本身始终排除；已看完的条目默认排除，在看的条目默认排除（`include_watched=true` 可放开）；与任一种子采样帧 pHash 近重复的条目同样排除，避免把看过的内容再推一次。
+
+### 16.7 分页
+
+两个接口都返回 `next_cursor`，没有更多结果时该字段省略。把游标原样回传即可取下一页；游标绑定用户、种子、排除集合与权重，一旦这些变化或索引重建，游标立即失效并返回 `1006`，此时应从第一页重新开始。
+
+候选同样带 `recommendation` 对象，可直接放进 `POST /api/v1/playback/report` 的 `start` 上报，走与 `/similar` 相同的归因链路；`source_item_id` 是推荐来源条目（按条目推荐时是当前条目，按画像推荐时是与该候选最接近的已看影片）。
