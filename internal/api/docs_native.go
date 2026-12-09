@@ -333,10 +333,10 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		query("limit", "integer", "返回数量 1–200，默认 50。"))
 	addErrors("GET", "/api/v1/items/resume", nativeDocError(CodeInvalidParam, "用户、类型或 limit 非法。"),
 		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
-	set("GET", "/api/v1/recommendations", "推荐列表。mode=match 按已看完与收藏的影片聚合口味画像给未看条目排序；mode=diverse 按与画像的距离推荐，用于换换口味；mode=rewatch 列出已看完且评分高的条目；mode=watchlist 列出收藏里没看完的条目。默认排除已看、在看以及与种子近重复的条目。",
+	set("GET", "/api/v1/recommendations", "推荐列表。mode=match 按已看完与收藏的影片聚合口味画像给未看条目排序；mode=diverse 按与画像的距离推荐，用于换换口味；mode=daily 今日推荐，按日期在候选池里确定性轮换，一天之内结果不变、第二天更新，响应带 day（服务日期）与 total；mode=rewatch 列出已看完且评分高的条目；mode=watchlist 列出收藏里没看完的条目。默认排除已看、在看以及与种子近重复的条目。",
 		`{"user_id":"<user-id>","mode":"match","seed_count":2,"seeds":[{"item":{"id":"<seed-id>","name":"Example","metadata_status":"complete"},"rating":5,"weight":0.6,"source":"watched"}],"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1},"score":0.9,"visual_score":0.9,"rhythm_score":0.8,"audio_score":0.7,"tag_score":1,"genre_score":1,"cast_score":1,"rating_score":0.875,"feedback_score":0.62,"seed_matches":2,"reasons":["题材: 动作"]}],"next_cursor":"<cursor>"}`,
 		query("user_id", "string", "读取谁的观看记录；省略时使用默认用户。"),
-		query("mode", "string", "match、diverse、rewatch 或 watchlist；默认 match。"),
+		query("mode", "string", "match、diverse、daily、rewatch 或 watchlist；默认 match。"),
 		query("library_id", "string", "只在指定媒体库内挑选候选；省略或为空时搜索整个索引。"),
 		query("seed_limit", "integer", "参与口味画像的种子影片数量 1–200，默认 50。"),
 		query("include_watched", "boolean", "设为 true 时已看与在看的条目也可作为候选。"),
@@ -345,12 +345,12 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		query("freshness_half_life_days", "integer", "新鲜度半衰期天数 1–365，默认 30。"),
 		query("max_per_actor", "integer", "单页内同一演员最多出现的次数 0–10；0 表示不限制。"),
 		query("min_rating", "number", "重温模式的评分下限 1–5，默认 4。"),
-		query("offset", "integer", "重温与待看完模式的偏移量，默认 0。"),
+		query("offset", "integer", "重温、待看完与今日推荐模式的偏移量，默认 0。"),
 		query("rating_weight", "number", "本次请求的星级通道权重覆盖，0–1。"),
 		query("feedback_weight", "number", "本次请求的推荐反馈通道权重覆盖，0–1。"),
 		query("track", "boolean", "设为 false 时不记录本次候选曝光。"),
 		query("cursor", "string", "上一页的 next_cursor；省略时取第一页。"),
-		query("limit", "integer", "返回数量 1–200，默认 20。"))
+		query("limit", "integer", "返回数量 1–200；今日推荐默认 16，其它模式默认 20。"))
 	addErrors("GET", "/api/v1/recommendations",
 		nativeDocError(CodeInvalidParam, "用户不存在，mode、limit、seed_limit、include_watched、offset 或权重参数非法。"),
 		nativeDocError(CodeOutOfRange, "limit、seed_limit、max_per_actor 超出范围或权重超出 0–1。"),

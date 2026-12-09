@@ -192,6 +192,8 @@ const (
 	recommendationModeRewatch = "rewatch"
 	// recommendationModeWatchlist 列出收藏里没看完的内容。
 	recommendationModeWatchlist = "watchlist"
+	// recommendationModeDaily 今日推荐：按日期确定性轮换，一天之内结果不变。
+	recommendationModeDaily = "daily"
 )
 
 // nativeRecommendationSeedView 是参与口味画像的一个种子条目。
@@ -242,9 +244,11 @@ type nativeRecommendationView struct {
 	Items []nativeRecommendationItemView `json:"items"`
 	// NextCursor 是下一页游标；没有更多结果时省略。
 	NextCursor string `json:"next_cursor,omitempty"`
-	// Total 是重温与待看完模式的命中总数；其它模式省略。
+	// Day 是今日推荐模式下的服务日期（YYYY-MM-DD）；其它模式省略。
+	Day string `json:"day,omitempty"`
+	// Total 是重温、待看完与今日推荐模式的命中总数；其它模式省略。
 	Total int `json:"total,omitempty"`
-	// Offset 是重温与待看完模式的偏移量；其它模式省略。
+	// Offset 是重温、待看完与今日推荐模式的偏移量；其它模式省略。
 	Offset int `json:"offset,omitempty"`
 }
 
@@ -299,10 +303,26 @@ type recommendationContext struct {
 // user_id 决定读取谁的观看数据；library_id 限制候选媒体库；limit 与
 // seed_limit 限制返回条数与种子数量；include_watched=true 时已看条目也可
 // 作为候选；rating_weight、feedback_weight 单次覆盖通道权重。
+// limit 的默认值随模式变化：今日推荐默认 16 条，其它模式默认 20 条。
 // 参数非法时直接写回错误响应并返回 false。
 func (s *Server) recommendationContext(w http.ResponseWriter, r *http.Request) (*recommendationContext, bool) {
 	query := r.URL.Query()
-	limit, code := nativeClampLimit(query.Get("limit"), 20, 1, 200)
+	mode := strings.TrimSpace(query.Get("mode"))
+	if mode == "" {
+		mode = recommendationModeMatch
+	}
+	switch mode {
+	case recommendationModeMatch, recommendationModeDiverse, recommendationModeDaily,
+		recommendationModeRewatch, recommendationModeWatchlist:
+	default:
+		respondError(w, CodeInvalidParam)
+		return nil, false
+	}
+	defaultLimit := 20
+	if mode == recommendationModeDaily {
+		defaultLimit = dailyRecommendationLimit
+	}
+	limit, code := nativeClampLimit(query.Get("limit"), defaultLimit, 1, 200)
 	if code != CodeOK {
 		respondError(w, code)
 		return nil, false
@@ -336,17 +356,6 @@ func (s *Server) recommendationContext(w http.ResponseWriter, r *http.Request) (
 	weights := s.currentSettings().Similarity
 	if code := applySimilarityWeightOverrides(query, &weights); code != CodeOK {
 		respondError(w, code)
-		return nil, false
-	}
-	mode := strings.TrimSpace(query.Get("mode"))
-	if mode == "" {
-		mode = recommendationModeMatch
-	}
-	switch mode {
-	case recommendationModeMatch, recommendationModeDiverse,
-		recommendationModeRewatch, recommendationModeWatchlist:
-	default:
-		respondError(w, CodeInvalidParam)
 		return nil, false
 	}
 	qualityWeight := 0.0
@@ -633,6 +642,9 @@ func (s *Server) handleNativeRecommendations(w http.ResponseWriter, r *http.Requ
 		return
 	case recommendationModeWatchlist:
 		s.handleRecommendationWatchlist(w, ix, context)
+		return
+	case recommendationModeDaily:
+		s.handleRecommendationDaily(w, r, ix, context)
 		return
 	}
 	s.recommendationSeeds(ix, context)

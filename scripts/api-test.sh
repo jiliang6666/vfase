@@ -1057,6 +1057,23 @@ request GET "/api/v1/recommendations?mode=watchlist&limit=10" "$READ"
 expect_status 200 "recommendations watchlist"
 expect_code 0 "recommendations watchlist"
 expect_contains '"mode":"watchlist"' "recommendations watchlist"
+request GET "/api/v1/recommendations?mode=daily&track=false" "$READ"
+expect_status 200 "recommendations daily"
+expect_code 0 "recommendations daily"
+expect_contains '"mode":"daily"' "recommendations daily"
+expect_contains '"day":"' "recommendations daily day"
+DAILY_CANDIDATES=$(similar_candidate_count "$BODY")
+[ "$DAILY_CANDIDATES" -ge 1 ] || fail "recommendations: daily has no candidates; body=$BODY"
+DAILY_ORDER=$(printf '%s' "$BODY" | grep -o '"item_id":"[^"]*"' | tr '\n' ' ')
+request GET "/api/v1/recommendations?mode=daily&track=false" "$READ"
+expect_status 200 "recommendations daily repeat"
+expect_code 0 "recommendations daily repeat"
+DAILY_ORDER_REPEAT=$(printf '%s' "$BODY" | grep -o '"item_id":"[^"]*"' | tr '\n' ' ')
+[ "$DAILY_ORDER" = "$DAILY_ORDER_REPEAT" ] \
+  || fail "recommendations: daily changed within one day; body=$BODY"
+request GET "/api/v1/recommendations?mode=daily&limit=0" "$READ"
+expect_status 400 "recommendations daily bad limit"
+expect_code 1002 "recommendations daily bad limit"
 request PUT "/api/v1/items/$ITEM_ID/user-data" "$ADMIN" '{"rating":null}'
 request GET "/api/v1/recommendations?mode=bogus" "$READ"
 expect_status 400 "recommendations bad mode"

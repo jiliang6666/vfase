@@ -491,7 +491,7 @@ PUT /api/v1/items/{id}/user-data
 | `library_id` | 只在该媒体库内挑选候选；省略时搜索整个索引。媒体库不存在返回 `1700`。 |
 | `seed_limit` | 参与画像的种子影片数量 1–200，默认 50。 |
 | `include_watched` | 设为 `true` 时已看与在看的条目也可作为候选。 |
-| `limit` | 单页返回数量 1–200，默认 20。 |
+| `limit` | 单页返回数量 1–200，默认 20；`mode=daily` 时默认 16。 |
 | `cursor` | 上一页的 `next_cursor`；游标无效返回 `1006`。 |
 | `rating_weight` / `feedback_weight` | 单次覆盖星级、反馈通道权重，0–1。 |
 | `track` | 设为 `false` 时不记录本次曝光。 |
@@ -526,7 +526,7 @@ PUT /api/v1/items/{id}/user-data
 }
 ```
 
-### 16.3 四种推荐模式
+### 16.3 推荐模式
 
 `GET /api/v1/recommendations` 用 `mode` 切换场景：
 
@@ -534,12 +534,51 @@ PUT /api/v1/items/{id}/user-data
 |---|---|---|
 | `match`（默认） | 同口味 | 按已看完与收藏的影片聚合画像，给未看条目排序 |
 | `diverse` | 换换口味 | 按与画像的**距离**排序，最不相关的排前面，避免推荐单一；此时 `score` 表示与口味的距离，越大越不相关 |
+| `daily` | 今日推荐 | 在同口味候选池里按日期做确定性轮换：一天之内结果不变，第二天自动换一批 |
 | `rewatch` | 重温提醒 | 已看完且评分高的条目；评分优先取个人星级，没有时用社区评分折算到 1–5，默认下限 `min_rating=4` |
 | `watchlist` | 待看完 | 收藏里还没看完的条目，按观看进度降序，最近更新的靠前 |
 
-`rewatch` 与 `watchlist` 用 `offset` + `limit` 分页，响应带 `total`；`match` 与 `diverse` 用游标分页，响应带 `next_cursor`。这两种模式没有推荐来源条目，条目不带 `recommendation` 对象。
+`rewatch` 与 `watchlist` 用 `offset` + `limit` 分页，响应带 `total`；`match` 与 `diverse` 用游标分页，响应带 `next_cursor`。`daily` 用 `offset` + `limit` 分页，响应带 `total` 与 `day`。`rewatch` 与 `watchlist` 没有推荐来源条目，条目不带 `recommendation` 对象。
 
 `diverse` 模式复用同一套画像打分：画像得分取反后作为距离，因此"完全不相关"的内容排在最前。口碑与新鲜度加权在两种模式下都生效，可以避免推出一批没有评分的新条目。
+
+#### 今日推荐
+
+`mode=daily` 服务“今日推荐”一行：默认返回 16 条，同一天多次请求得到同一批条目，第二天自动更新。
+
+- 候选池先按口味画像排序，取前 32 条作为当天的名单；轮换偏移量由日期决定，因此不同日期会给出不同的顺序与组合。
+- 当天的名单会落盘缓存（`recommendation_daily_cache`），当天又看了新影片或索引重建都不会重新洗牌；只有当天看掉的条目会被剔除。
+- `limit` 默认 16（其它模式默认 20），只决定返回多少条，不会改变当天的名单；当天最多 32 条，用 `offset` + `limit` 可以继续往后取。
+- 响应里的 `day` 是服务端的日期（`YYYY-MM-DD`），按服务进程所在时区计算；`total` 是当天剩余的条目总数。
+
+```json
+{
+  "code": 0,
+  "data": {
+    "user_id": "...",
+    "mode": "daily",
+    "day": "2026-03-01",
+    "seed_count": 12,
+    "seeds": [{ "item": { "id": "..." }, "weight": 0.6, "source": "watched" }],
+    "items": [
+      {
+        "item": { "id": "..." },
+        "recommendation": {
+          "id": "<recommendation-id>",
+          "source_item_id": "<seed-id>",
+          "item_id": "<item-id>",
+          "rank": 1
+        },
+        "score": 0.83,
+        "seed_matches": 7,
+        "reasons": ["题材: 动作", "口味匹配已看影片: 7"]
+      }
+    ],
+    "total": 32
+  },
+  "message": "ok"
+}
+```
 
 ### 16.4 系列续作
 

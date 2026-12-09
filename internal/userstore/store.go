@@ -183,6 +183,17 @@ CREATE TABLE IF NOT EXISTS recommendation_seed_stats (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS recommendation_daily_cache (
+  user_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(user_id, day, scope)
+);
+CREATE INDEX IF NOT EXISTS idx_recommendation_daily_cache_day
+  ON recommendation_daily_cache(day);
+
 CREATE TABLE IF NOT EXISTS admin_task_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task TEXT NOT NULL,
