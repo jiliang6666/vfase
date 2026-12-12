@@ -112,8 +112,23 @@ func TestDailyRecommendationKeepsCacheWhenProfileChanges(t *testing.T) {
 	env := seedDailyTestEnv(t, 40)
 	first := dailyRecommendationOrder(dailyRecommendation(t, env, "mode=daily&track=false"))
 
-	// 当天又看了一部影片，口味画像随之变化，但当天结果不应重新洗牌。
-	markPlayed(t, env, "daily-00", `{"played":true}`)
+	// 当天又看了一部不在今日列表里的影片，口味画像随之变化，但当天结果不应重新洗牌。
+	inFirst := make(map[string]struct{}, len(first))
+	for _, id := range first {
+		inFirst[id] = struct{}{}
+	}
+	watchedOutside := ""
+	for i := 0; i < 40; i++ {
+		candidate := fmt.Sprintf("daily-%02d", i)
+		if _, exists := inFirst[candidate]; !exists {
+			watchedOutside = candidate
+			break
+		}
+	}
+	if watchedOutside == "" {
+		t.Fatalf("no candidate outside daily list: %v", first)
+	}
+	markPlayed(t, env, watchedOutside, `{"played":true}`)
 	second := dailyRecommendationOrder(dailyRecommendation(t, env, "mode=daily&track=false"))
 	if len(first) != len(second) {
 		t.Fatalf("length = %d and %d, want same", len(first), len(second))

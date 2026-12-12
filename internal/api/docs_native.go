@@ -71,6 +71,111 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodePlanPartial, "部分步骤已执行。"))
 	set("GET", "/api/v1/operations", "返回文件操作的审计记录。", `{"items":[]}`,
 		query("plan_id", "string", "仅返回指定计划。"), query("limit", "integer", "返回 1–1000 条，默认 100。"))
+	set("GET", "/api/v1/duplicates", "检测疑似重复影片，融合番号/元数据匹配与零模型视觉特征，并给出推荐保留项与可回收字节数。",
+		`{"groups":[],"total_groups":0,"total_duplicate_items":0,"reclaimable_bytes":0,"offset":0,"limit":50}`,
+		query("library", "string", "媒体库 ID，逗号分隔。"),
+		query("mode", "string", "检测模式：all（默认）、visual 或 metadata。"),
+		query("min_score", "number", "视觉相似度阈值 0.5–1.0，默认 0.90。"),
+		query("max_phash_distance", "integer", "采样帧 pHash 汉明距离上限 0–32，默认 8。"),
+		query("limit", "integer", "返回分组数量 1–200，默认 50。"),
+		query("offset", "integer", "起始偏移，默认 0。"))
+	addErrors("GET", "/api/v1/duplicates",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "mode、min_score、max_phash_distance、limit 或 offset 格式非法。"),
+		nativeDocError(CodeOutOfRange, "阈值或分页参数超出允许范围。"))
+	setBody("POST", "/api/v1/duplicates/cleanup-plan", "为待删除的重复条目生成两阶段文件维护计划，需再调用 POST /api/v1/plans/{id}/apply 执行。",
+		planResponse, `{"library":"movies","keep_item_id":"<keep-id>","delete_item_ids":["<dup-id>"]}`, true,
+		body("library", "string", "目标媒体库 ID；省略时自动从待删条目推断。", false),
+		body("keep_item_id", "string", "可选保留条目 ID，用于防误删校验。", false),
+		body("delete_item_ids", "array", "待清理的重复条目 ID 列表，1–128 项。", true))
+	addErrors("POST", "/api/v1/duplicates/cleanup-plan",
+		nativeDocError(CodeMissingParam, "delete_item_ids 为空。"),
+		nativeDocError(CodeNotFound, "条目不存在。"),
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+		nativeDocError(CodeOutOfRange, "待清理条目超过 128 项。"))
+	set("GET", "/api/v1/diagnostics/storage", "返回各媒体库与根目录的磁盘总容量、剩余空间、媒体占用以及体积最大的条目排行。",
+		`{"libraries":[],"total_media_bytes":0,"total_items":0,"total_media_sources":0,"largest_items":[]}`,
+		query("library", "string", "可选媒体库 ID。"),
+		query("top_limit", "integer", "最大条目排行数量 1–200，默认 20。"))
+	addErrors("GET", "/api/v1/diagnostics/storage",
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "top_limit 不是整数。"),
+		nativeDocError(CodeOutOfRange, "top_limit 超出 1–200。"))
+	set("GET", "/api/v1/diagnostics/health", "返回媒体库元数据完整度统计、孤儿媒体文件（无 sidecar）与孤儿 sidecar（无视频）。",
+		`{"summary":{"total_items":0,"complete_items":0,"incomplete_items":0,"orphan_media_count":0,"orphan_sidecar_count":0,"missing_by_field":{}},"orphan_media":[],"orphan_sidecars":[]}`,
+		query("library", "string", "可选媒体库 ID。"),
+		query("limit", "integer", "孤儿列表返回数量 1–500，默认 50。"),
+		query("include_orphan_sidecars", "boolean", "是否扫描磁盘孤儿 sidecar，默认 true。"))
+	addErrors("GET", "/api/v1/diagnostics/health",
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "limit 或 include_orphan_sidecars 格式非法。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–500。"))
+	set("GET", "/api/v1/backups", "列出备份目录中的全部归档及保留策略。",
+		`{"dir":"/data/backups","retain_count":7,"include_images":true,"items":[]}`)
+	setBody("POST", "/api/v1/backups", "立即执行一次原子备份、完整性校验并按保留策略清理旧归档。",
+		`{"id":"backup-20261212-030000-a1b2c3d4","filename":"backup-20261212-030000-a1b2c3d4.tar.gz","created_at":1760000000,"trigger":"manual","size_bytes":4096,"sha256":"<sha256>","file_count":2,"verified":true,"files":[]}`,
+		`{"include_images":true,"retain_count":7}`, false,
+		body("include_images", "boolean", "是否包含受管图片目录；省略时沿用设置。", false),
+		body("retain_count", "integer", "保留最新份数 0–365；省略时沿用设置。", false))
+	addErrors("POST", "/api/v1/backups",
+		nativeDocError(CodeOutOfRange, "retain_count 超出 0–365。"),
+		nativeDocError(CodeBackupTargetInvalid, "备份目标目录不可写。"),
+		nativeDocError(CodeBackupVerifyFailed, "备份生成后校验失败。"),
+		nativeDocError(CodeBackupFailed, "备份创建失败。"))
+	set("GET", "/api/v1/backups/{id}", "返回单个备份归档的完整文件清单。",
+		`{"id":"backup-20261212-030000-a1b2c3d4","filename":"backup-20261212-030000-a1b2c3d4.tar.gz","created_at":1760000000,"trigger":"manual","size_bytes":4096,"sha256":"<sha256>","file_count":2,"verified":true,"files":[]}`,
+		id)
+	addErrors("GET", "/api/v1/backups/{id}", nativeDocError(CodeNotFound, "备份不存在。"), nativeDocError(CodeInvalidParam, "备份 ID 非法。"))
+	set("POST", "/api/v1/backups/{id}/verify", "校验归档 SHA-256、成员文件哈希与 users.db SQLite 完整性。",
+		`{"id":"backup-20261212-030000-a1b2c3d4","valid":true,"archive_sha256":"<sha256>","checked_files":2,"sqlite_integrity_ok":true}`,
+		id)
+	addErrors("POST", "/api/v1/backups/{id}/verify", nativeDocError(CodeNotFound, "备份不存在。"),
+		nativeDocError(CodeInvalidParam, "备份 ID 非法。"),
+		nativeDocError(CodeBackupVerifyFailed, "归档损坏或校验失败。"))
+	setBody("POST", "/api/v1/backups/{id}/restore", "先校验备份再执行预览（dry_run=true）或原子恢复（confirm=true）。",
+		`{"id":"backup-20261212-030000-a1b2c3d4","dry_run":true,"verified":true,"restored_files":["users.db","settings.json"],"restart_required":true}`,
+		`{"dry_run":true,"confirm":false}`, true, id,
+		body("dry_run", "boolean", "为 true 时仅预览将恢复的文件，不修改磁盘。", false),
+		body("confirm", "boolean", "执行实际恢复时必须为 true。", false))
+	addErrors("POST", "/api/v1/backups/{id}/restore", nativeDocError(CodeNotFound, "备份不存在。"),
+		nativeDocError(CodeBackupVerifyFailed, "归档校验失败，已拒绝恢复。"))
+	set("DELETE", "/api/v1/backups/{id}", "删除指定备份归档。", `{"id":"backup-20261212-030000-a1b2c3d4","deleted":true}`, id)
+	addErrors("DELETE", "/api/v1/backups/{id}", nativeDocError(CodeNotFound, "备份不存在。"), nativeDocError(CodeInvalidParam, "备份 ID 非法。"))
+	set("GET", "/api/v1/items/{id}/subtitles", "列出条目指定媒体源的全部外挂与内嵌字幕轨及提取地址。",
+		`{"item_id":"<item-id>","media_source_id":"<source-id>","items":[{"index":2,"codec":"subrip","language":"chi","is_external":false,"is_default":true,"is_forced":false,"format":"vtt","supported":true,"url":"/api/v1/items/<item-id>/subtitles/2.vtt?media_source_id=<source-id>","playlist_url":"/api/v1/items/<item-id>/subtitles/2.m3u8?media_source_id=<source-id>"}]}`,
+		id, query("media_source_id", "string", "可选媒体源 ID；省略时使用默认媒体源。"))
+	addErrors("GET", "/api/v1/items/{id}/subtitles",
+		nativeDocError(CodeMediaNotFound, "条目不存在。"),
+		nativeDocError(CodeMediaSourceMissing, "指定媒体源不存在。"),
+		nativeDocError(CodeNoPlayableSource, "条目没有可播放的媒体源。"))
+	setBody("POST", "/api/v1/items/{id}/subtitles", "上传外挂字幕到影片所在目录并更新条目字幕索引。",
+		`{"item_id":"<item-id>","media_source_id":"<source-id>","filename":"Example.zh.srt","path":"/media/Example.zh.srt","language":"zh","format":"srt","existed":false,"index":3}`,
+		`{"language":"zh","format":"srt","content":"MQowMDowMDowMSwwMDAgLS0+IDAwOjAwOjAzLDAwMApIZWxsbwo=","overwrite":false}`, true,
+		id,
+		body("media_source_id", "string", "可选媒体源 ID；省略时使用默认媒体源。", false),
+		body("language", "string", "字幕语言标签（如 zh、zh-CN、en），默认 zh。", false),
+		body("format", "string", "字幕格式：srt、vtt、ass 或 ssa，默认 srt。", false),
+		body("content", "string", "Base64 编码的字幕文件内容（上限 4 MiB）。", true),
+		body("overwrite", "boolean", "目标字幕已存在时是否覆盖，默认 false。", false))
+	addErrors("POST", "/api/v1/items/{id}/subtitles",
+		nativeDocError(CodeMediaNotFound, "条目不存在。"),
+		nativeDocError(CodeMediaSourceMissing, "指定媒体源不存在。"),
+		nativeDocError(CodeNoPlayableSource, "条目没有可播放的媒体源。"),
+		nativeDocError(CodeInvalidParam, "字幕格式、语言标签或内容无效。"),
+		nativeDocError(CodeBodyTooLarge, "字幕体积超过上限。"),
+		nativeDocError(CodeForbidden, "目标路径超出媒体库根目录。"))
+	set("DELETE", "/api/v1/items/{id}/trickplay", "清除指定条目的进度条预览雪碧图缓存。", `{"id":"<item-id>","evicted":true}`, id)
+	addErrors("DELETE", "/api/v1/items/{id}/trickplay", nativeDocError(CodeNotFound, "条目不存在。"))
+	set("GET", "/api/v1/trickplay/status", "返回进度条雪碧图缓存覆盖数、占用字节、后台生成队列与 FFmpeg 可用性。",
+		`{"total_items":0,"cached_items":0,"missing_items":0,"cache_bytes":0,"queued_jobs":0,"active_jobs":0,"ffmpeg_available":true}`)
+	setBody("POST", "/api/v1/trickplay/backfill", "为缺少进度条雪碧图的条目入队后台预生成任务。",
+		`{"queued":0,"already_cached":0,"total_candidates":0,"active_jobs":0}`,
+		`{"library":"movies","limit":100}`, false,
+		body("library", "string", "可选媒体库 ID；省略表示全部库。", false),
+		body("limit", "integer", "单次最大入队数 1–2000，默认 100。", false))
+	addErrors("POST", "/api/v1/trickplay/backfill",
+		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–2000。"))
 	userID := query("user_id", "string", "用户 ID；省略时使用默认用户。UserId 是兼容别名。")
 	limit := query("limit", "integer", "返回数量；默认 50，最大 500，非正数使用默认值。")
 	cursor := query("cursor", "string", "上一页返回的 next_cursor；原样传回并进行 URL 编码。")
@@ -116,8 +221,8 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	addErrors("PUT", "/api/v1/movies/{id}", notFound, nativeDocError(CodeInvalidParam, "没有有效的更新字段或字段取值非法。"))
 	set("GET", "/api/v1/schedules", "每个任务的配置、运行状态和最近 20 条执行记录，server_time 为 Unix 秒。",
 		`{"items":[{"name":"scan","config":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"03:00"},"status":{"running":false},"history":[]}],"server_time":1760000000}`)
-	set("POST", "/api/v1/schedules/{name}/run", "手动启动扫描或分析入队；run_id、task_id 仅在可用时返回，分析入队不代表提取完成。",
-		`{"run_id":1,"task_id":"<task-id>","message":"扫描已启动","code":0}`, path("name", "任务名：scan 或 analysis。"))
+	set("POST", "/api/v1/schedules/{name}/run", "手动启动扫描、分析入队或立即备份；run_id、task_id 仅在可用时返回，分析入队不代表提取完成。",
+		`{"run_id":1,"task_id":"<task-id>","message":"扫描已启动","code":0}`, path("name", "任务名：scan、analysis 或 backup。"))
 	addErrors("POST", "/api/v1/schedules/{name}/run", notFound,
 		nativeDocError(CodeConflict, "任务正在运行或当前状态不允许启动。"))
 	settingsResult := `{"settings":{"analysis":{"auto_new":true,"backfill_on_start":false,"workers":1,"frames":8,"width":96,"height":96,"timeout_seconds":120},"similarity":{"visual":0.5,"rhythm":0.1,"audio":0.1,"tag":0.15,"genre":0.1,"cast":0.05,"series_studio":0.05,"quality":0.05},"schedules":{"scan":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"03:00"},"analysis":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"04:00"}},"playback":{"hw_accel":"auto","hardware_device":"","segment_seconds":2,"idle_timeout_seconds":120,"max_4k":1,"max_1080p":2,"max_720p":4,"max_remux":8,"allow_av1_transcode":false}},"runtime":{"analysis_available":false,"items":0,"people":0,"libraries":0,"analyzed":0,"types":{},"index_version":1,"last_scan_at":0,"playback":{"capabilities":{"available":true,"preferred_backend":"software","encoders":["libx264","libx265"]},"active":[]}},"schedules":{},"default_similarity":{"visual":0.5,"rhythm":0.1,"audio":0.1,"tag":0.15,"genre":0.1,"cast":0.05,"series_studio":0.05,"quality":0.05},"timezone":"UTC (UTC+00:00)","can_manage_tokens":true}`

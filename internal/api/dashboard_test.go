@@ -191,7 +191,7 @@ func TestSchedulesStatusManualRunAndHistory(t *testing.T) {
 			History []struct{ Status string }
 		}
 	}
-	if err := json.Unmarshal(body.Data, &before); err != nil || len(before.Items) != 2 {
+	if err := json.Unmarshal(body.Data, &before); err != nil || len(before.Items) != 3 {
 		t.Fatalf("schedules = %+v %v", before, err)
 	}
 	resp, body := doRequest(t, http.MethodPost, env.server.URL+"/api/v1/schedules/analysis/run", "admin-token", "{}")

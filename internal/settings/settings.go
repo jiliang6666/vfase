@@ -18,6 +18,21 @@ type Settings struct {
 	Similarity index.SimilarityWeights `json:"similarity"`
 	Schedules  Schedules               `json:"schedules"`
 	Playback   Playback                `json:"playback"`
+	Backup     Backup                  `json:"backup"`
+}
+
+type Backup struct {
+	Dir           string `json:"dir"`
+	RetainCount   int    `json:"retain_count"`
+	IncludeImages bool   `json:"include_images"`
+}
+
+func DefaultBackup() Backup {
+	return Backup{
+		Dir:           "",
+		RetainCount:   7,
+		IncludeImages: true,
+	}
 }
 
 type Playback struct {
@@ -66,6 +81,7 @@ type Schedule struct {
 type Schedules struct {
 	Scan     Schedule `json:"scan"`
 	Analysis Schedule `json:"analysis"`
+	Backup   Schedule `json:"backup"`
 }
 
 func Default(cfg config.Analysis) Settings {
@@ -84,8 +100,20 @@ func Default(cfg config.Analysis) Settings {
 		Schedules: Schedules{
 			Scan:     Schedule{Mode: "daily", IntervalMinutes: 1440, DailyTime: "03:00"},
 			Analysis: Schedule{Mode: "daily", IntervalMinutes: 1440, DailyTime: "04:00"},
+			Backup:   Schedule{Mode: "daily", IntervalMinutes: 1440, DailyTime: "02:30"},
 		},
 		Playback: DefaultPlayback(),
+		Backup:   DefaultBackup(),
+	}
+}
+
+// ApplyBackupDefaults fills missing backup fields when an older client omits backup or schedules.backup.
+func (s *Settings) ApplyBackupDefaults() {
+	if s.Backup == (Backup{}) {
+		s.Backup = DefaultBackup()
+	}
+	if s.Schedules.Backup == (Schedule{}) {
+		s.Schedules.Backup = Schedule{Mode: "daily", IntervalMinutes: 1440, DailyTime: "02:30"}
 	}
 }
 
@@ -142,6 +170,14 @@ func (s Settings) Validate() error {
 	}
 	if err := s.Schedules.Analysis.validate(); err != nil {
 		return fmt.Errorf("补跑视频分析：%w", err)
+	}
+	if s.Schedules.Backup != (Schedule{}) {
+		if err := s.Schedules.Backup.validate(); err != nil {
+			return fmt.Errorf("自动备份：%w", err)
+		}
+	}
+	if s.Backup.RetainCount < 0 || s.Backup.RetainCount > 365 {
+		return errors.New("backup.retain_count 必须在 0 到 365 之间")
 	}
 	return s.Playback.validate()
 }

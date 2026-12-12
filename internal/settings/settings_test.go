@@ -64,6 +64,9 @@ func TestSettingsValidation(t *testing.T) {
 		func(value *Settings) { value.Playback.IdleTimeoutSeconds = 5 },
 		func(value *Settings) { value.Playback.Max4K = 0 },
 		func(value *Settings) { value.Playback.MaxRemux = 99 },
+		func(value *Settings) { value.Schedules.Backup = Schedule{Mode: "invalid"} },
+		func(value *Settings) { value.Backup.RetainCount = -1 },
+		func(value *Settings) { value.Backup.RetainCount = 400 },
 	} {
 		value := Default(config.Default().Analysis)
 		mutate(&value)
@@ -73,9 +76,12 @@ func TestSettingsValidation(t *testing.T) {
 	}
 	partial := Default(config.Default().Analysis)
 	partial.Playback = Playback{}
+	partial.Backup = Backup{}
+	partial.Schedules.Backup = Schedule{}
 	partial.ApplyPlaybackDefaults()
-	if err := partial.Validate(); err != nil || partial.Playback != DefaultPlayback() {
-		t.Fatalf("ApplyPlaybackDefaults failed: %+v %v", partial.Playback, err)
+	partial.ApplyBackupDefaults()
+	if err := partial.Validate(); err != nil || partial.Playback != DefaultPlayback() || partial.Backup != DefaultBackup() || partial.Schedules.Backup.Mode != "daily" {
+		t.Fatalf("ApplyDefaults failed: %+v %v", partial, err)
 	}
 	partial.Playback = Playback{SegmentSeconds: 3, IdleTimeoutSeconds: 30, Max4K: 1, Max1080p: 2, Max720p: 3, MaxRemux: 4}
 	partial.ApplyPlaybackDefaults()

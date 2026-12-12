@@ -162,6 +162,8 @@ func (r maintenanceInput) validate() int {
 				return CodePlanDeleteDenied
 			}
 		}
+	case "delete_duplicate":
+		// ItemID 已在上方校验非空。
 	default:
 		return CodeInvalidParam
 	}
@@ -236,6 +238,9 @@ func (s *Server) expandMaintenance(ctx context.Context, r maintenanceInput, item
 			}
 		}
 		return s.expandCleanup(ctx, r, item, lib, step, entries), nil
+	}
+	if r.Kind == "delete_duplicate" {
+		return s.expandDeleteDuplicate(ctx, item, lib, step, entries), nil
 	}
 
 	folder := filepath.Dir(item.Path)

@@ -66,6 +66,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value.ApplyPlaybackDefaults()
+	value.ApplyBackupDefaults()
 	if err := value.Validate(); err != nil {
 		respondCode(w, CodeInvalidParam, map[string]string{"error": err.Error()})
 		return

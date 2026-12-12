@@ -67,6 +67,11 @@ type Server struct {
 	analysisWorkMu      sync.Mutex
 	analysisWorked      bool
 	analysisWorkerCount int
+	trickplayMu         sync.Mutex
+	trickplayQueued     map[string]struct{}
+	trickplayActive     int
+	trickplayWG         sync.WaitGroup
+	backupMu            sync.Mutex
 	settingsWriteMu     sync.Mutex
 	historySyncMu       sync.Mutex
 	settingsMu          sync.RWMutex
@@ -246,6 +251,9 @@ func (s *Server) CloseContext(ctx context.Context) error {
 	}
 	if err := waitGroupContext(ctx, &s.analysisWG); err != nil {
 		return fmt.Errorf("wait analysis: %w", err)
+	}
+	if err := waitGroupContext(ctx, &s.trickplayWG); err != nil {
+		return fmt.Errorf("wait trickplay: %w", err)
 	}
 	var errs []error
 	if s.analysis != nil {
@@ -477,6 +485,17 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/plans/{id}", s.requireBearer(accessAdmin, s.handlePlanGet))
 	s.route(mux, "POST /api/v1/plans/{id}/apply", s.requireBearer(accessAdmin, s.handlePlanApply))
 	s.route(mux, "GET /api/v1/operations", s.requireBearer(accessAdmin, s.handleOperations))
+	// 重复影片检测、磁盘与媒体库体检、自动备份与恢复。
+	s.route(mux, "GET /api/v1/duplicates", s.require(accessRead, s.handleDuplicates))
+	s.route(mux, "POST /api/v1/duplicates/cleanup-plan", s.requireBearer(accessAdmin, s.handleDuplicateCleanupPlan))
+	s.route(mux, "GET /api/v1/diagnostics/storage", s.require(accessRead, s.handleDiagnosticsStorage))
+	s.route(mux, "GET /api/v1/diagnostics/health", s.require(accessRead, s.handleDiagnosticsHealth))
+	s.route(mux, "GET /api/v1/backups", s.requireBearer(accessAdmin, s.handleBackupList))
+	mux.HandleFunc("POST /api/v1/backups", s.requireBearer(accessAdmin, s.handleBackupCreate))
+	s.route(mux, "GET /api/v1/backups/{id}", s.requireBearer(accessAdmin, s.handleBackupGet))
+	mux.HandleFunc("DELETE /api/v1/backups/{id}", s.requireBearer(accessAdmin, s.handleBackupDelete))
+	s.route(mux, "POST /api/v1/backups/{id}/verify", s.requireBearer(accessAdmin, s.handleBackupVerify))
+	s.route(mux, "POST /api/v1/backups/{id}/restore", s.requireBearer(accessAdmin, s.handleBackupRestore))
 
 	// 媒体库列表与单库统计。
 	s.route(mux, "GET /api/v1/libraries", s.require(accessRead, s.handleLibraries))
@@ -516,9 +535,14 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/items/{id}/stream", s.require(accessRead, s.handleNativeStream))
 	s.route(mux, "GET /api/v1/items/{id}/master.m3u8", s.require(accessRead, s.handleNativeMasterPlaylist))
 	s.route(mux, "GET /api/v1/items/{id}/hls/{sessionId}/{file}", s.require(accessRead, s.handleNativeHLSFile))
+	s.route(mux, "GET /api/v1/items/{id}/subtitles", s.require(accessRead, s.handleNativeSubtitles))
+	mux.HandleFunc("POST /api/v1/items/{id}/subtitles", s.requireBearer(accessWrite, s.handleNativeSubtitleUpload))
 	s.route(mux, "GET /api/v1/items/{id}/subtitles/{index}", s.require(accessRead, s.handleNativeSubtitle))
 	s.route(mux, "GET /api/v1/items/{id}/trickplay", s.require(accessRead, s.handleItemTrickplay))
+	mux.HandleFunc("DELETE /api/v1/items/{id}/trickplay", s.requireBearer(accessWrite, s.handleItemTrickplayDelete))
 	s.route(mux, "GET /api/v1/items/{id}/trickplay/{file}", s.require(accessRead, s.handleItemTrickplaySprite))
+	s.route(mux, "GET /api/v1/trickplay/status", s.require(accessRead, s.handleTrickplayStatus))
+	s.route(mux, "POST /api/v1/trickplay/backfill", s.requireBearer(accessWrite, s.handleTrickplayBackfill))
 	s.route(mux, "GET /api/v1/playback/status", s.require(accessRead, s.handlePlaybackStatus))
 	s.route(mux, "GET /api/v1/playback/cache", s.require(accessRead, s.handlePlaybackCache))
 	s.route(mux, "GET /api/v1/playback/statistics", s.require(accessRead, s.handleWatchStatistics))

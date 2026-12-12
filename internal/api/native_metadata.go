@@ -13,7 +13,7 @@ import (
 var nativeMetadataFields = []string{
 	"name", "original_title", "sort_name", "overview", "production_year",
 	"premiere_date", "community_rating", "official_rating", "runtime_ticks",
-	"genres", "tags", "studios", "provider_ids", "people",
+	"series", "genres", "tags", "studios", "provider_ids", "people",
 }
 
 // handleNativeItemMetadata 处理 PUT /api/v1/items/{id}/metadata。
@@ -53,7 +53,7 @@ func (s *Server) handleNativeItemMetadata(w http.ResponseWriter, r *http.Request
 	}
 	stored, err := s.scanner.WriteItemMetadataWithRevision(r.Context(), updated, sidecarMetadata(updated))
 	if err != nil {
-		respondError(w, CodeInternal)
+		respondCode(w, CodeInternal, map[string]string{"error": err.Error()})
 		return
 	}
 	updated = stored
@@ -72,6 +72,7 @@ func nativeMergeItemMetadata(item model.Item, raw map[string]json.RawMessage) (m
 		{key: "overview", target: &item.Overview},
 		{key: "premiere_date", target: &item.PremiereDate},
 		{key: "official_rating", target: &item.OfficialRating},
+		{key: "series", target: &item.Series},
 	}
 	for _, field := range stringFields {
 		value, exists := raw[field.key]
@@ -83,6 +84,22 @@ func nativeMergeItemMetadata(item model.Item, raw map[string]json.RawMessage) (m
 			return item, CodeInvalidParam, err.Error()
 		}
 		*field.target = parsed
+	}
+	if _, hasSeries := raw["series"]; hasSeries {
+		seriesName := strings.TrimSpace(item.Series)
+		item.Series = seriesName
+		filtered := make([]string, 0, len(item.Tags)+1)
+		for _, tag := range item.Tags {
+			t := strings.TrimSpace(tag)
+			if strings.HasPrefix(t, "系列:") || strings.HasPrefix(t, "系列：") {
+				continue
+			}
+			filtered = append(filtered, tag)
+		}
+		if seriesName != "" {
+			filtered = append(filtered, "系列："+seriesName)
+		}
+		item.Tags = filtered
 	}
 	if value, exists := raw["production_year"]; exists {
 		parsed, err := nativeIntValue(value, "production_year")
@@ -132,6 +149,22 @@ func nativeMergeItemMetadata(item model.Item, raw map[string]json.RawMessage) (m
 			return item, CodeInvalidParam, err.Error()
 		}
 		*field.target = parsed
+	}
+	if _, hasSeries := raw["series"]; hasSeries {
+		seriesName := strings.TrimSpace(item.Series)
+		item.Series = seriesName
+		filtered := make([]string, 0, len(item.Tags)+1)
+		for _, tag := range item.Tags {
+			t := strings.TrimSpace(tag)
+			if strings.HasPrefix(t, "系列:") || strings.HasPrefix(t, "系列：") {
+				continue
+			}
+			filtered = append(filtered, tag)
+		}
+		if seriesName != "" {
+			filtered = append(filtered, "系列："+seriesName)
+		}
+		item.Tags = filtered
 	}
 	if value, exists := raw["provider_ids"]; exists {
 		parsed, err := nativeStringMap(value, "provider_ids")

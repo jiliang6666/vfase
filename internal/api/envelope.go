@@ -46,7 +46,11 @@ const (
 	CodePlaybackEnded         = 1613
 	// 1700 段：媒体库错误。
 	CodeLibraryNotFound = 1700
-	CodeJellyfinSource  = 1810
+	// 1800 段：存储与备份错误。
+	CodeBackupFailed        = 1806
+	CodeBackupTargetInvalid = 1807
+	CodeBackupVerifyFailed  = 1808
+	CodeJellyfinSource      = 1810
 	// 1900 段：内部与未实现错误。
 	CodeNotImplemented = 1904
 	CodeInternal       = 1900
@@ -86,6 +90,9 @@ var codeMessages = map[int]string{
 	CodeSubtitleFailed:        "字幕转换失败",
 	CodePlaybackEnded:         "播放会话已结束",
 	CodeLibraryNotFound:       "媒体库不存在",
+	CodeBackupFailed:          "备份失败",
+	CodeBackupTargetInvalid:   "备份目标不可写",
+	CodeBackupVerifyFailed:    "校验失败",
 	CodeJellyfinSource:        "读取 Jellyfin 历史失败",
 	CodeNotImplemented:        "功能尚未实现",
 	CodeInternal:              "内部错误",
@@ -125,6 +132,9 @@ var codeStatus = map[int]int{
 	CodeSubtitleFailed:        http.StatusInternalServerError,
 	CodePlaybackEnded:         http.StatusNotFound,
 	CodeLibraryNotFound:       http.StatusNotFound,
+	CodeBackupFailed:          http.StatusInternalServerError,
+	CodeBackupTargetInvalid:   http.StatusInternalServerError,
+	CodeBackupVerifyFailed:    http.StatusInternalServerError,
 	CodeJellyfinSource:        http.StatusBadGateway,
 	CodeNotImplemented:        http.StatusNotImplemented,
 	CodeInternal:              http.StatusInternalServerError,

@@ -2700,6 +2700,144 @@ SRT
   expect_status 200 "pb-real library cleanup"
 fi
 
+# 重复检测、磁盘与媒体库体检、字幕列表、雪碧图管理与自动备份原生接口。
+mkdir -p "$TMP/diag/SSIS-888-A" "$TMP/diag/SSIS-888-B" "$TMP/diag/OrphanNFO"
+printf 'video-dup-hq-payload' > "$TMP/diag/SSIS-888-A/SSIS-888.mp4"
+printf '<movie><title>SSIS-888 HQ</title><year>2025</year></movie>' > "$TMP/diag/SSIS-888-A/movie.nfo"
+printf 'video-dup' > "$TMP/diag/SSIS-888-B/SSIS-888.mp4"
+printf '<movie><title>SSIS-888 LQ</title><year>2025</year></movie>' > "$TMP/diag/SSIS-888-B/movie.nfo"
+printf '<movie><title>Ghost</title></movie>' > "$TMP/diag/OrphanNFO/movie.nfo"
+request PUT /api/v1/library-settings/diag-live "$ADMIN" "{\"name\":\"Diag Live\",\"enabled\":true,\"roots\":[\"$TMP/diag\"]}"
+expect_status 200 "diag-live library create"
+start_scan '{"library":"diag-live"}' "$ADMIN"
+wait_scan
+
+request GET '/api/v1/duplicates?library=diag-live&mode=metadata' "$READ"
+expect_status 200 "duplicates list"
+expect_code 0 "duplicates list"
+expect_contains '"total_groups":1' "duplicates found 1 group"
+request GET '/api/v1/duplicates?mode=invalid' "$READ"
+expect_status 400 "duplicates invalid mode"
+expect_code 1001 "duplicates invalid mode"
+
+request POST /api/v1/duplicates/cleanup-plan "$READ" '{"delete_item_ids":["x"]}'
+expect_status 403 "duplicates cleanup-plan read forbidden"
+expect_code 1103 "duplicates cleanup-plan read forbidden"
+request POST /api/v1/duplicates/cleanup-plan "$ADMIN" '{"delete_item_ids":[]}'
+expect_status 400 "duplicates cleanup-plan empty list"
+expect_code 1000 "duplicates cleanup-plan empty list"
+
+request GET '/api/v1/diagnostics/storage?library=diag-live' "$READ"
+expect_status 200 "diagnostics storage"
+expect_code 0 "diagnostics storage"
+expect_contains '"largest_items":' "diagnostics storage largest_items"
+request GET '/api/v1/diagnostics/storage?library=missing-lib' "$READ"
+expect_status 404 "diagnostics storage unknown library"
+expect_code 1700 "diagnostics storage unknown library"
+
+request GET '/api/v1/diagnostics/health?library=diag-live' "$READ"
+expect_status 200 "diagnostics health"
+expect_code 0 "diagnostics health"
+expect_contains '"orphan_sidecar_count":1' "diagnostics health orphan_sidecar_count"
+request GET '/api/v1/diagnostics/health?limit=0' "$READ"
+expect_status 400 "diagnostics health invalid limit"
+expect_code 1002 "diagnostics health invalid limit"
+
+request GET '/api/v1/items?library=diag-live&limit=1' "$READ"
+expect_status 200 "fetch live item for subtitles and trickplay"
+LIVE_ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[^"]*"' | head -1 | sed 's/"id":"//;s/"//')
+[ -n "$LIVE_ITEM_ID" ] || fail "live item id missing: $BODY"
+
+request GET "/api/v1/items/$LIVE_ITEM_ID/subtitles" "$READ"
+expect_status 200 "native subtitles list"
+expect_code 0 "native subtitles list"
+expect_contains '"items":' "native subtitles items"
+request GET /api/v1/items/nonexistent-item/subtitles "$READ"
+expect_status 404 "native subtitles missing item"
+expect_code 1600 "native subtitles missing item"
+
+request POST "/api/v1/items/$LIVE_ITEM_ID/subtitles" "$ADMIN" '{"language":"zh","format":"srt","content":"MQowMDowMDowMSwwMDAgLS0+IDAwOjAwOjAzLDAwMApIZWxsbwo="}'
+expect_status 200 "native subtitle upload"
+expect_code 0 "native subtitle upload"
+expect_contains '"filename":' "native subtitle upload filename"
+request POST "/api/v1/items/$LIVE_ITEM_ID/subtitles" "$ADMIN" '{"language":"zh","format":"exe","content":"MQ=="}'
+expect_status 400 "native subtitle upload invalid format"
+expect_code 1001 "native subtitle upload invalid format"
+
+request GET /api/v1/trickplay/status "$READ"
+expect_status 200 "trickplay status"
+expect_code 0 "trickplay status"
+expect_contains '"total_items":' "trickplay status total_items"
+request POST /api/v1/trickplay/backfill "$ADMIN" '{"library":"diag-live","limit":1}'
+expect_status 200 "trickplay backfill"
+expect_code 0 "trickplay backfill"
+expect_contains '"queued":' "trickplay backfill queued"
+request POST /api/v1/trickplay/backfill "$ADMIN" '{"limit":9999}'
+expect_status 400 "trickplay backfill out of range"
+expect_code 1002 "trickplay backfill out of range"
+request DELETE "/api/v1/items/$LIVE_ITEM_ID/trickplay" "$ADMIN"
+expect_status 200 "trickplay delete"
+expect_code 0 "trickplay delete"
+expect_contains '"evicted":true' "trickplay delete evicted"
+request DELETE /api/v1/items/nonexistent-item/trickplay "$ADMIN"
+expect_status 404 "trickplay delete missing"
+expect_code 1200 "trickplay delete missing"
+
+request DELETE /api/v1/library-settings/diag-live "$ADMIN" ""
+expect_status 200 "diag-live library cleanup"
+
+request GET /api/v1/backups "$READ"
+expect_status 403 "backups read forbidden"
+expect_code 1103 "backups read forbidden"
+request GET /api/v1/backups "$ADMIN"
+expect_status 200 "backups list"
+expect_code 0 "backups list"
+expect_contains '"items":' "backups list items"
+request POST /api/v1/backups "$ADMIN" '{"retain_count":999}'
+expect_status 400 "backups retain out of range"
+expect_code 1002 "backups retain out of range"
+request POST /api/v1/backups "$ADMIN" '{"include_images":true,"retain_count":5}'
+expect_status 200 "backups create"
+expect_code 0 "backups create"
+expect_contains '"verified":true' "backups create verified"
+BACKUP_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$BACKUP_ID" ] || fail "backup id missing: $BODY"
+
+request GET "/api/v1/backups/$BACKUP_ID" "$ADMIN"
+expect_status 200 "backups get"
+expect_code 0 "backups get"
+request GET /api/v1/backups/invalid-id "$ADMIN"
+expect_status 400 "backups get invalid id"
+expect_code 1001 "backups get invalid id"
+
+request POST "/api/v1/backups/$BACKUP_ID/verify" "$ADMIN" '{}'
+expect_status 200 "backups verify"
+expect_code 0 "backups verify"
+expect_contains '"valid":true' "backups verify valid"
+request POST /api/v1/backups/backup-20261212-000000-00000000/verify "$ADMIN" '{}'
+expect_status 404 "backups verify missing"
+expect_code 1200 "backups verify missing"
+
+request POST "/api/v1/backups/$BACKUP_ID/restore" "$ADMIN" '{"dry_run":false,"confirm":false}'
+expect_status 400 "backups restore requires confirm"
+expect_code 1001 "backups restore requires confirm"
+request POST "/api/v1/backups/$BACKUP_ID/restore" "$ADMIN" '{"dry_run":true}'
+expect_status 200 "backups restore dry_run"
+expect_code 0 "backups restore dry_run"
+expect_contains '"dry_run":true' "backups restore dry_run flag"
+
+request POST /api/v1/schedules/backup/run "$ADMIN" '{}'
+expect_status 200 "backup schedule manual run"
+expect_code 0 "backup schedule manual run"
+
+request DELETE "/api/v1/backups/$BACKUP_ID" "$ADMIN"
+expect_status 200 "backups delete"
+expect_code 0 "backups delete"
+expect_contains '"deleted":true' "backups delete flag"
+request DELETE "/api/v1/backups/$BACKUP_ID" "$ADMIN"
+expect_status 404 "backups delete missing"
+expect_code 1200 "backups delete missing"
+
 request DELETE "/api/v1/tokens/$WRITE_TOKEN_ID" "$ADMIN"
 expect_status 200 "revoke write token"
 expect_code 0 "revoke write token"

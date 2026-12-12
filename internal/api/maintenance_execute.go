@@ -82,11 +82,11 @@ func (s *Server) executeMaintenanceStep(ctx context.Context, plan *maintenancePl
 	if errors.Is(err, fs.ErrNotExist) {
 		// An interruption after a rename is distinguishable from a missing
 		// source by the recorded inode and complete source manifest.
-		if st.Kind == "cleanup" || st.meta.CrossVolume {
+		if st.Kind == "cleanup" || st.Kind == "delete_duplicate" || st.meta.CrossVolume {
 			tombstone := maintenanceTemp(from, st.ID, "source")
 			files, _, stagedErr := s.maintenanceSnapshot(ctx, src, tombstone, lib, false)
 			if stagedErr == nil && maps.Equal(files, st.meta.Files) {
-				if st.Kind == "cleanup" {
+				if st.Kind == "cleanup" || st.Kind == "delete_duplicate" {
 					return nil
 				}
 				return s.checkMaintenancePublication(ctx, dst, to, st)
@@ -111,6 +111,9 @@ func (s *Server) executeMaintenanceStep(ctx context.Context, plan *maintenancePl
 		if len(actual) != 1 || !fs.FileMode(actual["."].Mode).IsRegular() {
 			return maintenanceFailure(CodePlanDeleteDenied)
 		}
+		return maintenanceMoveEntry(src, from, src, maintenanceTemp(from, st.ID, "source"))
+	}
+	if st.Kind == "delete_duplicate" {
 		return maintenanceMoveEntry(src, from, src, maintenanceTemp(from, st.ID, "source"))
 	}
 	destination, err := maintenanceDirectory(dst, filepath.Dir(to))
@@ -299,7 +302,7 @@ func (s *Server) maintenanceFinalizeStep(st *maintenanceStep) {
 			}
 		}
 	}
-	if st.State != "done" || st.Kind != "cleanup" && !st.meta.CrossVolume {
+	if st.State != "done" || st.Kind != "cleanup" && st.Kind != "delete_duplicate" && !st.meta.CrossVolume {
 		return
 	}
 	src, err := maintenanceOpenRoot(st.meta.SourceRoot)
@@ -346,6 +349,9 @@ func (s *Server) persistMaintenancePaths(ctx context.Context, plan *maintenanceP
 				return st.To
 			}
 			if rel, ok := maintenanceRelative(st.From, path); ok {
+				if st.To == "" {
+					return ""
+				}
 				return filepath.Join(st.To, rel)
 			}
 			return path
@@ -354,7 +360,7 @@ func (s *Server) persistMaintenancePaths(ctx context.Context, plan *maintenanceP
 		ix.ForEachMatch(index.Query{LibraryIDs: []string{plan.Library, st.meta.TargetLibrary}}, func(old *model.Item) bool {
 			item := *old
 			path := replace(item.Path)
-			if st.Kind == "cleanup" && path == "" {
+			if (st.Kind == "cleanup" || st.Kind == "delete_duplicate") && path == "" {
 				changes = append(changes, index.Mutation{DeleteID: item.ID})
 				return true
 			}
@@ -404,7 +410,7 @@ func (s *Server) persistMaintenancePaths(ctx context.Context, plan *maintenanceP
 		if len(changes) == 0 {
 			return nil
 		}
-		if st.Kind != "cleanup" {
+		if st.Kind != "cleanup" && st.Kind != "delete_duplicate" {
 			for i := range changes {
 				item := changes[i].Upsert
 				item.UpdatedAt = max(item.UpdatedAt+1, time.Now().Unix())
@@ -521,7 +527,7 @@ func (s *Server) applyMaintenance(ctx context.Context, plan *maintenancePlan, ac
 	}
 	blocked := make(map[int]bool)
 	for _, step := range plan.Steps {
-		if step.Kind != "cleanup" && (step.meta.Conflict != 0 || step.State == "failed") {
+		if step.Kind != "cleanup" && step.Kind != "delete_duplicate" && (step.meta.Conflict != 0 || step.State == "failed") {
 			blocked[step.meta.Group] = true
 		}
 	}
@@ -546,7 +552,10 @@ func (s *Server) applyMaintenance(ctx context.Context, plan *maintenancePlan, ac
 				if err != nil {
 					st.State, st.Code = "failed", maintenanceCode(err)
 					st.Error = codeMessages[st.Code]
-					if st.Kind != "cleanup" {
+					if detail := err.Error(); detail != "" && detail != st.Error {
+						st.Error = st.Error + ": " + detail
+					}
+					if st.Kind != "cleanup" && st.Kind != "delete_duplicate" {
 						blocked[st.meta.Group] = true
 					}
 					s.log.Warn("file maintenance step failed", "plan", plan.ID, "step", st.ID, "error", err)

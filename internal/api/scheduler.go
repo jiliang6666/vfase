@@ -29,12 +29,12 @@ type scheduledTask struct {
 	status ScheduleStatus
 }
 
-var scheduleNames = [...]string{"scan", "analysis"}
+var scheduleNames = [...]string{"scan", "analysis", "backup"}
 
 func (s *Server) configureSchedules(value settings.Schedules, now time.Time) {
 	s.scheduleMu.Lock()
 	defer s.scheduleMu.Unlock()
-	for name, config := range map[string]settings.Schedule{"scan": value.Scan, "analysis": value.Analysis} {
+	for name, config := range map[string]settings.Schedule{"scan": value.Scan, "analysis": value.Analysis, "backup": value.Backup} {
 		task := s.schedules[name]
 		if task.config != config {
 			task.config = config
@@ -126,6 +126,19 @@ func (s *Server) executeSchedule(ctx context.Context, name, trigger string) sche
 		s.scheduleJobs.Go(func() {
 			s.waitScanHistory(s.scanCtx, name, execution.RunID, task.ID)
 		})
+		return execution
+	}
+	if name == "backup" {
+		info, code := s.runBackup(ctx, trigger)
+		if code != CodeOK {
+			execution.Code = code
+			execution.Message = codeMessages[code]
+			s.finishSchedule(ctx, name, execution.RunID, "failed", execution.Message)
+			return execution
+		}
+		execution.TaskID = info.ID
+		execution.Message = fmt.Sprintf("备份完成：%s（%d 个文件）", info.ID, info.FileCount)
+		s.finishSchedule(ctx, name, execution.RunID, "succeeded", execution.Message)
 		return execution
 	}
 	queued, err := s.requestAnalysisBackfill(ctx, false)
@@ -230,6 +243,8 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 			item["config"] = value.Scan
 		case "analysis":
 			item["config"] = value.Analysis
+		case "backup":
+			item["config"] = value.Backup
 		}
 		if s.users != nil {
 			history, err := s.users.TaskRuns(r.Context(), name, 20)
@@ -249,7 +264,7 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleScheduleRun(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PathValue("name"))
-	if name != "scan" && name != "analysis" {
+	if name != "scan" && name != "analysis" && name != "backup" {
 		respondError(w, CodeNotFound)
 		return
 	}

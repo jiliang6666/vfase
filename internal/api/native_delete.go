@@ -125,7 +125,7 @@ func (s *Server) handleNativeDeleteItem(w http.ResponseWriter, r *http.Request) 
 	}
 	for _, file := range files {
 		if err := file.root.Remove(file.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			respondError(w, CodeInternal)
+			respondCode(w, CodeInternal, map[string]string{"error": err.Error()})
 			return
 		}
 	}
