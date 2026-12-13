@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"vfast/internal/index"
 	"vfast/internal/model"
 	"vfast/internal/userstore"
 )
@@ -62,17 +65,37 @@ func TestJellyfinHistorySync(t *testing.T) {
 			}
 		case "/proxy/Persons":
 			query := r.URL.Query()
-			if query.Get("UserId") != historyTestUser || query.Get("IsFavorite") != "true" ||
-				query.Get("EnableUserData") != "true" || query.Get("StartIndex") != "" ||
-				query.Get("Limit") != strconv.Itoa(historyPersonLimit) {
-				t.Errorf("unexpected persons query: %v", query)
+			if query.Get("IsFavorite") == "true" {
+				if query.Get("UserId") != historyTestUser ||
+					query.Get("EnableUserData") != "true" || query.Get("StartIndex") != "" ||
+					query.Get("Limit") != strconv.Itoa(historyPersonLimit) {
+					t.Errorf("unexpected favorite persons query: %v", query)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				jellyfinWriteJSON(w, http.StatusOK, map[string]any{"Items": []historySourcePerson{
+					{ID: "person-local", Name: actorName, UserData: &jellyfinUserData{IsFavorite: true}},
+					{ID: "person-missing", Name: "Missing Actor", UserData: &jellyfinUserData{IsFavorite: true}},
+				}, "TotalRecordCount": 2})
+				return
+			}
+			if query.Get("EnableImages") != "true" || query.Get("Limit") != strconv.Itoa(historyPersonLimit) {
+				t.Errorf("unexpected persons profile query: %v", query)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			jellyfinWriteJSON(w, http.StatusOK, map[string]any{"Items": []historySourcePerson{
-				{ID: "person-local", Name: actorName, UserData: &jellyfinUserData{IsFavorite: true}},
-				{ID: "person-missing", Name: "Missing Actor", UserData: &jellyfinUserData{IsFavorite: true}},
+				{
+					ID: "person-local", Name: actorName, OriginalTitle: "Orig Actor",
+					Overview: "Jellyfin bio", PremiereDate: "1998-03-31T00:00:00.0000000Z",
+					Tags: []string{"TagA"}, ProviderIDs: map[string]string{"Tmdb": "999"},
+					ImageTags: map[string]string{"Primary": "img-tag-1"},
+				},
+				{ID: "person-missing", Name: "Missing Actor", Overview: "Ignored"},
 			}, "TotalRecordCount": 2})
+		case "/proxy/Items/person-local/Images/Primary":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0})
 		default:
 			t.Errorf("unexpected source request: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -112,7 +135,8 @@ func TestJellyfinHistorySync(t *testing.T) {
 	env.srv.historySyncMu.Unlock()
 	result := sync("admin-token", payload, http.StatusOK)
 	if result.Users != 1 || result.Matched != 1 || result.Written != 2 || result.Unmatched != 1 ||
-		result.PeopleMatched != 1 || result.PeopleUnmatched != 1 {
+		result.PeopleMatched != 1 || result.PeopleUnmatched != 1 ||
+		result.PeopleProfilesUpdated != 1 || result.PeopleAvatarsSynced != 1 {
 		t.Fatalf("import: %+v", result)
 	}
 	_, raw := jellyfinRequest(t, http.MethodGet, env.server.URL+"/Users", "admin-token", "")
@@ -144,6 +168,22 @@ func TestJellyfinHistorySync(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || people.TotalRecordCount != 1 ||
 		people.Items[0].ID != personID || people.Items[0].UserData == nil || !people.Items[0].UserData.IsFavorite {
 		t.Fatalf("favorite persons: %d %+v", resp.StatusCode, people)
+	}
+	personResp, personEnv := doRequest(t, http.MethodGet, env.server.URL+"/api/v1/people/"+personID, "read-token", "")
+	personResp.Body.Close()
+	syncedPerson := decodeJSON[model.Person](t, personEnv.Data)
+	if syncedPerson.Overview != "Jellyfin bio" || syncedPerson.BirthDate != "1998-03-31" ||
+		syncedPerson.OriginalName != "Orig Actor" || syncedPerson.ImagePath == "" ||
+		syncedPerson.ProviderIDs["Tmdb"] != "999" || len(syncedPerson.Tags) != 1 || syncedPerson.Tags[0] != "TagA" {
+		t.Fatalf("synced person profile: %+v", syncedPerson)
+	}
+	imgResp, err := http.Get(env.server.URL + "/api/v1/people/" + personID + "/images/Primary?api_key=read-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgResp.Body.Close()
+	if imgResp.StatusCode != http.StatusOK {
+		t.Fatalf("synced person avatar HTTP %d", imgResp.StatusCode)
 	}
 	_, overviewBody := doRequest(t, http.MethodGet, env.server.URL+"/api/v1/overview?user_id="+importedID, "read-token", "")
 	var overview overviewData
@@ -333,5 +373,207 @@ func TestJellyfinHistoryMatchesRootRelativeDuplicates(t *testing.T) {
 	if len(records) != 2 || records[0].ItemID != "dass-japan" || records[1].ItemID != "mdsr" ||
 		result.Matched != 2 || result.Ambiguous != 0 || result.Unmatched != 0 {
 		t.Fatalf("root-relative matching: %+v %+v", result, records)
+	}
+}
+
+func TestJellyfinHistoryMatchesMultiLevelMountNFCAndMultiVersion(t *testing.T) {
+	matcher := newHistoryMatcher([]model.Item{
+		{
+			ID: "nested-japan", Type: model.TypeMovie, Name: "SNOS-316",
+			Path: "/Volumes/nas/japan/木村愛心/SNOS-316/SNOS-316.mp4", RootPath: "/Volumes/nas/japan",
+		},
+		{
+			ID: "nested-extend", Type: model.TypeMovie, Name: "SNOS-316",
+			Path: "/Volumes/nas/extend/木村愛心/SNOS-316/SNOS-316.mp4", RootPath: "/Volumes/nas/extend",
+		},
+		{
+			ID: "nfc-movie", Type: model.TypeMovie, Name: "明里つむぎ",
+			Path: "/media/japan/明里つむぎ/IPX-001/IPX-001.mp4", RootPath: "/media/japan",
+		},
+		{
+			ID: "multi-ver", Type: model.TypeMovie, Name: "MIDV-001",
+			Path: "/media/japan/MIDV-001/MIDV-001.mp4", RootPath: "/media/japan",
+			Sources: []model.MediaSource{
+				{Path: "/media/japan/MIDV-001/MIDV-001.mp4"},
+				{Path: "/media/japan/MIDV-001/MIDV-001-C.mp4"},
+			},
+		},
+	})
+	t1 := "2025-05-01T10:00:00Z"
+	t2 := "2025-06-01T10:00:00Z"
+	// NFD form of "つむぎ" (ぎ = き + U+3099)
+	nfdPath := "/vol1/media/japan/明里つむき\u3099/IPX-001/IPX-001.mp4"
+	var result historySyncResult
+	records := matcher.records([]historySourceItem{
+		{
+			ID: "jf-nested", Type: "Movie", Name: "不同标题",
+			Path:     "/vol1/1000/japan/木村愛心/SNOS-316/SNOS-316.mp4",
+			UserData: &jellyfinUserData{PlayCount: 5, Played: true},
+		},
+		{
+			ID: "jf-nested-unwatched-dup", Type: "Movie", Name: "SNOS-316",
+			Path:     "/vol1/1000/japan/木村愛心/SNOS-316/SNOS-316.mp4",
+			UserData: &jellyfinUserData{},
+		},
+		{
+			ID: "jf-nfc", Type: "Movie", Name: "明里つむき\u3099",
+			Path:     nfdPath,
+			UserData: &jellyfinUserData{PlayCount: 12, IsFavorite: true},
+		},
+		{
+			ID: "jf-mv-1", Type: "Movie", Name: "MIDV-001",
+			Path:     "/data/japan/MIDV-001/MIDV-001.mp4",
+			UserData: &jellyfinUserData{PlayCount: 3, Played: true, LastPlayedDate: &t1},
+		},
+		{
+			ID: "jf-mv-2", Type: "Movie", Name: "MIDV-001",
+			Path:     "/data/japan/MIDV-001/MIDV-001-C.mp4",
+			UserData: &jellyfinUserData{PlayCount: 4, IsFavorite: true, PlaybackPositionTicks: 900, LastPlayedDate: &t2},
+		},
+	}, &result, userstore.HistoryAll)
+	byID := make(map[string]model.UserData, len(records))
+	for _, rec := range records {
+		byID[rec.ItemID] = rec
+	}
+	if result.Matched != 4 || result.Ambiguous != 0 || result.Unmatched != 0 {
+		t.Fatalf("unexpected sync counts: %+v", result)
+	}
+	if byID["nested-japan"].PlayCount != 5 {
+		t.Fatalf("nested-japan = %+v", byID["nested-japan"])
+	}
+	if byID["nfc-movie"].PlayCount != 12 || !byID["nfc-movie"].IsFavorite {
+		t.Fatalf("nfc-movie = %+v", byID["nfc-movie"])
+	}
+	mv := byID["multi-ver"]
+	if mv.PlayCount != 7 || !mv.Played || !mv.IsFavorite || mv.PlaybackPositionTicks != 900 || mv.LastPlayedDate != t2 {
+		t.Fatalf("multi-ver merged = %+v", mv)
+	}
+}
+
+func TestJellyfinPeopleProfilesOnlySyncPreservesExistingAndHandlesMissingImage(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+	person := env.srv.currentIndex().AllPeople()[0]
+	person.Overview = "Local bio"
+	if err := env.srv.scanner.UpdatePerson(context.Background(), person); err != nil {
+		t.Fatal(err)
+	}
+	env.srv.applyItemMutation(index.Mutation{Person: &person})
+
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Persons":
+			jellyfinWriteJSON(w, http.StatusOK, map[string]any{"Items": []historySourcePerson{
+				{
+					ID: "remote-p", Name: person.Name, Overview: "Remote bio",
+					PremiereDate: "1999-01-02T00:00:00Z",
+					ImageTags:    map[string]string{"Primary": "missing-img"},
+				},
+			}, "TotalRecordCount": 1})
+		case "/Items/remote-p/Images/Primary":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer source.Close()
+
+	body := fmt.Sprintf(`{"url":%q,"api_key":"secret","fields":["people_profiles"]}`, source.URL)
+	resp, envelope := doRequest(t, http.MethodPost, env.server.URL+"/api/v1/jellyfin/history-sync", "admin-token", body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("people_profiles sync failed: %d %+v", resp.StatusCode, envelope)
+	}
+	res := decodeJSON[historySyncResult](t, envelope.Data)
+	if res.PeopleProfilesUpdated != 1 || res.PeopleAvatarsSynced != 0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	updated, ok := env.srv.currentIndex().Person(person.ID)
+	if !ok || updated.Overview != "Local bio" || updated.BirthDate != "1999-01-02" {
+		t.Fatalf("updated person = %+v", updated)
+	}
+}
+
+func TestJellyfinPeopleProfileHelpersAndErrors(t *testing.T) {
+	if got := personImageExt("image/jpeg; charset=utf-8", nil); got != ".jpg" {
+		t.Fatalf("jpeg ext = %q", got)
+	}
+	if got := personImageExt("image/webp", nil); got != ".webp" {
+		t.Fatalf("webp ext = %q", got)
+	}
+	if got := personImageExt("image/gif", nil); got != ".gif" {
+		t.Fatalf("gif ext = %q", got)
+	}
+	if got := personImageExt("application/octet-stream", []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}); got != ".png" {
+		t.Fatalf("detected png ext = %q", got)
+	}
+	if got := personImageExt("text/plain", []byte("hello")); got != "" {
+		t.Fatalf("unsupported ext = %q", got)
+	}
+	if got := normalizeJellyfinBirthDate("1999"); got != "1999" {
+		t.Fatalf("short birth date = %q", got)
+	}
+	if got := historyRootRelativeKey("/", "/media"); got != "" {
+		t.Fatalf("root path key = %q", got)
+	}
+	if got := historyRootRelativeKey("/other/a.mp4", "/media/japan"); got != "" {
+		t.Fatalf("mismatched root key = %q", got)
+	}
+	if got := historyRemoteRootRelativeKeys("/"); len(got) != 0 {
+		t.Fatalf("root remote keys = %v", got)
+	}
+	if got := historyRemoteRootRelativeKeys("single.mp4"); len(got) != 0 {
+		t.Fatalf("single remote keys = %v", got)
+	}
+
+	// writePersonAvatarAtomic fails when target directory is a regular file.
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writePersonAvatarAtomic(blocker, "p1", ".png", []byte("img")); err == nil {
+		t.Fatal("expected error writing avatar into file path")
+	}
+
+	var mode atomic.Int32
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 0:
+			fmt.Fprint(w, `{"Items":[{"Id":"p1"}],"TotalRecordCount":0}`)
+		case 1:
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+		case 2:
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("not-an-image"))
+		}
+	}))
+	defer source.Close()
+	client, err := newHistorySource(source.URL, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.allPeople(context.Background()); err == nil || !strings.Contains(err.Error(), "无效") {
+		t.Fatalf("invalid allPeople err = %v", err)
+	}
+	mode.Store(1)
+	if _, _, err := client.personPrimaryImage(context.Background(), "p1"); err == nil {
+		t.Fatal("expected error for empty image body")
+	}
+	mode.Store(2)
+	if _, _, err := client.personPrimaryImage(context.Background(), "p1"); err == nil {
+		t.Fatal("expected error for unsupported image type")
+	}
+
+	// people_profiles sync returns 502 when Jellyfin /Persons fails.
+	env := newTestEnv(t)
+	env.scan(t)
+	mode.Store(0)
+	body := fmt.Sprintf(`{"url":%q,"api_key":"secret","fields":["people_profiles"]}`, source.URL)
+	resp, _ := doRequest(t, http.MethodPost, env.server.URL+"/api/v1/jellyfin/history-sync", "admin-token", body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on invalid /Persons, got %d", resp.StatusCode)
 	}
 }

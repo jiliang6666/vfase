@@ -31,11 +31,12 @@ const (
 	HistoryPlayCount
 	HistoryLastPlayed
 	HistoryFavorite
-	HistoryAll = HistoryProfile | HistoryPlayed | HistoryProgress | HistoryPlayCount | HistoryLastPlayed | HistoryFavorite
+	HistoryPeopleProfiles
+	HistoryAll = HistoryProfile | HistoryPlayed | HistoryProgress | HistoryPlayCount | HistoryLastPlayed | HistoryFavorite | HistoryPeopleProfiles
 )
 
 func (selection HistorySelection) IncludesItems() bool {
-	return selection&(HistoryAll&^HistoryProfile) != 0
+	return selection&(HistoryPlayed|HistoryProgress|HistoryPlayCount|HistoryLastPlayed|HistoryFavorite) != 0
 }
 
 func (selection HistorySelection) HasItemData(value model.UserData) bool {

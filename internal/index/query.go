@@ -655,13 +655,13 @@ func locateEntry(entries []sortEntry, key, id string) (int, bool, error) {
 	return position, exact, nil
 }
 
-// encodeCursor 把游标载荷序列化为不透明字符串。
+// encodeCursor 把游标载荷序列化为不透明 URL 安全字符串。
 func encodeCursor(payload cursorPayload) (string, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
-	return base64.RawStdEncoding.EncodeToString(data), nil
+	return base64.RawURLEncoding.EncodeToString(data), nil
 }
 
 // decodeCursor 解析游标；兼容有无填充、标准与 URL 安全 base64。
@@ -680,18 +680,28 @@ func decodeCursor(value string) (cursorPayload, error) {
 	return payload, nil
 }
 
-// decodeBase64 依次尝试常见的 base64 变体。
+// decodeBase64 依次尝试常见的 base64 变体；同时兼容查询参数未转义 '+' 被解码为空格的旧游标。
 func decodeBase64(value string) ([]byte, error) {
+	if data, err := base64.RawURLEncoding.DecodeString(value); err == nil {
+		return data, nil
+	}
+	if data, err := base64.URLEncoding.DecodeString(value); err == nil {
+		return data, nil
+	}
 	if data, err := base64.RawStdEncoding.DecodeString(value); err == nil {
 		return data, nil
 	}
 	if data, err := base64.StdEncoding.DecodeString(value); err == nil {
 		return data, nil
 	}
-	if data, err := base64.RawURLEncoding.DecodeString(value); err == nil {
-		return data, nil
+	if strings.Contains(value, " ") {
+		fixed := strings.ReplaceAll(value, " ", "+")
+		if data, err := base64.RawStdEncoding.DecodeString(fixed); err == nil {
+			return data, nil
+		}
+		return base64.StdEncoding.DecodeString(fixed)
 	}
-	return base64.URLEncoding.DecodeString(value)
+	return nil, ErrInvalidCursor
 }
 
 // searchTerms 归一化关键词，按整串做子串匹配。

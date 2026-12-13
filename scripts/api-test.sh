@@ -1473,6 +1473,16 @@ sync_history_field play_count
 expect_history 234500000 4 false false
 sync_history_field favorites
 expect_contains '"people_matched":1' "history sync favorites matches actor"
+request POST "$HISTORY_SYNC" "$ADMIN" "${HISTORY_PAYLOAD%\}},\"fields\":[\"people_profiles\"]}"
+expect_status 200 "history sync people_profiles"
+expect_contains '"people_profiles_updated":1' "history sync updates actor profile"
+expect_contains '"people_avatars_synced":1' "history sync downloads actor avatar"
+request GET "/api/v1/people/$PERSON_ID" "$READ"
+expect_status 200 "read synced actor profile"
+expect_contains '"original_name":"Fixture Original"' "synced actor original name"
+expect_contains '"JellyfinTag"' "synced actor tag"
+request GET "/api/v1/people/$PERSON_ID/images/Primary" "$READ"
+expect_status 200 "read synced actor avatar"
 expect_history 234500000 4 false true
 sync_history_field played
 expect_history 234500000 4 true true

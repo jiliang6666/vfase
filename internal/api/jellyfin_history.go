@@ -10,10 +10,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 
 	"vfast/internal/index"
 	"vfast/internal/model"
@@ -47,20 +51,28 @@ type historySourceItem struct {
 }
 
 type historySourcePerson struct {
-	ID       string
-	Name     string
-	UserData *jellyfinUserData
+	ID            string
+	Name          string
+	OriginalTitle string
+	Overview      string
+	PremiereDate  string
+	Tags          []string
+	ProviderIDs   map[string]string
+	ImageTags     map[string]string
+	UserData      *jellyfinUserData
 }
 
 type historySyncResult struct {
 	userstore.HistoryChanges
-	Users           int `json:"users"`
-	Matched         int `json:"matched"`
-	Unmatched       int `json:"unmatched"`
-	Ambiguous       int `json:"ambiguous"`
-	PeopleMatched   int `json:"people_matched"`
-	PeopleUnmatched int `json:"people_unmatched"`
-	PeopleAmbiguous int `json:"people_ambiguous"`
+	Users                 int `json:"users"`
+	Matched               int `json:"matched"`
+	Unmatched             int `json:"unmatched"`
+	Ambiguous             int `json:"ambiguous"`
+	PeopleMatched         int `json:"people_matched"`
+	PeopleUnmatched       int `json:"people_unmatched"`
+	PeopleAmbiguous       int `json:"people_ambiguous"`
+	PeopleProfilesUpdated int `json:"people_profiles_updated"`
+	PeopleAvatarsSynced   int `json:"people_avatars_synced"`
 }
 
 func parseHistorySelection(raw json.RawMessage) (userstore.HistorySelection, error) {
@@ -75,6 +87,7 @@ func parseHistorySelection(raw json.RawMessage) (userstore.HistorySelection, err
 		"user_profiles": userstore.HistoryProfile, "played": userstore.HistoryPlayed,
 		"playback_progress": userstore.HistoryProgress, "play_count": userstore.HistoryPlayCount,
 		"last_played": userstore.HistoryLastPlayed, "favorites": userstore.HistoryFavorite,
+		"people_profiles": userstore.HistoryPeopleProfiles,
 	}
 	var selection userstore.HistorySelection
 	for _, field := range fields {
@@ -125,32 +138,47 @@ func (s *Server) handleJellyfinHistorySync(w http.ResponseWriter, r *http.Reques
 	}
 	var matcher historyMatcher
 	var peopleMatcher historyPersonMatcher
-	if selection.IncludesItems() {
+	needsIndex := selection.IncludesItems() || selection&userstore.HistoryPeopleProfiles != 0
+	if needsIndex {
 		if ix == nil || ix.Stats().Items == 0 {
 			respondCode(w, CodeConflict, map[string]string{"error": "请先扫描媒体库，并确认用户数据库可用。"})
 			return
 		}
-		matcher = newHistoryMatcherFromIndex(ix)
-		if selection&userstore.HistoryFavorite != 0 {
+		if selection.IncludesItems() {
+			matcher = newHistoryMatcherFromIndex(ix)
+		}
+		if selection&(userstore.HistoryFavorite|userstore.HistoryPeopleProfiles) != 0 {
 			peopleMatcher = newHistoryPersonMatcherFromIndex(ix)
 		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	imports, result, err := source.read(ctx, matcher, peopleMatcher, selection)
-	if err != nil {
-		respondCode(w, CodeJellyfinSource, map[string]string{"error": err.Error()})
-		return
+	var imports []userstore.HistoryImport
+	var result historySyncResult
+	if selection.IncludesItems() || selection&userstore.HistoryProfile != 0 {
+		imports, result, err = source.read(ctx, matcher, peopleMatcher, selection)
+		if err != nil {
+			respondCode(w, CodeJellyfinSource, map[string]string{"error": err.Error()})
+			return
+		}
 	}
-	if selection.IncludesItems() && ix != s.currentIndex() {
+	if needsIndex && ix != s.currentIndex() {
 		respondCode(w, CodeConflict, map[string]string{"error": "同步期间媒体索引已更新，请重试。"})
 		return
 	}
-	result.HistoryChanges, err = s.users.ImportHistory(ctx, imports, selection)
-	if err != nil {
-		s.log.Warn("import Jellyfin history failed", "error", err)
-		respondError(w, CodeInternal)
-		return
+	if len(imports) > 0 {
+		result.HistoryChanges, err = s.users.ImportHistory(ctx, imports, selection)
+		if err != nil {
+			s.log.Warn("import Jellyfin history failed", "error", err)
+			respondError(w, CodeInternal)
+			return
+		}
+	}
+	if selection&userstore.HistoryPeopleProfiles != 0 {
+		if err := s.syncJellyfinPeopleProfiles(ctx, source, ix, peopleMatcher, &result); err != nil {
+			respondCode(w, CodeJellyfinSource, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	respondOK(w, result)
 }
@@ -254,7 +282,8 @@ func (source *historySource) read(ctx context.Context, matcher historyMatcher, p
 func (source *historySource) items(ctx context.Context, userID string) ([]historySourceItem, error) {
 	query := url.Values{
 		"UserId": {userID}, "Recursive": {"true"}, "IncludeItemTypes": {"Movie,Episode"},
-		"EnableUserData": {"true"}, "EnableImages": {"false"}, "EnableTotalRecordCount": {"true"},
+		"CollapseBoxSetItems": {"false"},
+		"EnableUserData":      {"true"}, "EnableImages": {"false"}, "EnableTotalRecordCount": {"true"},
 		"Fields": {"Path,ProviderIds"}, "SortBy": {"SortName,DateCreated"}, "Limit": {strconv.Itoa(historyPageSize)},
 	}
 	var items []historySourceItem
@@ -313,12 +342,233 @@ func (source *historySource) favoritePeople(ctx context.Context, userID string) 
 	return page.Items, nil
 }
 
-type historyMatcher map[string][]string
+func (source *historySource) allPeople(ctx context.Context) ([]historySourcePerson, error) {
+	query := url.Values{
+		"EnableImages": {"true"}, "EnableUserData": {"false"},
+		"Fields": {"Overview,PremiereDate,OriginalTitle,Tags,ProviderIds"},
+		"Limit":  {strconv.Itoa(historyPersonLimit)},
+	}
+	var page struct {
+		Items            []historySourcePerson
+		TotalRecordCount *int
+	}
+	if err := source.get(ctx, "Persons", query, &page); err != nil {
+		return nil, err
+	}
+	if page.Items == nil || (page.TotalRecordCount != nil && *page.TotalRecordCount < len(page.Items)) {
+		return nil, errors.New("Jellyfin 返回了无效的人物列表，请重试。")
+	}
+	return page.Items, nil
+}
+
+func (source *historySource) personPrimaryImage(ctx context.Context, personID string) ([]byte, string, error) {
+	target := source.base.JoinPath("Items", personID, "Images", "Primary")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return nil, "", errors.New("无法构造 Jellyfin 头像请求。")
+	}
+	req.Header.Set("X-Emby-Token", source.key)
+	resp, err := source.client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	const maxImage = 16 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxImage+1))
+	if err != nil || len(body) == 0 || len(body) > maxImage {
+		return nil, "", errors.New("invalid image payload")
+	}
+	ext := personImageExt(resp.Header.Get("Content-Type"), body)
+	if ext == "" {
+		return nil, "", errors.New("unsupported image type")
+	}
+	return body, ext, nil
+}
+
+func personImageExt(contentType string, body []byte) string {
+	candidates := []string{strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))}
+	if len(body) > 0 {
+		candidates = append(candidates, strings.ToLower(http.DetectContentType(body)))
+	}
+	for _, ct := range candidates {
+		switch ct {
+		case "image/jpeg", "image/jpg":
+			return ".jpg"
+		case "image/png":
+			return ".png"
+		case "image/webp":
+			return ".webp"
+		case "image/gif":
+			return ".gif"
+		}
+	}
+	return ""
+}
+
+func normalizeJellyfinBirthDate(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 10 {
+		if _, err := time.Parse("2006-01-02", trimmed[:10]); err == nil {
+			return trimmed[:10]
+		}
+	}
+	return trimmed
+}
+
+func mergePersonProfileFromJellyfin(local *model.Person, remote historySourcePerson) bool {
+	changed := false
+	if strings.TrimSpace(local.Overview) == "" && strings.TrimSpace(remote.Overview) != "" {
+		local.Overview = strings.TrimSpace(remote.Overview)
+		changed = true
+	}
+	if strings.TrimSpace(local.BirthDate) == "" {
+		if birth := normalizeJellyfinBirthDate(remote.PremiereDate); birth != "" {
+			local.BirthDate = birth
+			changed = true
+		}
+	}
+	if strings.TrimSpace(local.OriginalName) == "" && strings.TrimSpace(remote.OriginalTitle) != "" {
+		local.OriginalName = strings.TrimSpace(remote.OriginalTitle)
+		changed = true
+	}
+	if len(remote.Tags) > 0 {
+		existing := make(map[string]bool, len(local.Tags))
+		for _, tag := range local.Tags {
+			existing[strings.ToLower(strings.TrimSpace(tag))] = true
+		}
+		for _, tag := range remote.Tags {
+			trimmed := strings.TrimSpace(tag)
+			key := strings.ToLower(trimmed)
+			if trimmed == "" || existing[key] {
+				continue
+			}
+			local.Tags = append(local.Tags, trimmed)
+			existing[key] = true
+			changed = true
+		}
+	}
+	if len(remote.ProviderIDs) > 0 {
+		if local.ProviderIDs == nil {
+			local.ProviderIDs = make(map[string]string, len(remote.ProviderIDs))
+		}
+		existing := make(map[string]bool, len(local.ProviderIDs))
+		for k := range local.ProviderIDs {
+			existing[strings.ToLower(strings.TrimSpace(k))] = true
+		}
+		for k, v := range remote.ProviderIDs {
+			key := strings.TrimSpace(k)
+			val := strings.TrimSpace(v)
+			if key == "" || val == "" || existing[strings.ToLower(key)] {
+				continue
+			}
+			local.ProviderIDs[key] = val
+			existing[strings.ToLower(key)] = true
+			changed = true
+		}
+	}
+	return changed
+}
+
+func writePersonAvatarAtomic(dir, personID, ext string, data []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	dest := filepath.Join(dir, personID+ext)
+	tmp, err := os.CreateTemp(dir, ".avatar-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, dest); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return dest, nil
+}
+
+func (s *Server) syncJellyfinPeopleProfiles(ctx context.Context, source *historySource, ix *index.Index, peopleMatcher historyPersonMatcher, result *historySyncResult) error {
+	if s.scanner == nil || ix == nil {
+		return nil
+	}
+	remotePeople, err := source.allPeople(ctx)
+	if err != nil {
+		return err
+	}
+	avatarDir := filepath.Join(s.cfg.DataDir, "people")
+	for _, remote := range remotePeople {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		ids := peopleMatcher[normalizeHistoryPersonName(remote.Name)]
+		if len(ids) != 1 {
+			continue
+		}
+		local, ok := ix.Person(ids[0])
+		if !ok {
+			continue
+		}
+		profileChanged := mergePersonProfileFromJellyfin(&local, remote)
+		avatarChanged := false
+		hasLocalAvatar := false
+		if local.ImagePath != "" {
+			if _, statErr := os.Stat(local.ImagePath); statErr == nil {
+				hasLocalAvatar = true
+			}
+		}
+		if !hasLocalAvatar && remote.ID != "" && remote.ImageTags["Primary"] != "" && s.cfg.DataDir != "" {
+			data, ext, imgErr := source.personPrimaryImage(ctx, remote.ID)
+			if imgErr != nil {
+				s.log.Warn("sync Jellyfin person avatar failed", "person", local.Name, "error", imgErr)
+			} else if saved, saveErr := writePersonAvatarAtomic(avatarDir, local.ID, ext, data); saveErr != nil {
+				s.log.Warn("save Jellyfin person avatar failed", "person", local.Name, "error", saveErr)
+			} else {
+				local.ImagePath = saved
+				avatarChanged = true
+			}
+		}
+		if !profileChanged && !avatarChanged {
+			continue
+		}
+		local.UpdatedAt = time.Now().Unix()
+		if err := s.scanner.UpdatePerson(ctx, local); err != nil {
+			s.log.Warn("persist synced Jellyfin person failed", "person", local.Name, "error", err)
+			continue
+		}
+		s.applyItemMutation(index.Mutation{Person: &local})
+		if profileChanged {
+			result.PeopleProfilesUpdated++
+		}
+		if avatarChanged {
+			result.PeopleAvatarsSynced++
+		}
+	}
+	return nil
+}
+
+type historyMatcher struct {
+	keys        map[string][]string
+	multiSource map[string]bool
+}
 
 type historyPersonMatcher map[string][]string
 
 func newHistoryMatcher(items []model.Item) historyMatcher {
-	matcher := make(historyMatcher)
+	matcher := historyMatcher{
+		keys:        make(map[string][]string),
+		multiSource: make(map[string]bool),
+	}
 	for _, item := range items {
 		matcher.add(item)
 	}
@@ -326,7 +576,10 @@ func newHistoryMatcher(items []model.Item) historyMatcher {
 }
 
 func newHistoryMatcherFromIndex(ix *index.Index) historyMatcher {
-	matcher := make(historyMatcher)
+	matcher := historyMatcher{
+		keys:        make(map[string][]string),
+		multiSource: make(map[string]bool),
+	}
 	if ix == nil {
 		return matcher
 	}
@@ -352,18 +605,21 @@ func newHistoryPersonMatcherFromIndex(ix *index.Index) historyPersonMatcher {
 }
 
 func normalizeHistoryPersonName(name string) string {
-	return strings.ToLower(strings.Join(strings.Fields(name), " "))
+	return strings.ToLower(strings.Join(strings.Fields(norm.NFC.String(name)), " "))
 }
 
 func (matcher historyMatcher) add(item model.Item) {
 	if item.Type != model.TypeMovie && item.Type != model.TypeEpisode {
 		return
 	}
+	if len(item.Sources) > 1 {
+		matcher.multiSource[item.ID] = true
+	}
 	added := make(map[string]bool)
 	add := func(keys []string) {
 		for _, key := range keys {
 			if !added[key] {
-				matcher[key] = append(matcher[key], item.ID)
+				matcher.keys[key] = append(matcher.keys[key], item.ID)
 				added[key] = true
 			}
 		}
@@ -377,12 +633,16 @@ func (matcher historyMatcher) add(item model.Item) {
 func historyKeys(kind, mediaPath, rootPath, name string, providers map[string]string) []string {
 	var keys []string
 	if mediaPath != "" {
-		clean := path.Clean(strings.ReplaceAll(mediaPath, `\`, "/"))
+		clean := path.Clean(strings.ReplaceAll(norm.NFC.String(mediaPath), `\`, "/"))
 		keys = append(keys, "path:"+clean)
-		if key := historyRootRelativeKey(clean, rootPath); key != "" {
-			keys = append(keys, key)
+		if rootPath != "" {
+			if key := historyRootRelativeKey(clean, rootPath); key != "" {
+				keys = append(keys, key)
+			}
+		} else {
+			keys = append(keys, historyRemoteRootRelativeKeys(clean)...)
 		}
-		if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+		if name = strings.ToLower(strings.TrimSpace(norm.NFC.String(name))); name != "" {
 			keys = append(keys, "file:"+strings.ToLower(path.Base(clean))+"\x00"+name)
 		}
 	}
@@ -394,37 +654,52 @@ func historyKeys(kind, mediaPath, rootPath, name string, providers map[string]st
 	return keys
 }
 
-// historyRootRelativeKey 把同一媒体库下的远端根目录和本地根目录归一化。
-// Jellyfin 的路径通常以库根名开头（如 /japan），本地路径则带挂载前缀
-// （如 /media/japan）；去掉各自根名后，相对路径可以稳定地消歧同码重复条目。
+// historyRootRelativeKey 把同一媒体库下的本地根目录归一化为 <库根名>/<相对路径>。
 func historyRootRelativeKey(mediaPath, rootPath string) string {
-	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(mediaPath), `\`, "/"))
+	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(norm.NFC.String(mediaPath)), `\`, "/"))
 	if clean == "" || clean == "." || clean == "/" {
 		return ""
 	}
-	var rootName, relative string
-	if root := strings.TrimSpace(rootPath); root != "" {
-		root = path.Clean(strings.ReplaceAll(root, `\`, "/"))
-		if root == "." || root == "/" {
-			return ""
-		}
-		prefix := strings.TrimSuffix(root, "/") + "/"
-		if !strings.HasPrefix(clean, prefix) {
-			return ""
-		}
-		rootName = path.Base(root)
-		relative = strings.TrimPrefix(clean, prefix)
-	} else {
-		parts := strings.SplitN(strings.TrimPrefix(clean, "/"), "/", 2)
-		if len(parts) != 2 {
-			return ""
-		}
-		rootName, relative = parts[0], parts[1]
+	root := strings.TrimSpace(norm.NFC.String(rootPath))
+	if root == "" {
+		return ""
 	}
+	root = path.Clean(strings.ReplaceAll(root, `\`, "/"))
+	if root == "." || root == "/" {
+		return ""
+	}
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	if !strings.HasPrefix(clean, prefix) {
+		return ""
+	}
+	rootName := path.Base(root)
+	relative := strings.TrimPrefix(clean, prefix)
 	if rootName == "" || relative == "" || relative == "." {
 		return ""
 	}
 	return "rootrel:" + strings.ToLower(rootName) + "/" + strings.ToLower(relative)
+}
+
+// historyRemoteRootRelativeKeys 为远端 Jellyfin 路径生成从长到短的后缀候选，
+// 兼容任意层级的挂载前缀（如 /japan/...、/media/japan/...、/vol1/1000/japan/...）。
+func historyRemoteRootRelativeKeys(mediaPath string) []string {
+	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(norm.NFC.String(mediaPath)), `\`, "/"))
+	trimmed := strings.TrimPrefix(clean, "/")
+	if trimmed == "" || trimmed == "." {
+		return nil
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 2 {
+		return nil
+	}
+	keys := make([]string, 0, len(parts)-1)
+	for start := 0; start < len(parts)-1; start++ {
+		if parts[start] == "" {
+			continue
+		}
+		keys = append(keys, "rootrel:"+strings.ToLower(strings.Join(parts[start:], "/")))
+	}
+	return keys
 }
 
 func (matcher historyMatcher) match(item historySourceItem) (string, bool) {
@@ -442,10 +717,24 @@ func (matcher historyMatcher) match(item historySourceItem) (string, bool) {
 		}
 	}
 	ambiguous := false
-	for _, keys := range groups {
+	for groupIndex, keys := range groups {
+		// rootrel 候选按从长到短（最具体到较短）逐级匹配，命中唯一候选即停止。
+		if groupIndex == 1 {
+			for _, key := range keys {
+				matches := matcher.keys[key]
+				if len(matches) == 1 {
+					return matches[0], false
+				}
+				if len(matches) > 1 {
+					ambiguous = true
+					break
+				}
+			}
+			continue
+		}
 		candidates := make(map[string]bool)
 		for _, key := range keys {
-			matches := matcher[key]
+			matches := matcher.keys[key]
 			if len(matches) > 1 {
 				ambiguous = true
 			}
@@ -465,45 +754,90 @@ func (matcher historyMatcher) match(item historySourceItem) (string, bool) {
 	return "", ambiguous
 }
 
-func (matcher historyMatcher) records(items []historySourceItem, result *historySyncResult, selection userstore.HistorySelection) []model.UserData {
-	type match struct {
-		id        string
-		ambiguous bool
+func mergeMultiVersionUserData(dst *model.UserData, src model.UserData) {
+	dst.PlayCount += src.PlayCount
+	dst.Played = dst.Played || src.Played
+	dst.IsFavorite = dst.IsFavorite || src.IsFavorite
+	if src.PlaybackPositionTicks > dst.PlaybackPositionTicks {
+		dst.PlaybackPositionTicks = src.PlaybackPositionTicks
 	}
-	matches := make([]match, len(items))
-	matchedCounts := make(map[string]int)
+	if src.LastPlayedDate != "" {
+		if dst.LastPlayedDate == "" {
+			dst.LastPlayedDate = src.LastPlayedDate
+		} else {
+			srcTime, srcErr := time.Parse(time.RFC3339Nano, src.LastPlayedDate)
+			dstTime, dstErr := time.Parse(time.RFC3339Nano, dst.LastPlayedDate)
+			if srcErr == nil && (dstErr != nil || srcTime.After(dstTime)) {
+				dst.LastPlayedDate = src.LastPlayedDate
+			}
+		}
+	}
+}
+
+func (matcher historyMatcher) records(items []historySourceItem, result *historySyncResult, selection userstore.HistorySelection) []model.UserData {
+	type resolved struct {
+		id         string
+		ambiguous  bool
+		value      model.UserData
+		hasData    bool
+		hasHistory bool
+	}
+	entries := make([]resolved, len(items))
+	matchedHistoryCounts := make(map[string]int)
 	for position, item := range items {
 		id, ambiguous := matcher.match(item)
-		matches[position] = match{id, ambiguous}
-		matchedCounts[id]++
+		entry := resolved{id: id, ambiguous: ambiguous}
+		if item.UserData != nil {
+			data := item.UserData
+			value := model.UserData{
+				ItemID: id, PlaybackPositionTicks: max(0, data.PlaybackPositionTicks),
+				PlayCount: max(0, data.PlayCount), Played: data.Played, IsFavorite: data.IsFavorite,
+			}
+			if data.LastPlayedDate != nil {
+				value.LastPlayedDate = *data.LastPlayedDate
+			}
+			entry.value = value
+			entry.hasData = true
+			entry.hasHistory = selection.HasItemData(value)
+			if !ambiguous && id != "" && entry.hasHistory {
+				matchedHistoryCounts[id]++
+			}
+		}
+		entries[position] = entry
 	}
 	var records []model.UserData
-	for position, item := range items {
-		if item.UserData == nil {
+	mergedIndex := make(map[string]int)
+	for _, entry := range entries {
+		if !entry.hasData {
 			continue
 		}
-		match := matches[position]
-		data := item.UserData
-		value := model.UserData{ItemID: match.id, PlaybackPositionTicks: max(0, data.PlaybackPositionTicks),
-			PlayCount: max(0, data.PlayCount), Played: data.Played, IsFavorite: data.IsFavorite}
-		if data.LastPlayedDate != nil {
-			value.LastPlayedDate = *data.LastPlayedDate
-		}
-		hasHistory := selection.HasItemData(value)
+		isMulti := matcher.multiSource[entry.id]
 		switch {
-		case match.ambiguous || (match.id != "" && matchedCounts[match.id] > 1):
-			if hasHistory {
+		case entry.ambiguous || (entry.id != "" && !isMulti && matchedHistoryCounts[entry.id] > 1):
+			if entry.hasHistory {
 				result.Ambiguous++
 			}
-		case match.id == "":
-			if hasHistory {
+		case entry.id == "":
+			if entry.hasHistory {
 				result.Unmatched++
 			}
 		default:
-			records = append(records, value)
-			if hasHistory {
-				result.Matched++
+			if !entry.hasHistory {
+				if matchedHistoryCounts[entry.id] == 0 {
+					if _, exists := mergedIndex[entry.id]; !exists {
+						mergedIndex[entry.id] = len(records)
+						records = append(records, entry.value)
+					}
+				}
+				continue
 			}
+			if idx, exists := mergedIndex[entry.id]; exists {
+				mergeMultiVersionUserData(&records[idx], entry.value)
+			} else {
+				mergedIndex[entry.id] = len(records)
+				records = append(records, entry.value)
+			}
+			result.Matched++
 		}
 	}
 	return records

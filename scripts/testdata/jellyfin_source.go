@@ -32,11 +32,23 @@ func main() {
 			}
 			fmt.Fprint(w, `{"Items":[{"Id":"fixture-item","Name":"ABC-123 API 测试","Path":"/old-media/ABC-123.mkv","Type":"Movie","UserData":{"Played":true,"PlayCount":4,"PlaybackPositionTicks":234500000,"IsFavorite":true,"LastPlayedDate":"2025-01-02T03:04:05Z"}}],"TotalRecordCount":1}`)
 		case "/jellyfin/Persons":
-			if query := r.URL.Query(); query.Get("UserId") != sourceUser || query.Get("IsFavorite") != "true" || query.Get("EnableUserData") != "true" {
+			query := r.URL.Query()
+			if query.Get("IsFavorite") == "true" {
+				if query.Get("UserId") != sourceUser || query.Get("EnableUserData") != "true" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				fmt.Fprint(w, `{"Items":[{"Id":"fixture-person","Name":"API Actor","UserData":{"IsFavorite":true}}],"TotalRecordCount":1}`)
+				return
+			}
+			if query.Get("EnableImages") != "true" {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			fmt.Fprint(w, `{"Items":[{"Id":"fixture-person","Name":"API Actor","UserData":{"IsFavorite":true}}],"TotalRecordCount":1}`)
+			fmt.Fprint(w, `{"Items":[{"Id":"fixture-person","Name":"API Actor","OriginalTitle":"Fixture Original","Overview":"Fixture Bio","PremiereDate":"1998-03-31T00:00:00Z","Tags":["JellyfinTag"],"ImageTags":{"Primary":"fixture-tag"}}],"TotalRecordCount":1}`)
+		case "/jellyfin/Items/fixture-person/Images/Primary":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

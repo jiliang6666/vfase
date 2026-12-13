@@ -1672,6 +1672,7 @@
                   <label><input type="checkbox" name="history-field" value="play_count" checked> 播放次数</label>
                   <label><input type="checkbox" name="history-field" value="last_played" checked> 最近观看时间</label>
                   <label><input type="checkbox" name="history-field" value="favorites" checked> 收藏</label>
+                  <label><input type="checkbox" name="history-field" value="people_profiles" checked> 人物资料与头像</label>
                 </div>
                 <p class="token-help" id="historyProfileHelp">仅同步影片或单集数据时，vfast 会为写入的记录保留新用户的 ID 和名称。勾选用户资料后，还会同步最近登录和活动时间。</p>
               </fieldset>
@@ -3833,7 +3834,7 @@
       try {
         const result = await api("/api/v1/jellyfin/history-sync", {method: "POST", token, body});
         if (token !== state.connectedToken) return;
-        setHistorySyncStatus(`同步完成。用户 ${result.users}，影片匹配 ${result.matched}，演员匹配 ${result.people_matched || 0}，写入 ${result.written}，未变化 ${result.unchanged}，保留本地 ${result.preserved}，未匹配 ${result.unmatched + (result.people_unmatched || 0)}，匹配不唯一 ${result.ambiguous + (result.people_ambiguous || 0)}。`);
+        setHistorySyncStatus(`同步完成。用户 ${result.users}，影片匹配 ${result.matched}，演员匹配 ${result.people_matched || 0}，人物资料 ${result.people_profiles_updated || 0}，头像 ${result.people_avatars_synced || 0}，写入 ${result.written}，未变化 ${result.unchanged}，保留本地 ${result.preserved}，未匹配 ${result.unmatched + (result.people_unmatched || 0)}，匹配不唯一 ${result.ambiguous + (result.people_ambiguous || 0)}。`);
         await refreshRuntimeStatus(token);
       } catch (error) {
         if (token === state.connectedToken) setHistorySyncStatus(error.message, true);

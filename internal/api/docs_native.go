@@ -249,11 +249,11 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	set("DELETE", "/api/v1/tokens/{id}", "吊销令牌并返回更新后的 item；重复吊销保持成功。", `{"item":{"id":"<token-id>","name":"NAS 播放器","role":"read","token_prefix":"vfast_...","can_copy":true,"created_at":1760000000,"revoked_at":1760000100}}`, id)
 	addErrors("DELETE", "/api/v1/tokens/{id}", notFound)
 	setBody("POST", "/api/v1/jellyfin/history-sync", "已启用源用户及匹配媒体的同步统计；written 和 preserved 可同时计数同一条目。",
-		`{"users":1,"matched":1,"written":1,"unchanged":0,"preserved":0,"unmatched":0,"ambiguous":0}`,
-		`{"url":"http://nas:8096","api_key":"<jellyfin-api-key>","fields":["playback_progress","favorites"]}`, false,
+		`{"users":1,"matched":1,"written":1,"unchanged":0,"preserved":0,"unmatched":0,"ambiguous":0,"people_profiles_updated":1,"people_avatars_synced":1}`,
+		`{"url":"http://nas:8096","api_key":"<jellyfin-api-key>","fields":["playback_progress","favorites","people_profiles"]}`, false,
 		body("url", "string", "Jellyfin HTTP(S) 服务地址，可带反向代理前缀。", true),
 		body("api_key", "string", "源 Jellyfin 管理 API Key，仅用于本次同步。", true),
-		body("fields", "string[]", "省略同步全部；显式指定时至少选一项：user_profiles、played、playback_progress、play_count、last_played、favorites。仅用户资料可在扫描前同步。媒体数据写入时会保留新用户的 ID 和名称；未选字段和本地修改保持原值。", false))
+		body("fields", "string[]", "省略同步全部；显式指定时至少选一项：user_profiles、played、playback_progress、play_count、last_played、favorites、people_profiles。仅用户资料可在扫描前同步。媒体数据写入时会保留新用户的 ID 和名称；未选字段和本地修改保持原值。", false))
 	addErrors("POST", "/api/v1/jellyfin/history-sync",
 		nativeDocError(CodeConflict, "已有同步、尚未扫描媒体库，或同步期间索引发生变化。"),
 		nativeDocError(CodeJellyfinSource, "源服务连接、认证或源数据读取失败。"))

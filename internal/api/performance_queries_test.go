@@ -261,7 +261,7 @@ func TestHistoryMatcherFromIndexMatchesLegacy(t *testing.T) {
 			t.Fatalf("matcher mismatch for %+v: legacy=%q/%v index=%q/%v", source, id, ambiguous, gotID, gotAmbiguous)
 		}
 	}
-	if len(newHistoryMatcherFromIndex(nil)) != 0 {
+	if len(newHistoryMatcherFromIndex(nil).keys) != 0 {
 		t.Fatal("nil index matcher should be empty")
 	}
 }

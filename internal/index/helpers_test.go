@@ -3,6 +3,7 @@ package index
 import (
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 
 	"vfast/internal/model"
@@ -92,5 +93,29 @@ func TestBase64Variants(t *testing.T) {
 	}
 	if _, err := decodeBase64("!!!"); err == nil {
 		t.Fatal("invalid base64 should fail")
+	}
+
+	// Simulate an unescaped '+' in a standard base64 cursor turning into ' ' in URL query parsing.
+	plusPayload := []byte(`{"sort":"people","key":">>>","id":"?>?"}`)
+	stdWithPlus := base64.RawStdEncoding.EncodeToString(plusPayload)
+	if !strings.Contains(stdWithPlus, "+") {
+		t.Fatalf("expected '+' in test standard base64 %q", stdWithPlus)
+	}
+	spaceCorrupted := strings.ReplaceAll(stdWithPlus, "+", " ")
+	decoded, err := decodeBase64(spaceCorrupted)
+	if err != nil || string(decoded) != string(plusPayload) {
+		t.Fatalf("decodeBase64(%q) = %q %v", spaceCorrupted, decoded, err)
+	}
+
+	cursor, err := encodeCursor(cursorPayload{Sort: sortPeople, Key: ">>>", ID: "?>?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(cursor, "+/=") {
+		t.Fatalf("encodeCursor emitted non-URL-safe base64: %q", cursor)
+	}
+	parsed, err := decodeCursor(cursor)
+	if err != nil || parsed.Key != ">>>" || parsed.ID != "?>?" {
+		t.Fatalf("decodeCursor(%q) = %+v %v", cursor, parsed, err)
 	}
 }

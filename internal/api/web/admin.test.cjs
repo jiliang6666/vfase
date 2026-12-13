@@ -1467,7 +1467,7 @@ test('管理员可以同步 Jellyfin 历史，完成后更新行为统计', asyn
   const fieldset = input('historyFields');
   const options = fieldset.querySelectorAll('input');
   assert.deepEqual(options.filter((option) => option.checked).map((option) => option.value),
-    ['user_profiles', 'played', 'playback_progress', 'play_count', 'last_played', 'favorites']);
+    ['user_profiles', 'played', 'playback_progress', 'play_count', 'last_played', 'favorites', 'people_profiles']);
   assert.equal(button.disabled, true);
   await harness.connect('write-token');
   assert.equal(button.disabled, true);
