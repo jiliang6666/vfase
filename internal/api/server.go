@@ -556,6 +556,8 @@ func (s *Server) Handler() http.Handler {
 
 	// 人物查询、作品、合作关系与图片。
 	s.route(mux, "GET /api/v1/people", s.require(accessRead, s.handlePeople))
+	// 字面路径与 /api/v1/people/{id} 共用前缀；错误方法由后者的无方法兜底返回 1008。
+	mux.HandleFunc("GET /api/v1/people/rankings", s.require(accessRead, s.handlePeopleRankings))
 	s.route(mux, "GET /api/v1/people/{id}", s.require(accessRead, s.handlePerson))
 	s.route(mux, "GET /api/v1/people/{id}/items", s.require(accessRead, s.handlePersonItems))
 	s.route(mux, "GET /api/v1/people/{id}/related", s.require(accessRead, s.handlePersonRelated))

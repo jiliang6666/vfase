@@ -147,6 +147,7 @@ curl 'http://127.0.0.1:8090/api/v1/items?limit=20&sort=added&order=desc' \
 | DELETE | `/api/v1/playback/transcodes/{sessionId}` | 读写或管理员，停止指定转码会话 |
 | GET | `/api/v1/analysis/status` | 只读，分析任务与特征数量 |
 | GET | `/api/v1/people` | 只读 |
+| GET | `/api/v1/people/rankings` | 只读，演员热度排名与标准统计（支持权重与分页） |
 | GET | `/api/v1/people/{id}` | 只读 |
 | GET | `/api/v1/people/{id}/items` | 只读 |
 | GET | `/api/v1/people/{id}/related` | 只读 |

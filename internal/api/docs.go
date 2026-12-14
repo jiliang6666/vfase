@@ -134,6 +134,7 @@ func apiDocumentation() []apiRouteDoc {
 		{"GET", "/api/v1/analysis/status", "原生", "特征分析状态", "read", "", "", "队列、特征与最近分析", "已实现"},
 		{"POST", "/api/v1/analysis/backfill", "原生", "补跑特征分析", "write Bearer", "", "", "入队数量", "已实现"},
 		{"GET", "/api/v1/people", "原生", "人物列表", "read", "q、library、limit、cursor", "", "人物分页", "已实现"},
+		{"GET", "/api/v1/people/rankings", "原生", "演员热度排名与统计", "read", "user_id、library、q、favorite、only_watched、min_plays、min_movies、play_count_weight、watched_minutes_weight、movie_count_weight、sort、order、limit、offset、page", "", "演员排名、播放次数/分钟/小时、影片数量、热度得分与汇总统计", "已实现"},
 		{"GET", "/api/v1/people/{id}", "原生", "人物详情", "read", "id", "", "人物资料", "已实现"},
 		{"GET", "/api/v1/people/{id}/items", "原生", "人物作品", "read", "id、limit", "", "人物与作品", "已实现"},
 		{"GET", "/api/v1/people/{id}/related", "原生", "人物关系", "read", "id、limit", "", "合作演员与相似人物", "已实现"},

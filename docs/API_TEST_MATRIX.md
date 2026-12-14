@@ -73,6 +73,7 @@
 | GET / DELETE | `/api/v1/playback/cache` | 查看磁盘占用、清除过期缓存、清理后继续读取活动分片 | 只读令牌不能清理 `1103` |
 | GET | `/api/v1/overview` | 记录原生与 Jellyfin 协商次数和平均耗时 | 无协商时返回零值 |
 | GET | `/api/v1/people` | 列表、关键词、分页 | 非法 limit `1001`、非法游标 `1006` |
+| GET | `/api/v1/people/rankings` | 播放次数/分钟/小时、影片数量、自定义权重、汇总与分页 | 非法参数 `1001`、越界/零权重 `1002`、`offset+page` 冲突 `1007`、方法不允许 `1008`、缺令牌 `1100` |
 | GET | `/api/v1/people/{id}` | 详情 | 不存在 `1200` |
 | GET | `/api/v1/people/{id}/items` | 跨库作品集、合法 limit 1/200 | 人物不存在 `1200`、非法或越界 limit `1001` |
 | GET | `/api/v1/people/{id}/related` | 合作演员、相似人物、合法 limit 1/200 | 不存在 `1200`、非法或越界 limit `1001` |

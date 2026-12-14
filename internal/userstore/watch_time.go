@@ -38,6 +38,50 @@ type WatchInterval struct {
 	Source              string `json:"source"`
 }
 
+// ItemPlaybackSummary 按条目汇总用户播放状态（播放次数、已看、收藏、最近观看时间）。
+type ItemPlaybackSummary struct {
+	PlayCount      int
+	Played         bool
+	IsFavorite     bool
+	LastPlayedDate string
+}
+
+// ItemPlaybackSummaries 按条目汇总播放次数、已看、收藏和最近观看时间。
+// userID 为空时汇总所有用户。
+func (s *Store) ItemPlaybackSummaries(ctx context.Context, userID string) (map[string]ItemPlaybackSummary, error) {
+	query := `
+SELECT item_id,
+       COALESCE(SUM(play_count), 0),
+       COALESCE(MAX(played), 0),
+       COALESCE(MAX(is_favorite), 0),
+       COALESCE(MAX(last_played_date), '')
+FROM jellyfin_user_data`
+	var args []any
+	if userID != "" {
+		query += " WHERE user_id = ?"
+		args = append(args, userID)
+	}
+	query += " GROUP BY item_id"
+	rows, err := s.reader().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read item playback summaries: %w", err)
+	}
+	defer rows.Close()
+	summaries := make(map[string]ItemPlaybackSummary)
+	for rows.Next() {
+		var itemID string
+		var summary ItemPlaybackSummary
+		var played, favorite int
+		if err := rows.Scan(&itemID, &summary.PlayCount, &played, &favorite, &summary.LastPlayedDate); err != nil {
+			return nil, fmt.Errorf("scan item playback summaries: %w", err)
+		}
+		summary.Played = played != 0
+		summary.IsFavorite = favorite != 0
+		summaries[itemID] = summary
+	}
+	return summaries, rows.Err()
+}
+
 // WatchTotals 按影片汇总观看毫秒数。userID 为空时汇总所有用户。
 func (s *Store) WatchTotals(ctx context.Context, userID string) (map[string]int64, error) {
 	query := `

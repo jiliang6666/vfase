@@ -78,6 +78,7 @@
 | `POST /api/v1/tokens` | admin Bearer | 生成随机只读、读写或管理员令牌 |
 | `DELETE /api/v1/tokens/{id}` | admin Bearer | 吊销令牌；重复调用幂等 |
 | `GET /api/v1/people` | read | 人物查询 |
+| `GET /api/v1/people/rankings` | read | 演员热度排名与标准统计（支持权重与分页） |
 | `GET /api/v1/people/{id}` | read | 人物详情 |
 | `GET /api/v1/people/{id}/user-data` | read | 读取指定用户的人物收藏状态 |
 | `PUT /api/v1/people/{id}/user-data` | write Bearer | 更新指定用户的人物收藏状态 |
@@ -258,6 +259,8 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 每个候选的 `recommendation` 对象包含 `id`、`source_item_id`、`item_id` 和从 `1` 起算的 `rank`，同一次响应的候选共用一个 `id`。从推荐入口播放时保留所选候选的对象，并在播放 `start` 上报中原样回传。
 
 `GET /api/v1/people` 接受 `q`、`library`、`limit`、`cursor`、`person_type`、`user_id` 和 `favorite`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}/items` 返回 `person` 和 `items`，`limit` 为 1–200、默认 200。`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`co_actors`、`similar_people`，`limit` 为 1–200、默认 20。非法或越界 `limit` 返回 HTTP 400 / `1001`。
+
+`GET /api/v1/people/rankings` 是标准演员热度排名与统计接口，供 AV Scrape、macOS 应用与 Direct Player 直接对接。统计每个演员的 `movie_count`、`played_movie_count`、`favorite_movie_count`、`play_count`、`watched_milliseconds`、`watched_minutes`、`watched_hours`、`average_rating`、`last_played_date`、`is_favorite`、`has_image`，并按 `play_count_weight`（默认 `0.5`）、`watched_minutes_weight`（默认 `0.35`）、`movie_count_weight`（默认 `0.15`）归一化计算 0–100 热度得分 `score` 及 `score_breakdown`。支持 `user_id`（`UserId` 别名，省略时汇总全部用户）、`library`、`q`、`favorite`、`only_watched`、`min_plays`、`min_movies`、`sort`（`score`/`play_count`/`watched_minutes`/`movie_count`/`played_movie_count`/`last_played`/`name`）、`order`（`asc`/`desc`）与分页参数 `limit`（1–200，默认 20）、`offset` 或 `page`（`offset` 与 `page` 互斥，同时传入返回 `1007`；三项权重全为 0 或越界返回 `1002`）。响应顶层附带归一化 `weights`、分页元信息（`total`、`page`、`total_pages`、`has_more`）与去重汇总 `summary`。
 
 `GET /api/v1/changes` 返回当前仍存在的条目增量与已提交的 `next_revision` 水位。新客户端应把上一次的 `next_revision` 作为 `after_revision`，它基于每次写入唯一递增的 `change_revision`，同一秒内多次更新不会漏报或重复；传入超前游标时 `next_revision` 不会倒退。旧参数 `since=<unix>` 仍兼容，语义为 `updated_at >= since`，可能重复返回同一秒的条目但不会漏报。`GET /api/v1/incomplete?limit=50` 返回缺失字段最多的条目。四个聚合接口返回 `data.items`，每项为 `{"value":"...","count":1}`，按计数降序排列。
 

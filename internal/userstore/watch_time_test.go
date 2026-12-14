@@ -269,4 +269,77 @@ func TestWatchTotalsUserTotalsAndIntervalsQueries(t *testing.T) {
 	if _, _, err := store.WatchIntervals(ctx, "", "", 10, 0); err == nil {
 		t.Fatal("expected WatchIntervals error on closed store")
 	}
+	if _, err := store.ItemPlaybackSummaries(ctx, ""); err == nil {
+		t.Fatal("expected ItemPlaybackSummaries error on closed store")
+	}
+}
+
+func TestItemPlaybackSummaries(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+
+	empty, err := store.ItemPlaybackSummaries(ctx, "")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty ItemPlaybackSummaries = %+v, err=%v", empty, err)
+	}
+
+	if err := store.PutUserData(ctx, model.UserData{
+		UserID:         DefaultUserID,
+		ItemID:         "item-1",
+		PlayCount:      3,
+		Played:         true,
+		IsFavorite:     false,
+		LastPlayedDate: "2026-01-10T10:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutUserData(ctx, model.UserData{
+		UserID:         "viewer-2",
+		ItemID:         "item-1",
+		PlayCount:      4,
+		Played:         false,
+		IsFavorite:     true,
+		LastPlayedDate: "2026-02-15T12:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutUserData(ctx, model.UserData{
+		UserID:         DefaultUserID,
+		ItemID:         "person-1",
+		IsFavorite:     true,
+		LastPlayedDate: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := store.ItemPlaybackSummaries(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("all summaries len = %d, want 2: %+v", len(all), all)
+	}
+	item1 := all["item-1"]
+	if item1.PlayCount != 7 || !item1.Played || !item1.IsFavorite || item1.LastPlayedDate != "2026-02-15T12:00:00Z" {
+		t.Fatalf("all item-1 = %+v", item1)
+	}
+	if !all["person-1"].IsFavorite || all["person-1"].PlayCount != 0 {
+		t.Fatalf("all person-1 = %+v", all["person-1"])
+	}
+
+	single, err := store.ItemPlaybackSummaries(ctx, DefaultUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single["item-1"].PlayCount != 3 || !single["item-1"].Played || single["item-1"].IsFavorite ||
+		single["item-1"].LastPlayedDate != "2026-01-10T10:00:00Z" {
+		t.Fatalf("single item-1 = %+v", single["item-1"])
+	}
+	other, err := store.ItemPlaybackSummaries(ctx, "viewer-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(other) != 1 || other["item-1"].PlayCount != 4 || other["item-1"].Played || !other["item-1"].IsFavorite {
+		t.Fatalf("viewer-2 summaries = %+v", other)
+	}
 }

@@ -634,6 +634,27 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		`{"items":[]}`, query("q", "string", "按人物名称搜索。"),
 		query("library", "string", "媒体库 ID，多个值以逗号分隔。"), limit, cursor)
 	addErrors("GET", "/api/v1/people", nativeDocError(CodeInvalidParam, "limit 不是整数。"), nativeDocError(CodeInvalidCursor, "分页游标无效。"))
+	set("GET", "/api/v1/people/rankings", "演员热度排名与标准统计接口。聚合每个演员的影片数量、已看/收藏影片数、播放次数、观看毫秒/分钟/小时、平均评分与最近观看时间，并按播放次数、观看分钟、影片数量的归一化权重计算 0–100 热度得分，支持多维筛选与分页。",
+		`{"user_id":"<user-id>","weights":{"play_count":0.5,"watched_minutes":0.35,"movie_count":0.15},"sort":"score","order":"desc","total":1,"limit":20,"offset":0,"page":1,"total_pages":1,"has_more":false,"summary":{"total_actors":1,"active_actors":1,"favorite_actors":0,"total_movies":3,"total_play_count":10,"total_watched_milliseconds":5400000,"total_watched_minutes":90,"total_watched_hours":1.5},"items":[{"rank":1,"id":"<person-id>","name":"Alice","has_image":true,"is_favorite":false,"movie_count":3,"played_movie_count":2,"favorite_movie_count":1,"play_count":10,"watched_milliseconds":5400000,"watched_minutes":90,"watched_hours":1.5,"average_rating":8.5,"last_played_date":"2026-02-03T04:05:06Z","score":100,"score_breakdown":{"play_count":50,"watched_minutes":35,"movie_count":15}}]}`,
+		query("user_id", "string", "用户 ID；省略时汇总所有用户。UserId 是兼容别名。"),
+		query("library", "string", "媒体库 ID，多个值以逗号分隔。"),
+		query("q", "string", "按演员姓名或原名模糊搜索。"),
+		query("favorite", "boolean", "按演员收藏状态筛选。"),
+		query("only_watched", "boolean", "设为 true 时仅返回有播放次数或观看时长的演员。"),
+		query("min_plays", "integer", "最小播放次数下限（>= 0）。"),
+		query("min_movies", "integer", "最小影片数量下限（>= 0）。"),
+		query("play_count_weight", "number", "播放次数权重（>= 0，默认 0.5）；三个权重归一化后计算得分。"),
+		query("watched_minutes_weight", "number", "播放分钟权重（>= 0，默认 0.35）。"),
+		query("movie_count_weight", "number", "影片数量权重（>= 0，默认 0.15）。"),
+		query("sort", "string", "排序字段：score（默认）、play_count、watched_minutes（兼容 watched_hours/watched_milliseconds）、movie_count、played_movie_count、last_played 或 name。"),
+		query("order", "string", "排序方向：asc 或 desc；name 默认 asc，其余默认 desc。"),
+		query("limit", "integer", "每页条数 1–200，默认 20。"),
+		query("offset", "integer", "起始偏移量（>= 0），与 page 互斥。"),
+		query("page", "integer", "1 起始页码（>= 1），与 offset 互斥。"))
+	addErrors("GET", "/api/v1/people/rankings",
+		nativeDocError(CodeInvalidParam, "权重、排序、布尔或分页参数格式非法。"),
+		nativeDocError(CodeOutOfRange, "limit、offset、page、min_plays、min_movies 或权重超出允许范围（含三项权重全为 0）。"),
+		nativeDocError(CodePaginationConflict, "同时传入了 offset 与 page。"))
 	set("GET", "/api/v1/people/{id}", "人物 ID、姓名、可选简介与出生日期等资料。", `{"id":"<person-id>","name":"Example","updated_at":1760000000}`, id)
 	addErrors("GET", "/api/v1/people/{id}", notFound)
 	set("GET", "/api/v1/people/{id}/items", "人物资料及其参演的条目。", `{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[]}`,
