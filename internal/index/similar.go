@@ -33,10 +33,138 @@ const (
 	similarityChannelCount
 )
 
-// SimilarFeedback 携带用户个人星级和推荐反馈，用于可选排序通道。
+// SimilarFeedback 携带用户个人星级、推荐接受率与显式负反馈，用于可选排序通道。
 type SimilarFeedback struct {
-	Ratings    map[string]float64 // itemID -> 1..5，可能为空
-	Acceptance map[string]float64 // itemID -> 0..1，可能为空
+	Ratings          map[string]float64  // itemID -> 1..5，可能为空
+	Acceptance       map[string]float64  // itemID -> 0..1，可能为空
+	HiddenItems      map[string]struct{} // itemID -> 隐藏
+	HiddenPeople     map[string]struct{} // 规范化演员 ID/名称 -> 隐藏
+	HiddenTags       map[string]struct{} // 规范化标签 -> 隐藏
+	HiddenGenres     map[string]struct{} // 规范化类型 -> 隐藏
+	PersonDownweight map[string]float64  // 规范化演员 ID/名称 -> (0,1) 乘数
+	TagDownweight    map[string]float64  // 规范化标签 -> (0,1) 乘数
+	GenreDownweight  map[string]float64  // 规范化类型 -> (0,1) 乘数
+}
+
+const minDislikePenaltyMultiplier = 0.05
+
+// IsHiddenItem 判断条目是否被显式负反馈规则隐藏。
+func (f SimilarFeedback) IsHiddenItem(item model.Item) bool {
+	if len(f.HiddenItems) > 0 {
+		if _, ok := f.HiddenItems[item.ID]; ok {
+			return true
+		}
+	}
+	if len(f.HiddenPeople) > 0 {
+		for _, ref := range item.People {
+			if !isActor(ref) {
+				continue
+			}
+			if key := strings.ToLower(strings.TrimSpace(ref.PersonID)); key != "" {
+				if _, ok := f.HiddenPeople[key]; ok {
+					return true
+				}
+			}
+			if key := strings.ToLower(strings.TrimSpace(ref.Name)); key != "" {
+				if _, ok := f.HiddenPeople[key]; ok {
+					return true
+				}
+			}
+		}
+	}
+	if len(f.HiddenTags) > 0 {
+		for _, tag := range item.Tags {
+			if key := strings.ToLower(strings.TrimSpace(tag)); key != "" {
+				if _, ok := f.HiddenTags[key]; ok {
+					return true
+				}
+			}
+		}
+	}
+	if len(f.HiddenGenres) > 0 {
+		for _, genre := range item.Genres {
+			if key := strings.ToLower(strings.TrimSpace(genre)); key != "" {
+				if _, ok := f.HiddenGenres[key]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// PenaltyMultiplier 计算显式降权规则对该条目的综合乘数，无命中时返回 1。
+func (f SimilarFeedback) PenaltyMultiplier(item model.Item) float64 {
+	if len(f.PersonDownweight) == 0 && len(f.TagDownweight) == 0 && len(f.GenreDownweight) == 0 {
+		return 1
+	}
+	multiplier := 1.0
+	if len(f.PersonDownweight) > 0 {
+		seen := make(map[string]struct{}, len(item.People))
+		for _, ref := range item.People {
+			if !isActor(ref) {
+				continue
+			}
+			factor := 1.0
+			matchedKey := ""
+			if key := strings.ToLower(strings.TrimSpace(ref.PersonID)); key != "" {
+				if w, ok := f.PersonDownweight[key]; ok && w > 0 && w < 1 {
+					factor = w
+					matchedKey = key
+				}
+			}
+			if matchedKey == "" {
+				if key := strings.ToLower(strings.TrimSpace(ref.Name)); key != "" {
+					if w, ok := f.PersonDownweight[key]; ok && w > 0 && w < 1 {
+						factor = w
+						matchedKey = key
+					}
+				}
+			}
+			if matchedKey != "" {
+				if _, dup := seen[matchedKey]; !dup {
+					seen[matchedKey] = struct{}{}
+					multiplier *= factor
+				}
+			}
+		}
+	}
+	if len(f.TagDownweight) > 0 {
+		seen := make(map[string]struct{}, len(item.Tags))
+		for _, tag := range item.Tags {
+			key := strings.ToLower(strings.TrimSpace(tag))
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			if w, ok := f.TagDownweight[key]; ok && w > 0 && w < 1 {
+				seen[key] = struct{}{}
+				multiplier *= w
+			}
+		}
+	}
+	if len(f.GenreDownweight) > 0 {
+		seen := make(map[string]struct{}, len(item.Genres))
+		for _, genre := range item.Genres {
+			key := strings.ToLower(strings.TrimSpace(genre))
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			if w, ok := f.GenreDownweight[key]; ok && w > 0 && w < 1 {
+				seen[key] = struct{}{}
+				multiplier *= w
+			}
+		}
+	}
+	if multiplier < minDislikePenaltyMultiplier {
+		return minDislikePenaltyMultiplier
+	}
+	return multiplier
 }
 
 // SimilarResult 是一条带解释的相似条目。
@@ -138,6 +266,9 @@ func (ix *Index) SimilarInLibraryFiltered(itemID string, limit int, libraryID st
 	seenActors := make(map[string]struct{})
 	for _, ordinal := range ordinals {
 		other := ix.items[ordinal]
+		if feedback.IsHiddenItem(other) {
+			continue
+		}
 		rawRating := feedback.Ratings[other.ID]
 		ratingValue, ratingSet := ratingChannelValue(rawRating)
 		acceptance, acceptanceSet := feedback.Acceptance[other.ID]
@@ -176,6 +307,10 @@ func (ix *Index) SimilarInLibraryFiltered(itemID string, limit int, libraryID st
 	for index := range candidates {
 		if candidates[index].duplicate {
 			candidates[index].score = 1
+			continue
+		}
+		if penalty := feedback.PenaltyMultiplier(ix.items[candidates[index].ordinal]); penalty < 1 {
+			candidates[index].score *= penalty
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {

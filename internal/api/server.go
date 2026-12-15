@@ -77,6 +77,10 @@ type Server struct {
 	settingsMu          sync.RWMutex
 	runtimeSettings     settings.Settings
 	librarySettings     atomic.Pointer[librarySettings]
+	workspaceWriteMu    sync.Mutex
+	workspaceRoots      atomic.Pointer[workspaceRootSettings]
+	fsTasks             *fsTaskRegistry
+	fsWG                sync.WaitGroup
 	scheduleMu          sync.Mutex
 	scheduleWG          sync.WaitGroup
 	scheduleJobs        sync.WaitGroup
@@ -181,6 +185,7 @@ func NewContext(ctx context.Context, cfg config.Config, store *catalog.Store, lo
 		analysisQueued:      make(map[string]struct{}),
 		events:              NewEventHub(),
 		tasks:               newTaskRegistry(),
+		fsTasks:             newFSTaskRegistry(),
 		transcoder:          transcodeMgr,
 		thumbnails:          thumbnail.New(filepath.Join(cfg.DataDir, "cache", "images"), 2048),
 		log:                 log,
@@ -196,6 +201,7 @@ func NewContext(ctx context.Context, cfg config.Config, store *catalog.Store, lo
 		schedules:           make(map[string]scheduledTask),
 	}
 	server.librarySettings.Store(server.loadLibrarySettings())
+	server.workspaceRoots.Store(server.loadWorkspaceRootSettings())
 	if analysisStore != nil && (cfg.Analysis.Workers > 0 || runtimeSettings.Analysis.AutoNew ||
 		runtimeSettings.Analysis.BackfillOnStart || runtimeSettings.Schedules.Analysis.Enabled) {
 		server.startAnalysisWorkers()
@@ -240,6 +246,12 @@ func (s *Server) CloseContext(ctx context.Context) error {
 	}
 	if err := waitGroupContext(ctx, &s.scheduleJobs); err != nil {
 		return fmt.Errorf("wait scheduled jobs: %w", err)
+	}
+	if s.fsTasks != nil {
+		s.fsTasks.cancelAll()
+	}
+	if err := waitGroupContext(ctx, &s.fsWG); err != nil {
+		return fmt.Errorf("wait fs tasks: %w", err)
 	}
 	if err := waitGroupContext(ctx, &s.scanWG); err != nil {
 		return fmt.Errorf("wait scans: %w", err)
@@ -504,6 +516,23 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "PUT /api/v1/library-settings/{id}", s.requireBearer(accessWrite, s.handleLibrarySettingsPut))
 	mux.HandleFunc("DELETE /api/v1/library-settings/{id}", s.requireBearer(accessWrite, s.handleLibrarySettingsDelete))
 
+	// 远程受管目录（NAS 工作目录白名单与异步文件操作，供 av_scrape 无挂载模式使用）。
+	s.route(mux, "GET /api/v1/fs/roots", s.requireBearer(accessWrite, s.handleFSRootsGet))
+	s.route(mux, "PUT /api/v1/fs/workspace-roots/{id}", s.requireBearer(accessWrite, s.handleFSWorkspaceRootPut))
+	mux.HandleFunc("DELETE /api/v1/fs/workspace-roots/{id}", s.requireBearer(accessWrite, s.handleFSWorkspaceRootDelete))
+	s.route(mux, "GET /api/v1/fs/list", s.requireBearer(accessWrite, s.handleFSList))
+	s.route(mux, "GET /api/v1/fs/stat", s.requireBearer(accessWrite, s.handleFSStat))
+	s.route(mux, "POST /api/v1/fs/mkdir", s.requireBearer(accessWrite, s.handleFSMkdir))
+	s.route(mux, "GET /api/v1/fs/file", s.requireBearer(accessWrite, s.handleFSFileGet))
+	mux.HandleFunc("PUT /api/v1/fs/file", s.requireBearer(accessWrite, s.handleFSFilePut))
+	mux.HandleFunc("DELETE /api/v1/fs/file", s.requireBearer(accessWrite, s.handleFSFileDelete))
+	s.route(mux, "POST /api/v1/fs/move", s.requireBearer(accessWrite, s.handleFSMove))
+	s.route(mux, "GET /api/v1/fs/tasks/{id}", s.requireBearer(accessWrite, s.handleFSTaskGet))
+	mux.HandleFunc("DELETE /api/v1/fs/tasks/{id}", s.requireBearer(accessWrite, s.handleFSTaskCancel))
+	s.route(mux, "POST /api/v1/fs/cover-prepare", s.requireBearer(accessWrite, s.handleFSCoverPrepare))
+	s.route(mux, "POST /api/v1/fs/extrafanart-reuse", s.requireBearer(accessWrite, s.handleFSExtrafanartReuse))
+	s.route(mux, "POST /api/v1/fs/cleanup", s.requireBearer(accessWrite, s.handleFSCleanup))
+
 	// 扫描需要写权限；状态查询只读。
 	s.route(mux, "POST /api/v1/scan", s.require(accessWrite, s.handleScanStart))
 	s.route(mux, "GET /api/v1/scan/{taskId}", s.require(accessRead, s.handleScanStatus))
@@ -529,6 +558,9 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/recommendations/attributions", s.require(accessRead, s.handleNativeRecommendationAttributions))
 	s.route(mux, "GET /api/v1/recommendations/feedback", s.require(accessRead, s.handleNativeRecommendationFeedback))
 	mux.HandleFunc("POST /api/v1/recommendations/feedback/rebuild", s.requireBearer(accessWrite, s.handleNativeRecommendationFeedbackRebuild))
+	s.route(mux, "GET /api/v1/recommendations/dislikes", s.require(accessRead, s.handleNativeRecommendationDislikesList))
+	mux.HandleFunc("POST /api/v1/recommendations/dislikes", s.requireBearer(accessWrite, s.handleNativeRecommendationDislikeUpsert))
+	s.route(mux, "DELETE /api/v1/recommendations/dislikes/{id}", s.requireBearer(accessWrite, s.handleNativeRecommendationDislikeDelete))
 	mux.HandleFunc("POST /api/v1/items/lookup", s.require(accessRead, s.handleNativeItemLookup))
 	// 原生播放协商、直放流、HLS Remux/转码、字幕与转码管理。
 	s.route(mux, "POST /api/v1/items/{id}/playback", s.require(accessRead, s.handleNativePlayback))

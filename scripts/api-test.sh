@@ -2889,6 +2889,126 @@ request DELETE "/api/v1/backups/$BACKUP_ID" "$ADMIN"
 expect_status 404 "backups delete missing"
 expect_code 1200 "backups delete missing"
 
+# 显式推荐负反馈（不感兴趣 / 降权 / 撤销）
+request GET /api/v1/recommendations/dislikes "$READ"
+expect_status 200 "recommendation dislikes list"
+expect_code 0 "recommendation dislikes list"
+expect_contains '"items":' "recommendation dislikes items"
+request GET '/api/v1/recommendations/dislikes?target_type=invalid' "$READ"
+expect_status 400 "recommendation dislikes invalid target_type"
+expect_code 1001 "recommendation dislikes invalid target_type"
+request POST /api/v1/recommendations/dislikes "$READ" "{\"target_type\":\"item\",\"target_key\":\"$ITEM_ID\"}"
+expect_status 403 "recommendation dislikes read forbidden"
+expect_code 1103 "recommendation dislikes read forbidden"
+request POST /api/v1/recommendations/dislikes "$WRITE_TOKEN" '{"target_type":"tag","target_key":"drama","action":"downweight","weight":1.5}'
+expect_status 400 "recommendation dislikes weight out of range"
+expect_code 1002 "recommendation dislikes weight out of range"
+request POST /api/v1/recommendations/dislikes "$WRITE_TOKEN" "{\"target_type\":\"item\",\"target_key\":\"$ITEM_ID\"}"
+expect_status 200 "recommendation dislikes create item hide"
+expect_code 0 "recommendation dislikes create item hide"
+expect_contains '"action":"hide"' "recommendation dislikes item default hide"
+DISLIKE_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$DISLIKE_ID" ] || fail "dislike id missing: $BODY"
+request POST /api/v1/recommendations/dislikes "$WRITE_TOKEN" '{"target_type":"tag","target_key":"Drama","target_label":"剧情"}'
+expect_status 200 "recommendation dislikes create tag downweight"
+expect_code 0 "recommendation dislikes create tag downweight"
+expect_contains '"action":"downweight"' "recommendation dislikes tag default downweight"
+TAG_DISLIKE_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$TAG_DISLIKE_ID" ] || fail "tag dislike id missing: $BODY"
+request DELETE "/api/v1/recommendations/dislikes/$DISLIKE_ID" "$WRITE_TOKEN"
+expect_status 200 "recommendation dislikes delete"
+expect_code 0 "recommendation dislikes delete"
+expect_contains '"deleted":true' "recommendation dislikes deleted"
+request DELETE "/api/v1/recommendations/dislikes/$DISLIKE_ID" "$WRITE_TOKEN"
+expect_status 404 "recommendation dislikes delete missing"
+expect_code 1200 "recommendation dislikes delete missing"
+request DELETE "/api/v1/recommendations/dislikes/$TAG_DISLIKE_ID" "$WRITE_TOKEN"
+expect_status 200 "recommendation dislikes cleanup tag"
+expect_code 0 "recommendation dislikes cleanup tag"
+
+# 远程受管目录（/api/v1/fs/*）：白名单工作目录、防越界、列表/读写、异步移动、服务端封面裁剪复用、清理
+FS_DL_DIR="$TMP/fs-downloads"
+FS_OUT_DIR="$TMP/fs-output"
+mkdir -p "$FS_DL_DIR/SSIS-900" "$FS_OUT_DIR"
+printf 'remote-video-bytes' > "$FS_DL_DIR/SSIS-900/SSIS-900.mp4"
+
+request GET /api/v1/fs/roots "$READ"
+expect_status 403 "fs roots read forbidden"
+expect_code 1103 "fs roots read forbidden"
+
+request PUT /api/v1/fs/workspace-roots/downloads "$WRITE_TOKEN" "{\"name\":\"下载目录\",\"path\":\"$FS_DL_DIR\"}"
+expect_status 200 "fs workspace root put downloads"
+expect_code 0 "fs workspace root put downloads"
+expect_contains '"id":"downloads"' "fs workspace root downloads listed"
+
+request PUT /api/v1/fs/workspace-roots/output "$WRITE_TOKEN" "{\"name\":\"输出目录\",\"path\":\"$FS_OUT_DIR\"}"
+expect_status 200 "fs workspace root put output"
+expect_code 0 "fs workspace root put output"
+
+request PUT /api/v1/fs/workspace-roots/bad "$WRITE_TOKEN" '{"name":"root","path":"/"}'
+expect_status 400 "fs workspace root reject root dir"
+expect_code 1001 "fs workspace root reject root dir"
+
+request GET "/api/v1/fs/list?path=%2Fetc" "$WRITE_TOKEN"
+expect_status 400 "fs list outside whitelist rejected"
+expect_code 1404 "fs list outside whitelist rejected"
+
+request GET "/api/v1/fs/list?path=$FS_DL_DIR&recursive=true" "$WRITE_TOKEN"
+expect_status 200 "fs list recursive"
+expect_code 0 "fs list recursive"
+expect_contains 'SSIS-900.mp4' "fs list contains video"
+
+request POST /api/v1/fs/mkdir "$WRITE_TOKEN" "{\"path\":\"$FS_OUT_DIR/ActorZ/SSIS-900\"}"
+expect_status 200 "fs mkdir"
+expect_code 0 "fs mkdir"
+
+printf '<movie><sorttitle>SSIS-900</sorttitle></movie>' > "$TMP/fs-sample.nfo"
+request_file PUT "/api/v1/fs/file?path=$FS_OUT_DIR/ActorZ/SSIS-900/movie.nfo" "$WRITE_TOKEN" "application/xml" "$TMP/fs-sample.nfo"
+expect_status 200 "fs file put"
+expect_code 0 "fs file put"
+
+request GET "/api/v1/fs/file?path=$FS_OUT_DIR/ActorZ/SSIS-900/movie.nfo" "$WRITE_TOKEN"
+expect_status 200 "fs file get"
+expect_contains 'SSIS-900' "fs file get body"
+
+request POST /api/v1/fs/move "$WRITE_TOKEN" "{\"source\":\"$FS_DL_DIR/SSIS-900/SSIS-900.mp4\",\"destination\":\"$FS_OUT_DIR/ActorZ/SSIS-900/SSIS-900.mp4\",\"overwrite\":false}"
+expect_status 200 "fs async move start"
+expect_code 0 "fs async move start"
+FS_TASK_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$FS_TASK_ID" ] || fail "fs move task id missing: $BODY"
+
+FS_MOVED=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  request GET "/api/v1/fs/tasks/$FS_TASK_ID" "$WRITE_TOKEN"
+  expect_status 200 "fs task poll"
+  expect_code 0 "fs task poll"
+  case "$BODY" in
+    *'"state":"succeeded"'*) FS_MOVED=1; break ;;
+    *'"state":"failed"'*) fail "fs move task failed: $BODY" ;;
+  esac
+  sleep 0.1
+done
+[ "$FS_MOVED" = "1" ] || fail "fs move task did not succeed: $BODY"
+[ -f "$FS_OUT_DIR/ActorZ/SSIS-900/SSIS-900.mp4" ] || fail "fs moved file missing"
+[ ! -f "$FS_DL_DIR/SSIS-900/SSIS-900.mp4" ] || fail "fs source file should be gone"
+
+request POST /api/v1/fs/cover-prepare "$WRITE_TOKEN" "{\"source_folders\":[\"$FS_DL_DIR/SSIS-900\"],\"target_folder\":\"$FS_OUT_DIR/ActorZ/SSIS-900\",\"crop_mode\":\"right_half\"}"
+expect_status 200 "fs cover-prepare none"
+expect_code 0 "fs cover-prepare none"
+expect_contains '"reused":false' "fs cover-prepare reused false"
+
+request POST /api/v1/fs/cleanup "$WRITE_TOKEN" "{\"action\":\"delete_source_upward\",\"source_path\":\"$FS_DL_DIR/SSIS-900/SSIS-900.mp4\",\"target_path\":\"$FS_OUT_DIR/ActorZ/SSIS-900/SSIS-900.mp4\",\"movie_folder\":\"$FS_DL_DIR\",\"success_folder\":\"$FS_OUT_DIR\",\"extensions\":[\".mp4\"],\"delete_source_size_mb\":100}"
+expect_status 200 "fs cleanup delete_source_upward"
+expect_code 0 "fs cleanup delete_source_upward"
+[ ! -d "$FS_DL_DIR/SSIS-900" ] || fail "fs empty source folder should be removed"
+
+request DELETE /api/v1/fs/workspace-roots/downloads "$WRITE_TOKEN"
+expect_status 200 "fs workspace root delete downloads"
+expect_code 0 "fs workspace root delete downloads"
+request DELETE /api/v1/fs/workspace-roots/output "$WRITE_TOKEN"
+expect_status 200 "fs workspace root delete output"
+expect_code 0 "fs workspace root delete output"
+
 request DELETE "/api/v1/tokens/$WRITE_TOKEN_ID" "$ADMIN"
 expect_status 200 "revoke write token"
 expect_code 0 "revoke write token"

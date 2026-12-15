@@ -295,7 +295,11 @@ func (ix *Index) applyRecommendationAdjustments(candidates []similarityCandidate
 		item := ix.items[candidate.ordinal]
 		quality := qualityScore(item)
 		freshness := freshnessScore(item, now, halfLife)
-		candidate.score = (base + qualityWeight*quality + freshnessWeight*freshness) / total
+		score := (base + qualityWeight*quality + freshnessWeight*freshness) / total
+		if penalty := options.Feedback.PenaltyMultiplier(item); penalty < 1 {
+			score *= penalty
+		}
+		candidate.score = score
 	}
 }
 
@@ -487,6 +491,9 @@ func (ix *Index) recommendCandidateOrdinals(seedOrdinals []int, options Recommen
 			if _, ok := options.Exclude[item.ID]; ok {
 				continue
 			}
+		}
+		if options.Feedback.IsHiddenItem(item) {
+			continue
 		}
 		if library != nil && !library.contains(ordinal) {
 			continue

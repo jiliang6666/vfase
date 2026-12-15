@@ -26,6 +26,8 @@ type Config struct {
 	Tokens Tokens `json:"tokens"`
 	// Libraries 是逻辑媒体库配置。
 	Libraries []Library `json:"libraries"`
+	// WorkspaceRoots 是允许远程文件接口访问的额外工作目录（如下载目录、失败目录）。
+	WorkspaceRoots []WorkspaceRoot `json:"workspace_roots,omitempty"`
 	// Sidecar 控制 sidecar 读写行为。
 	Sidecar Sidecar `json:"sidecar"`
 	// Scan 控制扫描并发。
@@ -53,6 +55,13 @@ type Library struct {
 
 // IsEnabled 的默认值为 true，只有显式 false 才关闭。
 func (l Library) IsEnabled() bool { return l.Enabled == nil || *l.Enabled }
+
+// WorkspaceRoot 是允许通过 /api/v1/fs/* 浏览和操作的受管工作目录（如下载目录、失败归档目录）。
+type WorkspaceRoot struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
 
 // Sidecar 控制权威格式与需要生成的目标格式。
 type Sidecar struct {
@@ -196,6 +205,9 @@ func (c Config) Validate() error {
 	if err := ValidateLibraries(c.Libraries); err != nil {
 		return err
 	}
+	if err := ValidateWorkspaceRoots(c.WorkspaceRoots); err != nil {
+		return err
+	}
 	analysis := c.Analysis
 	if analysis.Workers == 0 {
 		analysis.Workers = 1
@@ -258,6 +270,39 @@ func ValidateLibraries(libraries []Library) error {
 			}
 			roots = append(roots, clean)
 		}
+	}
+	return nil
+}
+
+// ValidateWorkspaceRoots 校验远程工作目录白名单。
+func ValidateWorkspaceRoots(roots []WorkspaceRoot) error {
+	seenID := make(map[string]struct{}, len(roots))
+	seenPath := make(map[string]struct{}, len(roots))
+	for _, root := range roots {
+		if root.ID == "" {
+			return errors.New("workspace_root.id 不能为空")
+		}
+		if !validID(root.ID) {
+			return fmt.Errorf("workspace_root.id %q 只能包含字母、数字、下划线与连字符", root.ID)
+		}
+		if _, ok := seenID[root.ID]; ok {
+			return fmt.Errorf("workspace_root.id %q 重复", root.ID)
+		}
+		seenID[root.ID] = struct{}{}
+		if strings.TrimSpace(root.Name) == "" {
+			return fmt.Errorf("workspace_root %s 的名称不能为空", root.ID)
+		}
+		clean := norm.NFC.String(filepath.Clean(root.Path))
+		if !filepath.IsAbs(clean) || strings.ContainsRune(root.Path, 0) {
+			return fmt.Errorf("workspace_root %s 的路径必须是有效的绝对路径: %q", root.ID, root.Path)
+		}
+		if clean == string(filepath.Separator) || clean == filepath.VolumeName(clean)+string(filepath.Separator) {
+			return fmt.Errorf("workspace_root %s 不能直接暴露系统根目录: %q", root.ID, root.Path)
+		}
+		if _, ok := seenPath[clean]; ok {
+			return fmt.Errorf("工作目录路径重复: %q", clean)
+		}
+		seenPath[clean] = struct{}{}
 	}
 	return nil
 }

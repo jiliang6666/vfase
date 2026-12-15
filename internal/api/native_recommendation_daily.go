@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"net/http"
+	"sort"
 	"time"
 
 	"vfast/internal/index"
@@ -54,7 +55,7 @@ func (s *Server) handleRecommendationDaily(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	s.respondDailyRecommendation(w, context, day, cache)
+	s.respondDailyRecommendation(w, ix, context, day, cache)
 }
 
 // buildDailyRecommendation 计算当天的推荐并写入缓存。
@@ -83,9 +84,10 @@ func (s *Server) buildDailyRecommendation(r *http.Request, ix *index.Index, cont
 	return cache, nil
 }
 
-// respondDailyRecommendation 输出当天的推荐；已经看掉的条目会被剔除。
-func (s *Server) respondDailyRecommendation(w http.ResponseWriter, context *recommendationContext, day string, cache dailyRecommendationCache) {
-	items := filterDailyItems(cache.Items, context.exclude)
+// respondDailyRecommendation 输出当天的推荐；已经看掉或被负反馈隐藏的条目会被剔除，
+// 命中降权规则的条目稳定沉底而不打乱其它未受影响条目的顺序。
+func (s *Server) respondDailyRecommendation(w http.ResponseWriter, ix *index.Index, context *recommendationContext, day string, cache dailyRecommendationCache) {
+	items := filterAndAdjustDailyItems(ix, cache.Items, context.exclude, context.feedback)
 	indices := paginateEntries(len(items), context.offset, context.limit)
 	selected := make([]nativeRecommendationItemView, 0, len(indices))
 	for _, position := range indices {
@@ -134,17 +136,40 @@ func dailyRotationOffset(day string, window int) int {
 	return int(hash.Sum64() % uint64(window))
 }
 
-// filterDailyItems 剔除当天已经看掉的条目。
-func filterDailyItems(items []nativeRecommendationItemView, exclude map[string]struct{}) []nativeRecommendationItemView {
-	if len(exclude) == 0 {
-		return items
+// filterAndAdjustDailyItems 剔除当天已看或被负反馈隐藏的条目，并将命中降权规则的条目稳定沉底。
+func filterAndAdjustDailyItems(ix *index.Index, items []nativeRecommendationItemView, exclude map[string]struct{}, feedback index.SimilarFeedback) []nativeRecommendationItemView {
+	type dailyEntry struct {
+		view    nativeRecommendationItemView
+		penalty float64
 	}
-	kept := make([]nativeRecommendationItemView, 0, len(items))
-	for _, item := range items {
-		if _, ok := exclude[item.Item.ID]; ok {
+	entries := make([]dailyEntry, 0, len(items))
+	hasPenalty := false
+	for _, entry := range items {
+		if _, ok := exclude[entry.Item.ID]; ok {
 			continue
 		}
-		kept = append(kept, item)
+		penalty := 1.0
+		if ix != nil {
+			if full, ok := ix.Item(entry.Item.ID); ok {
+				if feedback.IsHiddenItem(full) {
+					continue
+				}
+				penalty = feedback.PenaltyMultiplier(full)
+				if penalty < 1 {
+					hasPenalty = true
+				}
+			}
+		}
+		entries = append(entries, dailyEntry{view: entry, penalty: penalty})
+	}
+	if hasPenalty {
+		sort.SliceStable(entries, func(i, j int) bool {
+			return entries[i].penalty > entries[j].penalty
+		})
+	}
+	kept := make([]nativeRecommendationItemView, 0, len(entries))
+	for _, entry := range entries {
+		kept = append(kept, entry.view)
 	}
 	return kept
 }

@@ -281,6 +281,55 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	details["DELETE /api/v1/library-settings/{id}"] = libraryDelete
 	addErrors("DELETE", "/api/v1/library-settings/{id}",
 		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"), nativeDocError(CodeConflict, "正在扫描时不能删除媒体库。"))
+
+	// 远程受管目录（NAS 工作目录白名单与异步文件操作）。
+	fsRootsResp := `{"roots":[{"id":"downloads","name":"下载目录","path":"/volume1/downloads","kind":"workspace","exists":true}],"workspace_roots":[{"id":"downloads","name":"下载目录","path":"/volume1/downloads","exists":true}]}`
+	set("GET", "/api/v1/fs/roots", "列出允许访问的 NAS 根目录（媒体库根目录 + 工作目录白名单）。", fsRootsResp)
+	setBody("PUT", "/api/v1/fs/workspace-roots/{id}", "新增或更新远程工作目录白名单。", fsRootsResp,
+		`{"name":"下载目录","path":"/volume1/downloads"}`, false,
+		path("id", "工作目录 ID，只允许字母、数字、下划线和连字符。"),
+		body("name", "string", "显示名称。", true),
+		body("path", "string", "NAS 服务端绝对路径。", true))
+	set("DELETE", "/api/v1/fs/workspace-roots/{id}", "从工作目录白名单移除指定目录。", fsRootsResp,
+		path("id", "工作目录 ID。"))
+	set("GET", "/api/v1/fs/list", "浏览或递归扫描允许根目录下的子目录与文件，附带未完成下载占位目录列表。",
+		`{"path":"/volume1/downloads","root":"/volume1/downloads","parent":"","entries":[],"incomplete_dirs":[]}`,
+		query("path", "string", "目标 NAS 绝对路径。"),
+		query("recursive", "boolean", "是否递归扫描，默认 false。"),
+		query("dirs_only", "boolean", "仅返回子目录，默认 false。"),
+		query("ignore_path", "string", "递归扫描时跳过的目录绝对路径。"))
+	set("GET", "/api/v1/fs/stat", "查询受管路径的元数据（存在性、大小、mtime、device/inode）。",
+		`{"exists":true,"path":"/volume1/downloads/a.mp4","is_dir":false,"is_regular":true,"size":1024,"mtime":1760000000,"device":1,"inode":2}`,
+		query("path", "string", "目标 NAS 绝对路径。"))
+	setBody("POST", "/api/v1/fs/mkdir", "在允许根目录内递归创建目录。", `{"path":"/volume1/japan/Actor/SSIS-001","created":true}`,
+		`{"path":"/volume1/japan/Actor/SSIS-001"}`, false,
+		body("path", "string", "目标目录绝对路径。", true))
+	set("GET", "/api/v1/fs/file", "读取受管目录内小文件（上限 50 MiB，如 NFO、封面）。", `""`,
+		query("path", "string", "目标文件绝对路径。"))
+	set("PUT", "/api/v1/fs/file", "原子写入受管目录内小文件（上限 50 MiB）。",
+		`{"path":"/volume1/japan/Actor/SSIS-001/movie.nfo","size":512,"mtime":1760000000}`,
+		query("path", "string", "目标文件绝对路径。"))
+	set("DELETE", "/api/v1/fs/file", "删除允许根目录内的文件或目录（禁止删除根目录本身）。",
+		`{"path":"/volume1/downloads/old.nfo","deleted":true}`,
+		query("path", "string", "目标绝对路径。"),
+		query("recursive", "boolean", "目标为目录时是否递归删除。"))
+	fsTaskResp := `{"task":{"id":"fs-0123","kind":"move","state":"queued","source":"/volume1/downloads/a.mp4","destination":"/volume1/japan/a.mp4","cross_volume":false,"bytes_copied":0,"bytes_total":1024,"percent":0,"created_at":1760000000,"updated_at":1760000000}}`
+	setBody("POST", "/api/v1/fs/move", "启动异步移动任务（同卷秒移、跨卷本地直拷并推送 SSE 进度）。", fsTaskResp,
+		`{"source":"/volume1/downloads/a.mp4","destination":"/volume1/japan/a.mp4","overwrite":false}`, false,
+		body("source", "string", "源绝对路径。", true),
+		body("destination", "string", "目标绝对路径。", true),
+		body("overwrite", "boolean", "目标存在时是否覆盖，默认 false。", false))
+	set("GET", "/api/v1/fs/tasks/{id}", "查询异步文件任务进度与终态。", fsTaskResp, path("id", "文件任务 ID。"))
+	set("DELETE", "/api/v1/fs/tasks/{id}", "取消正在运行的异步文件任务并清理目标临时文件。", fsTaskResp, path("id", "文件任务 ID。"))
+	setBody("POST", "/api/v1/fs/cover-prepare", "服务端直接复用源目录封面并完成裁剪、水印与原子提交（不经 Mac 端）。",
+		`{"reused":true,"source":"/volume1/downloads/SSIS-001/fanart.jpg","target_folder":"/volume1/japan/Actor/SSIS-001","width":800,"height":538,"poster_width":378,"poster_height":538}`,
+		`{"source_folders":["/volume1/downloads/SSIS-001"],"target_folder":"/volume1/japan/Actor/SSIS-001","crop_mode":"right_half","watermark_switch":true,"watermark_leak":false,"watermark_sub":true}`, false)
+	setBody("POST", "/api/v1/fs/extrafanart-reuse", "服务端直接校验并复用源目录剧照，或清理目标目录无效占位图。",
+		`{"reused":true,"count":4}`,
+		`{"source_dir":"/volume1/downloads/SSIS-001/extrafanart","target_dir":"/volume1/japan/Actor/SSIS-001/extrafanart","count":4,"placeholder_max_size":3000}`, false)
+	setBody("POST", "/api/v1/fs/cleanup", "服务端执行目录整理（arrange）、向上删空源目录（delete_source_upward）或批次收尾清理（batch_cleanup）。",
+		`{"files_removed":1,"folders_removed":1,"removed_paths":[]}`,
+		`{"action":"batch_cleanup","movie_folder":"/volume1/downloads","extensions":[".mp4"],"ignore_file_size_mb":100,"delete_source_switch":true,"delete_source_size_mb":100}`, false)
 	setBody("POST", "/api/v1/scan", "异步扫描任务，status 初始为 running；通过扫描任务状态接口查询进展。",
 		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"percent":0,"started_at":1760000000}`,
 		`{"library":"library"}`, false,
@@ -474,6 +523,27 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	set("POST", "/api/v1/recommendations/feedback/rebuild", "按当前曝光与归因数据重建候选接受率与种子点击率，返回重建后的统计。",
 		`{"items":[{"item_id":"<item-id>","impressions":12,"clicks":4,"score":0.357}],"seeds":[{"source_item_id":"<seed-id>","impressions":12,"clicks":4,"ctr":0.357}],"generated_at":1760000000}`)
 	addErrors("POST", "/api/v1/recommendations/feedback/rebuild", nativeDocError(CodeInternal, "反馈统计重建失败。"))
+	dislikeItem := `{"id":"rd_01","user_id":"<user-id>","target_type":"tag","target_key":"中字","target_label":"中字","action":"downweight","weight":0.35,"created_at":1760000000,"updated_at":1760000000}`
+	set("GET", "/api/v1/recommendations/dislikes", "列出当前用户在推荐中配置的屏蔽与降权规则，可选按 target_type 筛选。",
+		`{"user_id":"<user-id>","items":[`+dislikeItem+`]}`,
+		query("user_id", "string", "用户 ID；省略时使用默认用户。"),
+		query("target_type", "string", "可选：item、person、tag 或 genre。"))
+	addErrors("GET", "/api/v1/recommendations/dislikes", nativeDocError(CodeInvalidParam, "用户不存在或 target_type 非法。"))
+	setBody("POST", "/api/v1/recommendations/dislikes", "新增或更新一条显式推荐负反馈规则。按影片默认 hide（隐藏），按演员/标签/类型默认 downweight（降权 0.35）。",
+		`{"item":`+dislikeItem+`}`,
+		`{"target_type":"tag","target_key":"中字","target_label":"中字","action":"downweight","weight":0.35}`, true,
+		body("user_id", "string", "用户 ID；省略时使用默认用户。", false),
+		body("target_type", "string", "item、person、tag 或 genre。", true),
+		body("target_key", "string", "目标条目 ID、演员名/ID、标签或类型。", true),
+		body("target_label", "string", "展示名称；省略时默认取 target_key 或条目片名。", false),
+		body("action", "string", "hide 或 downweight；省略时 item 默认 hide，其余默认 downweight。", false),
+		body("weight", "number", "仅 downweight 有效，范围 (0, 1)，默认 0.35。", false))
+	addErrors("POST", "/api/v1/recommendations/dislikes",
+		nativeDocError(CodeInvalidParam, "用户不存在或字段非法。"),
+		nativeDocError(CodeOutOfRange, "weight 超出 (0, 1) 范围。"))
+	set("DELETE", "/api/v1/recommendations/dislikes/{id}", "按规则 ID 撤销推荐负反馈；撤销后下一次推荐立即恢复。",
+		`{"id":"rd_01","deleted":true}`, id)
+	addErrors("DELETE", "/api/v1/recommendations/dislikes/{id}", notFound)
 	setBody("PUT", "/api/v1/items/{id}/user-data", "部分更新条目的观看数据；未提交字段保持原值。",
 		`{"user_id":"<user-id>","item_id":"<item-id>","playback_position_ticks":420000000,"played":false,"is_favorite":true,"rating":2.5,"play_count":1,"last_played_date":"2026-02-03T04:05:06Z","updated_at":1760000000}`,
 		`{"playback_position_ticks":420000000,"is_favorite":true,"rating":2.5}`, true, id,

@@ -73,6 +73,14 @@ const expectedIds = [
   'libraryName',
   'libraryRoots',
   'librarySettingsStatus',
+  'workspaceRootEditorStatus',
+  'workspaceRootForm',
+  'workspaceRootId',
+  'workspaceRootList',
+  'workspaceRootName',
+  'workspaceRootPath',
+  'workspaceRootStatus',
+  'saveWorkspaceRoot',
   'refreshTokens',
   'scanAllLibraries',
   'refreshMovies',
@@ -165,6 +173,8 @@ const expectedIds = [
 const expectedApiPaths = [
   '/api/v1/analysis/backfill',
   '/api/v1/api-docs',
+  '/api/v1/fs/roots',
+  '/api/v1/fs/workspace-roots/',
   '/api/v1/library-settings',
   '/api/v1/movies',
   '/api/v1/movies/',
@@ -743,6 +753,21 @@ function buildDocument(html) {
   add(libraryForm, 'p', 'libraryEditorStatus');
   add(libraryForm, 'button', 'saveLibrary', {type: 'submit'});
   add(libraryForm, 'button', 'resetLibrary', {type: 'button'});
+
+  const workspaceListPanel = add(libraries, 'section', '');
+  add(workspaceListPanel, 'p', 'workspaceRootStatus');
+  add(workspaceListPanel, 'div', 'workspaceRootList');
+  const workspaceEditor = add(libraries, 'section', '');
+  add(workspaceEditor, 'h3', 'workspaceRootEditorTitle');
+  add(workspaceEditor, 'p', 'workspaceRootEditorMeta');
+  add(workspaceEditor, 'button', 'newWorkspaceRoot', {type: 'button'});
+  const workspaceForm = add(workspaceEditor, 'form', 'workspaceRootForm');
+  add(workspaceForm, 'input', 'workspaceRootId', {type: 'text'});
+  add(workspaceForm, 'input', 'workspaceRootName', {type: 'text'});
+  add(workspaceForm, 'input', 'workspaceRootPath', {type: 'text'});
+  add(workspaceForm, 'p', 'workspaceRootEditorStatus');
+  add(workspaceForm, 'button', 'saveWorkspaceRoot', {type: 'submit'});
+  add(workspaceForm, 'button', 'resetWorkspaceRoot', {type: 'button'});
 
   const movies = add(main, 'section', 'movies');
   add(movies, 'input', 'movieSearch', {type: 'search'});
@@ -2567,4 +2592,49 @@ test('影片页渲染容器、分辨率与音字幕轨摘要', async () => {
   assert.match(text, /4K HEVC/);
   assert.match(text, /AAC/);
   assert.match(text, /1字幕/);
+});
+
+test('媒体库页支持增删改远程工作目录白名单', async () => {
+  let workspaceRoots = [
+    {id: 'downloads', name: '下载目录', path: '/volume1/downloads', exists: true}
+  ];
+  const harness = createHarness(async (call) => {
+    if (call.url === '/api/v1/settings') return jsonResponse({settings: sampleSettings, runtime: {}});
+    if (call.url === '/api/v1/library-settings') return jsonResponse({libraries: []});
+    if (call.url === '/api/v1/fs/roots' && call.method === 'GET') {
+      return jsonResponse({roots: [], workspace_roots: workspaceRoots});
+    }
+    if (call.url === '/api/v1/fs/workspace-roots/failed' && call.method === 'PUT') {
+      const payload = JSON.parse(call.body);
+      workspaceRoots = [...workspaceRoots, {id: 'failed', name: payload.name, path: payload.path, exists: true}];
+      return jsonResponse({roots: [], workspace_roots: workspaceRoots});
+    }
+    if (call.url === '/api/v1/fs/workspace-roots/downloads' && call.method === 'DELETE') {
+      workspaceRoots = workspaceRoots.filter((item) => item.id !== 'downloads');
+      return jsonResponse({roots: [], workspace_roots: workspaceRoots});
+    }
+    throw new Error(`未处理请求 ${call.method} ${call.url}`);
+  }, 'libraries');
+
+  await harness.connect('write-token');
+  const doc = harness.document;
+  assert.match(doc.getElementById('workspaceRootList').textContent, /下载目录/);
+  assert.match(doc.getElementById('workspaceRootList').textContent, /\/volume1\/downloads/);
+
+  doc.getElementById('workspaceRootId').value = 'failed';
+  doc.getElementById('workspaceRootName').value = '失败归档';
+  doc.getElementById('workspaceRootPath').value = '/volume1/failed';
+  doc.getElementById('workspaceRootForm').dispatchEvent(new FakeEvent('submit'));
+  await harness.settle();
+
+  assert.match(doc.getElementById('workspaceRootList').textContent, /失败归档/);
+  assert.match(doc.getElementById('workspaceRootEditorStatus').textContent, /已保存工作目录/);
+
+  const delBtn = doc.getElementById('workspaceRootList').querySelector('[data-workspace-delete="downloads"]');
+  assert.ok(delBtn, '应渲染移除按钮');
+  delBtn.click();
+  await harness.settle();
+
+  assert.doesNotMatch(doc.getElementById('workspaceRootList').textContent, /下载目录/);
+  assert.match(doc.getElementById('workspaceRootList').textContent, /失败归档/);
 });

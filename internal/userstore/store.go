@@ -194,6 +194,21 @@ CREATE TABLE IF NOT EXISTS recommendation_daily_cache (
 CREATE INDEX IF NOT EXISTS idx_recommendation_daily_cache_day
   ON recommendation_daily_cache(day);
 
+CREATE TABLE IF NOT EXISTS recommendation_dislikes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_key TEXT NOT NULL,
+  target_label TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT 'hide',
+  weight REAL NOT NULL DEFAULT 0.35,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(user_id, target_type, target_key)
+);
+CREATE INDEX IF NOT EXISTS idx_recommendation_dislikes_user
+  ON recommendation_dislikes(user_id, updated_at DESC, id);
+
 CREATE TABLE IF NOT EXISTS admin_task_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task TEXT NOT NULL,

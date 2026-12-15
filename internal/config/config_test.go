@@ -172,3 +172,30 @@ func TestResolvedTranscodeDirAndValidation(t *testing.T) {
 		t.Fatal("transcode_dir with NUL byte should fail")
 	}
 }
+
+func TestValidateWorkspaceRoots(t *testing.T) {
+	cfg := Config{
+		DataDir:        "/var/lib/vfast",
+		Tokens:         Tokens{Admin: "a"},
+		Sidecar:        Sidecar{Primary: "nfo"},
+		WorkspaceRoots: []WorkspaceRoot{{ID: "dl", Name: "下载目录", Path: "/volume1/downloads"}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid workspace_roots rejected: %v", err)
+	}
+	for _, bad := range [][]WorkspaceRoot{
+		{{ID: "", Name: "DL", Path: "/volume1/dl"}},
+		{{ID: "bad id", Name: "DL", Path: "/volume1/dl"}},
+		{{ID: "dl", Name: " ", Path: "/volume1/dl"}},
+		{{ID: "dl", Name: "DL", Path: "rel/path"}},
+		{{ID: "dl", Name: "DL", Path: "/"}},
+		{{ID: "dl", Name: "DL", Path: "/volume1/bad\x00path"}},
+		{{ID: "dl", Name: "A", Path: "/volume1/a"}, {ID: "dl", Name: "B", Path: "/volume1/b"}},
+		{{ID: "a", Name: "A", Path: "/volume1/same"}, {ID: "b", Name: "B", Path: "/volume1/same"}},
+	} {
+		cfg.WorkspaceRoots = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected validation error for %+v", bad)
+		}
+	}
+}

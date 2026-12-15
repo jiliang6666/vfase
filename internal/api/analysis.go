@@ -117,6 +117,14 @@ func (s *Server) handleItemSimilar(w http.ResponseWriter, r *http.Request) {
 		}
 		feedback.Acceptance = acceptance
 	}
+	if s.users != nil {
+		dislikes, err := s.users.ListRecommendationDislikes(r.Context(), userID, "")
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		applyDislikesToFeedback(dislikes, &feedback, nil)
+	}
 	var allowed map[string]struct{}
 	if ratingFilter.active() {
 		allowed = make(map[string]struct{}, len(feedback.Ratings))

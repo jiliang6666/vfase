@@ -1283,6 +1283,52 @@
               </form>
             </section>
           </div>
+
+          <div class="library-layout" style="margin-top: 24px">
+            <section class="card library-panel" aria-labelledby="workspaceRootListTitle">
+              <div class="library-panel-head">
+                <div>
+                  <h3 id="workspaceRootListTitle">远程工作目录（白名单）</h3>
+                  <p id="workspaceRootStatus" role="status" aria-live="polite">连接后加载工作目录白名单。</p>
+                </div>
+              </div>
+              <p class="library-scan-note">供 AV Scrape 无挂载远程模式浏览与移动文件（如下载目录、失败归档目录）。所有已启用媒体库根目录与此处目录共同构成访问白名单，越界路径一律拒绝。</p>
+              <div id="workspaceRootList" class="library-list" role="list" aria-busy="false"></div>
+            </section>
+
+            <section class="card library-panel" aria-labelledby="workspaceRootEditorTitle">
+              <div class="library-panel-head">
+                <div>
+                  <h3 id="workspaceRootEditorTitle">添加工作目录</h3>
+                  <p id="workspaceRootEditorMeta">填写 NAS 本机绝对路径；已有目录可从左侧选择编辑或移除。</p>
+                </div>
+                <button id="newWorkspaceRoot" class="button quiet" type="button">新建</button>
+              </div>
+
+              <form class="library-editor-form" id="workspaceRootForm">
+                <div class="library-fields">
+                  <label class="field-inline" for="workspaceRootId">
+                    <span>ID</span>
+                    <input class="input" id="workspaceRootId" name="workspaceRootId" type="text" required pattern="[A-Za-z0-9_\-]+" autocomplete="off" spellcheck="false" placeholder="例如 downloads">
+                  </label>
+                  <label class="field-inline" for="workspaceRootName">
+                    <span>显示名称</span>
+                    <input class="input" id="workspaceRootName" name="workspaceRootName" type="text" required autocomplete="off" placeholder="例如 下载目录">
+                  </label>
+                </div>
+                <label class="field-inline" for="workspaceRootPath" style="margin-top: 10px">
+                  <span>目录路径</span>
+                  <input class="input" id="workspaceRootPath" name="workspaceRootPath" type="text" required autocomplete="off" spellcheck="false" placeholder="/volume1/downloads">
+                </label>
+                <p class="library-help">必须填写 vfast 服务所在机器上的绝对路径，不能为系统根目录或 vfast 数据目录。</p>
+                <p class="library-message" id="workspaceRootEditorStatus" role="status" aria-live="polite">连接后可保存工作目录。</p>
+                <div class="library-editor-actions">
+                  <button id="saveWorkspaceRoot" class="button primary" type="submit">保存工作目录</button>
+                  <button id="resetWorkspaceRoot" class="button ghost" type="button">清空</button>
+                </div>
+              </form>
+            </section>
+          </div>
         </section>
 
         <section class="section page-panel" data-page-panel="movies" id="movies" aria-labelledby="moviesTitle">
@@ -1844,6 +1890,12 @@
       libraryDirty: false,
       libraryMode: "create",
       libraryEditingId: "",
+      workspaceRoots: null,
+      workspaceRootError: "",
+      workspaceRootLoadBusy: false,
+      workspaceRootSaveBusy: false,
+      workspaceRootMode: "create",
+      workspaceRootEditingId: "",
       apiDocs: null,
       apiDocsBusy: false,
       apiDocsError: "",
@@ -1871,6 +1923,7 @@
       historySyncBusy: false
     };
     const libraryUI = {mounted: false};
+    const workspaceRootUI = {mounted: false};
 
     async function api(path, options = {}) {
       const headers = {"Accept": "application/json", ...(options.headers || {})};
@@ -3033,6 +3086,269 @@
       return true;
     }
 
+    function normalizeWorkspaceRootList(data) {
+      const raw = data && Array.isArray(data.workspace_roots) ? data.workspace_roots : [];
+      return raw.map((item) => ({
+        id: String(item.id || ""),
+        name: String(item.name || ""),
+        path: String(item.path || ""),
+        exists: Boolean(item.exists)
+      }));
+    }
+
+    function setWorkspaceRootStatus(text, isError = false) {
+      const el = $("workspaceRootStatus");
+      if (!el) return;
+      el.textContent = text;
+      el.classList.toggle("bad", Boolean(isError));
+    }
+
+    function setWorkspaceRootEditorStatus(text, tone = "") {
+      const el = $("workspaceRootEditorStatus");
+      if (!el) return;
+      el.textContent = text;
+      el.classList.remove("ok", "bad");
+      if (tone) el.classList.add(tone);
+    }
+
+    function applyWorkspaceRootAvailability() {
+      if (!workspaceRootUI.mounted) return;
+      const connected = Boolean(state.connectedToken) && !state.connectionBusy;
+      const busy = state.workspaceRootSaveBusy;
+      const form = $("workspaceRootForm");
+      if (form) {
+        for (const control of form.querySelectorAll("input, button")) {
+          if (control.id === "workspaceRootId" && state.workspaceRootMode === "edit") {
+            control.disabled = true;
+          } else {
+            control.disabled = busy || (!connected && control.id === "saveWorkspaceRoot");
+          }
+        }
+      }
+      const list = $("workspaceRootList");
+      if (list) list.setAttribute("aria-busy", state.workspaceRootLoadBusy ? "true" : "false");
+    }
+
+    function populateWorkspaceRootEditor(item) {
+      if (!workspaceRootUI.mounted) return;
+      const title = $("workspaceRootEditorTitle");
+      const meta = $("workspaceRootEditorMeta");
+      const idInput = $("workspaceRootId");
+      const nameInput = $("workspaceRootName");
+      const pathInput = $("workspaceRootPath");
+      if (item) {
+        state.workspaceRootMode = "edit";
+        state.workspaceRootEditingId = item.id;
+        if (title) title.textContent = `编辑工作目录：${item.name || item.id}`;
+        if (meta) meta.textContent = "修改显示名称或 NAS 目录路径；ID 创建后不可更改。";
+        idInput.value = item.id;
+        idInput.disabled = true;
+        nameInput.value = item.name;
+        pathInput.value = item.path;
+      } else {
+        state.workspaceRootMode = "create";
+        state.workspaceRootEditingId = "";
+        if (title) title.textContent = "添加工作目录";
+        if (meta) meta.textContent = "填写 NAS 本机绝对路径；已有目录可从左侧选择编辑或移除。";
+        idInput.value = "";
+        idInput.disabled = false;
+        nameInput.value = "";
+        pathInput.value = "";
+      }
+      applyWorkspaceRootAvailability();
+    }
+
+    function renderWorkspaceRootList() {
+      if (!workspaceRootUI.mounted) return;
+      const list = $("workspaceRootList");
+      list.textContent = "";
+      if (!state.connectedToken && state.workspaceRoots === null) {
+        setWorkspaceRootStatus("连接后加载工作目录白名单。");
+        return;
+      }
+      if (state.workspaceRootLoadBusy) {
+        setWorkspaceRootStatus(state.workspaceRoots === null ? "正在读取工作目录…" : "正在刷新工作目录…");
+      } else if (state.workspaceRootError) {
+        setWorkspaceRootStatus("无法加载工作目录：" + state.workspaceRootError, true);
+      } else if (state.workspaceRoots === null) {
+        setWorkspaceRootStatus("连接后加载工作目录白名单。");
+      } else {
+        setWorkspaceRootStatus(
+          state.workspaceRoots.length
+            ? `已配置 ${state.workspaceRoots.length} 个远程工作目录（媒体库根目录已自动包含在白名单中）。`
+            : "尚未添加额外工作目录（下载源目录、失败目录可在此添加）。"
+        );
+      }
+      if (!state.workspaceRoots || state.workspaceRoots.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "library-empty";
+        empty.textContent = "暂无额外工作目录。可在右侧添加下载目录或失败归档目录。";
+        list.append(empty);
+        return;
+      }
+      for (const item of state.workspaceRoots) {
+        const card = document.createElement("article");
+        card.className = "library-card";
+        card.setAttribute("role", "listitem");
+
+        const head = document.createElement("div");
+        head.className = "library-card-head";
+        const copy = document.createElement("div");
+        const title = document.createElement("h4");
+        title.textContent = item.name || item.id;
+        const meta = document.createElement("p");
+        meta.className = "library-card-id";
+        meta.textContent = `${item.id} · ${item.exists ? "目录可访问" : "目录不存在"}`;
+        copy.append(title, meta);
+        head.append(copy);
+
+        const actions = document.createElement("div");
+        actions.className = "library-card-actions";
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "button quiet";
+        editBtn.textContent = "编辑";
+        editBtn.dataset.workspaceEdit = item.id;
+        editBtn.addEventListener("click", () => populateWorkspaceRootEditor(item));
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "button ghost";
+        delBtn.textContent = "移除";
+        delBtn.dataset.workspaceDelete = item.id;
+        delBtn.addEventListener("click", () => deleteWorkspaceRoot(item));
+
+        actions.append(editBtn, delBtn);
+        head.append(actions);
+        card.append(head);
+
+        const pathEl = document.createElement("p");
+        pathEl.className = "library-root-item";
+        pathEl.textContent = item.path;
+        card.append(pathEl);
+
+        list.append(card);
+      }
+    }
+
+    async function loadWorkspaceRoots(token = state.connectedToken) {
+      if (!workspaceRootUI.mounted || !token) return;
+      state.workspaceRootLoadBusy = true;
+      renderWorkspaceRootList();
+      applyWorkspaceRootAvailability();
+      try {
+        const data = await api("/api/v1/fs/roots", {token});
+        if (token !== state.connectedToken) return;
+        state.workspaceRoots = normalizeWorkspaceRootList(data);
+        state.workspaceRootError = "";
+      } catch (error) {
+        if (token !== state.connectedToken) return;
+        state.workspaceRootError = error.message || "请求失败";
+      } finally {
+        state.workspaceRootLoadBusy = false;
+        renderWorkspaceRootList();
+        applyWorkspaceRootAvailability();
+      }
+    }
+
+    async function saveWorkspaceRoot() {
+      if (!workspaceRootUI.mounted || state.workspaceRootSaveBusy) return;
+      if (!state.connectedToken) {
+        setWorkspaceRootEditorStatus("请先在概览页连接管理服务，再保存工作目录。", "bad");
+        return;
+      }
+      const id = $("workspaceRootId").value.trim();
+      const name = $("workspaceRootName").value.trim();
+      const path = $("workspaceRootPath").value.trim();
+      if (!/^[A-Za-z0-9_-]+$/.test(id)) {
+        setWorkspaceRootEditorStatus("ID 只能包含 ASCII 字母、数字、下划线与连字符。", "bad");
+        return;
+      }
+      if (!name) {
+        setWorkspaceRootEditorStatus("显示名称不能为空。", "bad");
+        return;
+      }
+      if (!isAbsoluteLibraryPath(path)) {
+        setWorkspaceRootEditorStatus("目录路径必须是 vfast 服务所在机器上的绝对路径。", "bad");
+        return;
+      }
+      state.workspaceRootSaveBusy = true;
+      setWorkspaceRootEditorStatus("正在保存工作目录…");
+      applyWorkspaceRootAvailability();
+      try {
+        const data = await api("/api/v1/fs/workspace-roots/" + encodeURIComponent(id), {
+          method: "PUT",
+          token: state.connectedToken,
+          body: JSON.stringify({name, path})
+        });
+        state.workspaceRoots = normalizeWorkspaceRootList(data);
+        state.workspaceRootError = "";
+        const saved = state.workspaceRoots.find((item) => item.id === id) || {id, name, path, exists: false};
+        state.workspaceRootSaveBusy = false;
+        populateWorkspaceRootEditor(saved);
+        renderWorkspaceRootList();
+        setWorkspaceRootEditorStatus(`已保存工作目录「${saved.name}」。`, "ok");
+        toast("工作目录已保存");
+      } catch (error) {
+        setWorkspaceRootEditorStatus("保存失败：" + error.message, "bad");
+        toast(error.message, true);
+      } finally {
+        state.workspaceRootSaveBusy = false;
+        applyWorkspaceRootAvailability();
+      }
+    }
+
+    async function deleteWorkspaceRoot(item) {
+      if (!workspaceRootUI.mounted || !item || state.workspaceRootSaveBusy) return;
+      if (!state.connectedToken) return;
+      state.workspaceRootSaveBusy = true;
+      setWorkspaceRootEditorStatus(`正在移除「${item.name || item.id}」…`);
+      applyWorkspaceRootAvailability();
+      try {
+        const data = await api("/api/v1/fs/workspace-roots/" + encodeURIComponent(item.id), {
+          method: "DELETE",
+          token: state.connectedToken
+        });
+        state.workspaceRoots = normalizeWorkspaceRootList(data);
+        state.workspaceRootError = "";
+        if (state.workspaceRootEditingId === item.id) {
+          populateWorkspaceRootEditor(null);
+        }
+        renderWorkspaceRootList();
+        setWorkspaceRootEditorStatus(`已移除工作目录「${item.name || item.id}」。`, "ok");
+        toast("工作目录已移除");
+      } catch (error) {
+        setWorkspaceRootEditorStatus("移除失败：" + error.message, "bad");
+        toast(error.message, true);
+      } finally {
+        state.workspaceRootSaveBusy = false;
+        applyWorkspaceRootAvailability();
+      }
+    }
+
+    function mountWorkspaceRootSettings() {
+      const form = $("workspaceRootForm");
+      const list = $("workspaceRootList");
+      if (!form || form.tagName !== "FORM" || !list) return false;
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        saveWorkspaceRoot();
+      });
+      $("newWorkspaceRoot").addEventListener("click", () => {
+        populateWorkspaceRootEditor(null);
+        setWorkspaceRootEditorStatus("请输入新的工作目录 ID、名称和绝对路径。");
+      });
+      $("resetWorkspaceRoot").addEventListener("click", () => {
+        populateWorkspaceRootEditor(null);
+        setWorkspaceRootEditorStatus("已清空输入。");
+      });
+      workspaceRootUI.mounted = true;
+      populateWorkspaceRootEditor(null);
+      renderWorkspaceRootList();
+      applyWorkspaceRootAvailability();
+      return true;
+    }
+
     function updateWeightOutput(key) {
       const input = document.querySelector(`[data-weight="${key}"]`);
       const output = document.querySelector(`[data-output="${key}"]`);
@@ -4152,6 +4468,7 @@
           break;
         case "libraries":
           await loadLibraries(token);
+          await loadWorkspaceRoots(token);
           break;
         case "movies":
           await loadUsers(token);
@@ -4762,6 +5079,7 @@
     }, 3000);
 
     mountLibrarySettings();
+    mountWorkspaceRootSettings();
     applyPage();
     applyDefaultWeights();
     renderStatus();

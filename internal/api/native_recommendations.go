@@ -278,6 +278,7 @@ type recommendationContext struct {
 	cursor     string
 	weights    index.SimilarityWeights
 	feedback   index.SimilarFeedback
+	dislikes   []userstore.RecommendationDislike
 	exclude    map[string]struct{}
 	userData   map[string]model.UserData
 	seedInputs []index.RecommendSeed
@@ -455,6 +456,14 @@ func (s *Server) recommendationContext(w http.ResponseWriter, r *http.Request) (
 		}
 		context.feedback.Acceptance = acceptance
 	}
+	dislikes, err := s.users.ListRecommendationDislikes(r.Context(), userID, "")
+	if err != nil {
+		s.log.Warn("read recommendation dislikes failed", "user_id", userID, "error", err)
+		respondError(w, CodeInternal)
+		return nil, false
+	}
+	context.dislikes = dislikes
+	applyDislikesToFeedback(dislikes, &context.feedback, context.exclude)
 	return context, true
 }
 
@@ -539,6 +548,7 @@ func recommendationProfileKey(context *recommendationContext, extra ...string) s
 		"library="+context.libraryID,
 		"mode="+context.mode,
 		"exclude="+recommendationExcludeKey(context.exclude),
+		"dislikes="+recommendationDislikesKey(context.dislikes),
 		"weights="+recommendationWeightKey(context.weights),
 		"quality="+strconv.FormatFloat(context.qualityWeight, 'f', 4, 64),
 		"freshness="+strconv.FormatFloat(context.freshnessWeight, 'f', 4, 64)+
@@ -684,9 +694,10 @@ func (s *Server) handleNativeRecommendations(w http.ResponseWriter, r *http.Requ
 // 的条目不返回。列表按评分降序，最久没看的排在前面。
 func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.Index, context *recommendationContext) {
 	type entry struct {
-		item  model.Item
-		score float64
-		date  string
+		item      model.Item
+		score     float64
+		sortScore float64
+		date      string
 	}
 	entries := make([]entry, 0, len(context.userData))
 	for itemID, value := range context.userData {
@@ -700,6 +711,9 @@ func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.In
 		if context.libraryID != "" && item.LibraryID != context.libraryID {
 			continue
 		}
+		if context.feedback.IsHiddenItem(item) {
+			continue
+		}
 		score := 0.0
 		if value.Rating != nil {
 			score = *value.Rating
@@ -709,9 +723,13 @@ func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.In
 		if score < context.minRating {
 			continue
 		}
-		entries = append(entries, entry{item: item, score: score, date: value.LastPlayedDate})
+		sortScore := score * context.feedback.PenaltyMultiplier(item)
+		entries = append(entries, entry{item: item, score: score, sortScore: sortScore, date: value.LastPlayedDate})
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].sortScore != entries[j].sortScore {
+			return entries[i].sortScore > entries[j].sortScore
+		}
 		if entries[i].score != entries[j].score {
 			return entries[i].score > entries[j].score
 		}
@@ -760,6 +778,9 @@ func (s *Server) handleRecommendationWatchlist(w http.ResponseWriter, ix *index.
 			continue
 		}
 		if context.libraryID != "" && item.LibraryID != context.libraryID {
+			continue
+		}
+		if context.feedback.IsHiddenItem(item) {
 			continue
 		}
 		progress := 0.0
@@ -940,6 +961,10 @@ func (s *Server) handleItemSeriesRecommendations(w http.ResponseWriter, r *http.
 					exclude[itemID] = struct{}{}
 				}
 			}
+		}
+		if dislikes, err := s.users.ListRecommendationDislikes(r.Context(), userID, userstore.DislikeTargetItem); err == nil {
+			var tmpFeedback index.SimilarFeedback
+			applyDislikesToFeedback(dislikes, &tmpFeedback, exclude)
 		}
 	}
 	result := ix.SeriesItems(item.ID, exclude)
