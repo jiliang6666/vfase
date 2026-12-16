@@ -199,3 +199,27 @@ func TestValidateWorkspaceRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryCoverModeValidation(t *testing.T) {
+	if got := (Library{}).EffectiveCoverMode(); got != CoverModeLatest {
+		t.Fatalf("default EffectiveCoverMode = %q, want %q", got, CoverModeLatest)
+	}
+	for _, valid := range []string{CoverModeLatest, CoverModeTopRated, CoverModeDaily} {
+		if !ValidCoverMode(valid) {
+			t.Fatalf("ValidCoverMode(%q) = false", valid)
+		}
+		lib := Library{ID: "lib", Name: "Lib", Roots: []string{"/media"}, CoverMode: valid}
+		if lib.EffectiveCoverMode() != valid {
+			t.Fatalf("EffectiveCoverMode = %q, want %q", lib.EffectiveCoverMode(), valid)
+		}
+		if err := ValidateLibraries([]Library{lib}); err != nil {
+			t.Fatalf("ValidateLibraries(%q) failed: %v", valid, err)
+		}
+	}
+	if ValidCoverMode("random") {
+		t.Fatal("ValidCoverMode(random) should be false")
+	}
+	if err := ValidateLibraries([]Library{{ID: "lib", Name: "Lib", Roots: []string{"/media"}, CoverMode: "random"}}); err == nil {
+		t.Fatal("invalid cover_mode should fail ValidateLibraries")
+	}
+}

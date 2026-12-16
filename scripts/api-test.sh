@@ -1273,6 +1273,13 @@ request GET '/api/v1/items?limit=10&person=missing' "$READ"
 request GET /api/v1/libraries "$READ"
 expect_code 0 libraries
 expect_contains '"items":2' libraries
+expect_contains '"cover_mode":"latest"' "libraries cover_mode"
+expect_contains '"poster":{' "libraries poster"
+expect_contains '"thumb":{' "libraries thumb"
+expect_contains '"source":"item"' "libraries auto cover source"
+request GET '/api/v1/libraries?cover_mode=invalid' "$READ"
+expect_status 400 "libraries invalid cover_mode"
+expect_code 1001 "libraries invalid cover_mode"
 request GET /api/v1/libraries/lib/stats "$READ"
 expect_code 0 library-stats
 expect_contains '"movies":2' library-stats
@@ -1308,6 +1315,38 @@ IMAGE_UNKNOWN=$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/v1/items/$ITE
 RANGE_STATUS=$(curl -sS -H 'Range: bytes=0-1' -o "$TMP/range.out" -w '%{http_code}' "$IMAGE_URL")
 [ "$RANGE_STATUS" = 206 ] || fail "image range HTTP $RANGE_STATUS"
 [ "$(wc -c < "$TMP/range.out" | tr -d ' ')" = 2 ] || fail "image range length"
+
+# 媒体库封面图片：读取、上传自定义封面、删除回退与错误分支
+LIB_IMG_URL="$BASE/api/v1/libraries/lib/images/poster?api_key=$READ"
+LIB_IMG_STATUS=$(curl -sS -D "$TMP/lib_img.headers" -o "$TMP/lib_img.out" -w '%{http_code}' "$LIB_IMG_URL")
+[ "$LIB_IMG_STATUS" = 200 ] || fail "library cover HTTP $LIB_IMG_STATUS"
+LIB_IMG_ETAG=$(header_value "$TMP/lib_img.headers" ETag)
+[ -n "$LIB_IMG_ETAG" ] || fail "library cover etag missing"
+LIB_IMG_304=$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: $LIB_IMG_ETAG" "$LIB_IMG_URL")
+[ "$LIB_IMG_304" = 304 ] || fail "library cover conditional HTTP $LIB_IMG_304"
+request GET /api/v1/libraries/missing/images/poster "$READ"
+expect_status 404 "library cover missing library"
+expect_code 1700 "library cover missing library"
+request GET /api/v1/libraries/lib/images/banner "$READ"
+expect_status 400 "library cover invalid slot"
+expect_code 1001 "library cover invalid slot"
+request_file POST /api/v1/libraries/lib/images/poster "$ADMIN" image/png "$TMP/image.out"
+expect_status 200 "upload library custom poster"
+expect_code 0 "upload library custom poster"
+expect_contains '"source":"custom_upload"' "upload library custom poster source"
+request GET /api/v1/libraries "$READ"
+expect_status 200 "libraries after custom upload"
+expect_contains '"source":"custom_upload"' "libraries reflect custom upload"
+request POST /api/v1/libraries/lib/images/poster "$ADMIN" "not-an-image" text/plain
+expect_status 415 "upload library custom poster invalid media type"
+expect_code 1004 "upload library custom poster invalid media type"
+request DELETE /api/v1/libraries/lib/images/poster "$ADMIN"
+expect_status 200 "delete library custom poster"
+expect_code 0 "delete library custom poster"
+expect_contains '"deleted":true' "delete library custom poster payload"
+request DELETE /api/v1/libraries/lib/images/poster "$ADMIN"
+expect_status 404 "delete missing library custom poster"
+expect_code 1200 "delete missing library custom poster"
 
 # Jellyfin 兼容层：认证、视图、条目、人物、工作室、用户数据、播放会话与计划任务。
 request GET "/System/Info?api_key=$ADMIN" ""
@@ -2970,6 +3009,24 @@ expect_code 0 "fs file put"
 request GET "/api/v1/fs/file?path=$FS_OUT_DIR/ActorZ/SSIS-900/movie.nfo" "$WRITE_TOKEN"
 expect_status 200 "fs file get"
 expect_contains 'SSIS-900' "fs file get body"
+
+printf 'streamed-upload-payload-0123456789' > "$TMP/fs-upload.bin"
+request_file PUT "/api/v1/fs/upload?path=$FS_OUT_DIR/ActorZ/SSIS-900/streamed.bin" "$WRITE_TOKEN" "application/octet-stream" "$TMP/fs-upload.bin"
+expect_status 200 "fs upload put"
+expect_code 0 "fs upload put"
+[ "$(cat "$FS_OUT_DIR/ActorZ/SSIS-900/streamed.bin")" = "streamed-upload-payload-0123456789" ] || fail "fs upload content mismatch"
+
+request_file PUT "/api/v1/fs/upload?path=$FS_OUT_DIR/ActorZ/SSIS-900/streamed.bin&overwrite=false" "$WRITE_TOKEN" "application/octet-stream" "$TMP/fs-upload.bin"
+expect_status 409 "fs upload overwrite false collision"
+expect_code 1406 "fs upload overwrite false collision"
+
+request_file PUT "/api/v1/fs/upload?path=/etc/vfast-nope.bin" "$WRITE_TOKEN" "application/octet-stream" "$TMP/fs-upload.bin"
+expect_status 400 "fs upload outside whitelist"
+expect_code 1404 "fs upload outside whitelist"
+
+request DELETE "/api/v1/fs/file?path=$FS_OUT_DIR/ActorZ/SSIS-900/streamed.bin" "$WRITE_TOKEN"
+expect_status 200 "fs upload cleanup"
+expect_code 0 "fs upload cleanup"
 
 request POST /api/v1/fs/move "$WRITE_TOKEN" "{\"source\":\"$FS_DL_DIR/SSIS-900/SSIS-900.mp4\",\"destination\":\"$FS_OUT_DIR/ActorZ/SSIS-900/SSIS-900.mp4\",\"overwrite\":false}"
 expect_status 200 "fs async move start"

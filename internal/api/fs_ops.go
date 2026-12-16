@@ -12,11 +12,21 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/text/unicode/norm"
 )
 
-const fsMaxSmallFileBytes = 50 << 20 // 50 MiB
+const (
+	fsMaxSmallFileBytes = 50 << 20  // 50 MiB
+	fsUploadChunkSize   = 256 << 10 // 256 KiB
+)
+
+var (
+	fsMaxUploadBytes    int64 = 4 << 30 // 4 GiB
+	fsUploadIdleTimeout       = 2 * time.Minute
+)
 
 type fsEntryView struct {
 	Name          string `json:"name"`
@@ -419,6 +429,116 @@ func (s *Server) handleFSFilePut(w http.ResponseWriter, r *http.Request) {
 	}
 	info, err := writeAtomicInRoot(root, relPath, data)
 	if err != nil {
+		respondCode(w, maintenanceCode(err), map[string]string{"path": cleanPath})
+		return
+	}
+	respondOK(w, map[string]any{
+		"path":  cleanPath,
+		"size":  info.Size(),
+		"mtime": info.ModTime().Unix(),
+	})
+}
+
+func writeStreamAtomicInRoot(root *os.Root, relPath string, src io.Reader, onChunk func()) (fs.FileInfo, error) {
+	parent := filepath.Dir(relPath)
+	if parent != "." && parent != "" {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	tmpName := ".vfast-upload-" + randomID() + ".tmp"
+	tmpRel := tmpName
+	if parent != "." && parent != "" {
+		tmpRel = filepath.Join(parent, tmpName)
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+
+	buf := make([]byte, fsUploadChunkSize)
+	for {
+		if onChunk != nil {
+			onChunk()
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				_ = f.Close()
+				return nil, werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = f.Close()
+			return nil, rerr
+		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		return nil, err
+	}
+	cleanup = false
+	return root.Lstat(relPath)
+}
+
+func (s *Server) handleFSUpload(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	rawPath := r.URL.Query().Get("path")
+	if strings.TrimSpace(rawPath) == "" {
+		respondError(w, CodeMissingParam)
+		return
+	}
+	root, _, relPath, cleanPath, ok := s.openFSRoot(w, rawPath, false)
+	if !ok {
+		return
+	}
+	defer root.Close()
+
+	overwrite := true
+	if rawOverwrite := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("overwrite"))); rawOverwrite == "0" || rawOverwrite == "false" {
+		overwrite = false
+	}
+
+	if existing, err := root.Lstat(relPath); err == nil {
+		if !existing.Mode().IsRegular() {
+			respondCode(w, CodePlanCollision, map[string]string{"error": "目标不是可覆盖的普通文件"})
+			return
+		}
+		if !overwrite {
+			respondCode(w, CodePlanCollision, map[string]string{"error": "目标文件已存在", "path": cleanPath})
+			return
+		}
+	}
+
+	controller := http.NewResponseController(w)
+	body := http.MaxBytesReader(w, r.Body, atomic.LoadInt64(&fsMaxUploadBytes))
+	info, err := writeStreamAtomicInRoot(root, relPath, body, func() {
+		_ = controller.SetReadDeadline(time.Now().Add(fsUploadIdleTimeout))
+	})
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			respondError(w, CodeBodyTooLarge)
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
 		respondCode(w, maintenanceCode(err), map[string]string{"path": cleanPath})
 		return
 	}

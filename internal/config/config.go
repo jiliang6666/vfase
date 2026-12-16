@@ -42,12 +42,20 @@ type Tokens struct {
 	Admin string `json:"admin"`
 }
 
+// 媒体库封面自动选片模式。
+const (
+	CoverModeLatest   = "latest"
+	CoverModeTopRated = "top_rated"
+	CoverModeDaily    = "daily"
+)
+
 // Library 是一个逻辑媒体库，可由多个根目录组成。
 type Library struct {
 	ID                string    `json:"id"`
 	Name              string    `json:"name"`
 	Enabled           *bool     `json:"enabled,omitempty"`
 	Roots             []string  `json:"roots"`
+	CoverMode         string    `json:"cover_mode,omitempty"`
 	ProtectedPatterns []string  `json:"protected_patterns,omitempty"`
 	CleanupPolicy     *[]string `json:"cleanup_policy,omitempty"`
 	AllowCrossVolume  *bool     `json:"allow_cross_volume,omitempty"`
@@ -55,6 +63,24 @@ type Library struct {
 
 // IsEnabled 的默认值为 true，只有显式 false 才关闭。
 func (l Library) IsEnabled() bool { return l.Enabled == nil || *l.Enabled }
+
+// EffectiveCoverMode 返回生效的封面自动选片模式，缺省为 latest。
+func (l Library) EffectiveCoverMode() string {
+	if l.CoverMode == "" {
+		return CoverModeLatest
+	}
+	return l.CoverMode
+}
+
+// ValidCoverMode 判断封面自动选片模式是否合法。
+func ValidCoverMode(mode string) bool {
+	switch mode {
+	case CoverModeLatest, CoverModeTopRated, CoverModeDaily:
+		return true
+	default:
+		return false
+	}
+}
 
 // WorkspaceRoot 是允许通过 /api/v1/fs/* 浏览和操作的受管工作目录（如下载目录、失败归档目录）。
 type WorkspaceRoot struct {
@@ -255,6 +281,9 @@ func ValidateLibraries(libraries []Library) error {
 			return fmt.Errorf("library.id %q 重复", library.ID)
 		}
 		seen[library.ID] = struct{}{}
+		if library.CoverMode != "" && !ValidCoverMode(library.CoverMode) {
+			return fmt.Errorf("library %s 的 cover_mode 必须是 latest、top_rated 或 daily，收到 %q", library.ID, library.CoverMode)
+		}
 		for _, root := range library.Roots {
 			clean := norm.NFC.String(filepath.Clean(root))
 			if !filepath.IsAbs(clean) || strings.ContainsRune(root, 0) {

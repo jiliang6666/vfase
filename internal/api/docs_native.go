@@ -258,18 +258,22 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodeConflict, "已有同步、尚未扫描媒体库，或同步期间索引发生变化。"),
 		nativeDocError(CodeJellyfinSource, "源服务连接、认证或源数据读取失败。"))
 
-	set("GET", "/api/v1/libraries", "已配置媒体库及每库条目数；空配置时 items 可能为 null。", `{"items":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"],"items":0}]}`)
+	set("GET", "/api/v1/libraries", "已配置媒体库、每库条目数以及按自定义优先/自动选片兜底解析出的 poster（竖图）与 thumb（横图）封面；空配置时 items 可能为 null。",
+		`{"items":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"],"items":0,"types":{},"cover_mode":"latest","poster":{"url":"/api/v1/items/<item-id>/images/Primary?etag=<etag>","source":"item","item_id":"<item-id>","type":"Primary","etag":"<etag>"},"thumb":{"url":"/api/v1/items/<item-id>/images/Thumb?etag=<etag>","source":"item","item_id":"<item-id>","type":"Thumb","etag":"<etag>"}}]}`,
+		query("cover_mode", "string", "可选单次覆盖自动选片策略：latest（最近入库）、top_rated（高分优先）、daily（按日确定性轮换）。"))
+	addErrors("GET", "/api/v1/libraries", nativeDocError(CodeInvalidParam, "cover_mode 不合法。"))
 	set("GET", "/api/v1/libraries/{id}/stats", "单库全部条目和影片、剧集、单集数量。playable_items 是可播放的视频条目数，titles 是影片与剧集标题数（同一剧集只计一次）。", `{"library_id":"library","items":0,"playable_items":0,"titles":0,"movies":0,"series":0,"episodes":0}`, id)
 	addErrors("GET", "/api/v1/libraries/{id}/stats", nativeDocError(CodeLibraryNotFound, "媒体库不存在。"))
-	libResult := `{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"]}]}`
+	libResult := `{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"],"cover_mode":"latest"}]}`
 	set("GET", "/api/v1/library-settings", "当前媒体库配置和最近一次扫描的进程内快照。scan_progress 以媒体库 ID 为键，包含 task_id、status、phase、processed、total、percent（0–100）和出错时的 error。status 可为 pending、running、succeeded、failed、skipped，phase 可为 discover、ingest、index、done。未扫描过的库不出现在快照中，重启会清空快照。",
-		`{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"]}],"scan_progress":{"library":{"task_id":"<task-id>","status":"running","phase":"ingest","processed":12,"total":30,"percent":48}}}`)
+		`{"libraries":[{"id":"library","name":"媒体库","enabled":true,"roots":["/media"],"cover_mode":"latest"}],"scan_progress":{"library":{"task_id":"<task-id>","status":"running","phase":"ingest","processed":12,"total":30,"percent":48}}}`)
 	setBody("PUT", "/api/v1/library-settings/{id}", "保存后返回全部媒体库配置；条目索引需再次扫描更新。", libResult,
-		`{"name":"媒体库","enabled":true,"roots":["/media"]}`, false,
+		`{"name":"媒体库","enabled":true,"roots":["/media"],"cover_mode":"latest"}`, false,
 		path("id", "媒体库 ID，只允许字母、数字、下划线和连字符。"),
 		body("name", "string", "非空媒体库名称。", true),
 		body("enabled", "boolean", "是否参与全库扫描；更新时省略则保持原值。", false),
-		body("roots", "string[]", "服务端绝对目录；至少一项，所有媒体库之间不能重复或互相嵌套。", true))
+		body("roots", "string[]", "服务端绝对目录；至少一项，所有媒体库之间不能重复或互相嵌套。", true),
+		body("cover_mode", "string", "封面自动选片策略：latest、top_rated 或 daily；更新时省略保持原值，默认 latest。", false))
 	addErrors("PUT", "/api/v1/library-settings/{id}", nativeDocError(CodeConflict, "正在扫描时不能保存配置。"))
 	set("DELETE", "/api/v1/library-settings/{id}", "返回剩余媒体库配置及删除的索引条目数；不会删除磁盘媒体、NFO 和图片文件。",
 		`{"libraries":[],"deleted_items":10}`, id)
@@ -309,6 +313,10 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	set("PUT", "/api/v1/fs/file", "原子写入受管目录内小文件（上限 50 MiB）。",
 		`{"path":"/volume1/japan/Actor/SSIS-001/movie.nfo","size":512,"mtime":1760000000}`,
 		query("path", "string", "目标文件绝对路径。"))
+	set("PUT", "/api/v1/fs/upload", "流式分块上传文件到受管目录（支持 chunked 边下边传与原子落盘，上限 4 GiB）。",
+		`{"path":"/volume1/huangguo/短剧/S01E01.mp4","size":104857600,"mtime":1760000000}`,
+		query("path", "string", "目标文件绝对路径。"),
+		query("overwrite", "boolean", "目标已存在时是否覆盖，默认 true。"))
 	set("DELETE", "/api/v1/fs/file", "删除允许根目录内的文件或目录（禁止删除根目录本身）。",
 		`{"path":"/volume1/downloads/old.nfo","deleted":true}`,
 		query("path", "string", "目标绝对路径。"),
@@ -458,6 +466,42 @@ func nativeAPIDetails() map[string]apiDocDetail {
 			Example: `{"code":0,"data":{"deleted":true,"item_id":"<item-id>","type":"Primary","index":0,"path":"/media/poster.png"},"message":"ok"}`,
 		}, nativeDocError(CodeInvalidParam, "图片序号非法。"),
 			nativeDocError(CodeForbidden, "图片路径不在媒体库根目录内。"),
+			notFound},
+	}
+	details["GET /api/v1/libraries/{id}/images/{type}"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, path("type", "封面槽位：poster（或 primary）或 thumb；不区分大小写。"),
+			query("cover_mode", "string", "可选单次覆盖自动选片策略：latest、top_rated、daily。"),
+			query("maxWidth", "integer", "目标最大宽度 1–8192；省略或 0 返回原图。"),
+			query("maxHeight", "integer", "目标最大高度 1–8192；省略或 0 返回原图。")},
+		RequestHeaders: imageHeaders,
+		Responses: append(imageResponses[:len(imageResponses):len(imageResponses)],
+			nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+			nativeDocError(CodeInvalidParam, "封面槽位、cover_mode 或缩放尺寸非法。"),
+			nativeDocError(CodeOutOfRange, "缩放尺寸为负数或超过 8192。")),
+	}
+	details["POST /api/v1/libraries/{id}/images/{type}"] = apiDocDetail{
+		RequestContentType: "image/jpeg",
+		RequestExampleFile: "poster.jpg",
+		Parameters: []apiDocParameter{id, path("type", "封面槽位：poster（或 primary）或 thumb；不区分大小写。"),
+			body("原始请求体", "binary", "直接发送 JPEG、PNG 或 GIF 文件的原始字节，文件上限 20 MB。", true)},
+		RequestHeaders: []apiDocHeader{{
+			Name: "Content-Type", Required: true, Description: "image/jpeg、image/png 或 image/gif。", Example: "image/jpeg",
+		}},
+		Responses: []apiDocResponse{{
+			Status: 200, ContentType: "application/json", Description: "上传成功，返回媒体库自定义封面元数据。",
+			Example: `{"code":0,"data":{"url":"/api/v1/libraries/library/images/poster?etag=<etag>","source":"custom_upload","type":"poster","etag":"<etag>","width":400,"height":600},"message":"ok"}`,
+		}, nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+			nativeDocError(CodeUnsupportedMedia, "Content-Type 不是 JPEG、PNG 或 GIF。"),
+			nativeDocError(CodeInvalidParam, "封面槽位非法或图片二进制无法解码。"),
+			nativeDocError(CodeBodyTooLarge, "图片超过 20MB。")},
+	}
+	details["DELETE /api/v1/libraries/{id}/images/{type}"] = apiDocDetail{
+		Parameters: []apiDocParameter{id, path("type", "封面槽位：poster（或 primary）或 thumb；不区分大小写。")},
+		Responses: []apiDocResponse{{
+			Status: 200, ContentType: "application/json", Description: "删除成功（仅删除后台上传的自定义封面，不删除根目录文件）。",
+			Example: `{"code":0,"data":{"deleted":true,"library_id":"library","type":"poster"},"message":"ok"}`,
+		}, nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
+			nativeDocError(CodeInvalidParam, "封面槽位非法。"),
 			notFound},
 	}
 	setBody("PUT", "/api/v1/items/{id}/metadata", "部分更新条目元数据，写回 sidecar 与 catalog 后返回更新后的条目；未提交字段保持原值。",

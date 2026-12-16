@@ -509,9 +509,12 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "POST /api/v1/backups/{id}/verify", s.requireBearer(accessAdmin, s.handleBackupVerify))
 	s.route(mux, "POST /api/v1/backups/{id}/restore", s.requireBearer(accessAdmin, s.handleBackupRestore))
 
-	// 媒体库列表与单库统计。
+	// 媒体库列表、封面与单库统计。
 	s.route(mux, "GET /api/v1/libraries", s.require(accessRead, s.handleLibraries))
 	s.route(mux, "GET /api/v1/libraries/{id}/stats", s.require(accessRead, s.handleLibraryStats))
+	s.route(mux, "GET /api/v1/libraries/{id}/images/{type}", s.require(accessRead, s.handleLibraryImage))
+	mux.HandleFunc("POST /api/v1/libraries/{id}/images/{type}", s.requireBearer(accessWrite, s.handleLibraryImageUpload))
+	mux.HandleFunc("DELETE /api/v1/libraries/{id}/images/{type}", s.requireBearer(accessWrite, s.handleLibraryImageDelete))
 	s.route(mux, "GET /api/v1/library-settings", s.requireBearer(accessWrite, s.handleLibrarySettingsGet))
 	s.route(mux, "PUT /api/v1/library-settings/{id}", s.requireBearer(accessWrite, s.handleLibrarySettingsPut))
 	mux.HandleFunc("DELETE /api/v1/library-settings/{id}", s.requireBearer(accessWrite, s.handleLibrarySettingsDelete))
@@ -525,6 +528,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "POST /api/v1/fs/mkdir", s.requireBearer(accessWrite, s.handleFSMkdir))
 	s.route(mux, "GET /api/v1/fs/file", s.requireBearer(accessWrite, s.handleFSFileGet))
 	mux.HandleFunc("PUT /api/v1/fs/file", s.requireBearer(accessWrite, s.handleFSFilePut))
+	mux.HandleFunc("PUT /api/v1/fs/upload", s.requireBearer(accessWrite, s.handleFSUpload))
 	mux.HandleFunc("DELETE /api/v1/fs/file", s.requireBearer(accessWrite, s.handleFSFileDelete))
 	s.route(mux, "POST /api/v1/fs/move", s.requireBearer(accessWrite, s.handleFSMove))
 	s.route(mux, "GET /api/v1/fs/tasks/{id}", s.requireBearer(accessWrite, s.handleFSTaskGet))
@@ -794,20 +798,28 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // handleLibraries 处理 GET /api/v1/libraries。
 //
-// 权限：read。按配置顺序返回媒体库及各自条目数；索引未建立时计数为 0。
+// 权限：read。按配置顺序返回媒体库、各自条目数以及解析后的 poster/thumb 封面；索引未建立时计数为 0。
 func (s *Server) handleLibraries(w http.ResponseWriter, r *http.Request) {
+	coverModeOverride := strings.TrimSpace(r.URL.Query().Get("cover_mode"))
+	if coverModeOverride != "" && !config.ValidCoverMode(coverModeOverride) {
+		respondError(w, CodeInvalidParam)
+		return
+	}
 	ix := s.currentIndex()
 	var items []map[string]interface{}
 	typeCounts := make(map[string]map[string]int)
+	itemsByLibrary := make(map[string][]*model.Item)
 	if ix != nil {
 		ix.ForEachMatch(index.Query{}, func(item *model.Item) bool {
 			if typeCounts[item.LibraryID] == nil {
 				typeCounts[item.LibraryID] = make(map[string]int)
 			}
 			typeCounts[item.LibraryID][item.Type]++
+			itemsByLibrary[item.LibraryID] = append(itemsByLibrary[item.LibraryID], item)
 			return true
 		})
 	}
+	now := time.Now()
 	for _, library := range s.currentLibraries() {
 		count := 0
 		if ix != nil {
@@ -820,14 +832,27 @@ func (s *Server) handleLibraries(w http.ResponseWriter, r *http.Request) {
 		if types == nil {
 			types = map[string]int{}
 		}
-		items = append(items, map[string]interface{}{
-			"id":      library.ID,
-			"name":    library.Name,
-			"enabled": library.IsEnabled(),
-			"roots":   library.Roots,
-			"items":   count,
-			"types":   types,
-		})
+		mode := library.EffectiveCoverMode()
+		if coverModeOverride != "" {
+			mode = coverModeOverride
+		}
+		poster, thumb := s.resolveLibraryCovers(library, itemsByLibrary[library.ID], mode, now)
+		entry := map[string]interface{}{
+			"id":         library.ID,
+			"name":       library.Name,
+			"enabled":    library.IsEnabled(),
+			"roots":      library.Roots,
+			"items":      count,
+			"types":      types,
+			"cover_mode": mode,
+		}
+		if poster != nil {
+			entry["poster"] = poster.Meta
+		}
+		if thumb != nil {
+			entry["thumb"] = thumb.Meta
+		}
+		items = append(items, entry)
 	}
 	respondOK(w, map[string]interface{}{"items": items})
 }

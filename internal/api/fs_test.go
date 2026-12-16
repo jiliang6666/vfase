@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1279,3 +1280,170 @@ func TestFSMoveEndToEndCrossVolumeAndMediaEdges(t *testing.T) {
 		t.Fatalf("save to missing DataDir DELETE code=%d want %d", r.Code, CodeInternal)
 	}
 }
+
+func TestFSUploadStreamAndGuards(t *testing.T) {
+	env := newTestEnv(t)
+	outRoot := filepath.Join(t.TempDir(), "huangguo")
+	if err := os.MkdirAll(outRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regBody, _ := json.Marshal(map[string]string{"name": "Huangguo", "path": outRoot})
+	if resp, r := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/workspace-roots/hg", "admin-token", string(regBody)); resp.StatusCode != http.StatusOK || r.Code != CodeOK {
+		t.Fatalf("register hg root failed: st=%d res=%+v", resp.StatusCode, r)
+	}
+
+	// 1. Streaming chunked upload via io.Pipe (multiple chunks > fsUploadChunkSize)
+	targetPath := filepath.Join(outRoot, "ShowA", "S01E01.mp4")
+	payload := bytes.Repeat([]byte("HGMP4STREAM!"), 30*1024) // 360 KiB
+	pr, pw := io.Pipe()
+	go func() {
+		defer pw.Close()
+		mid := len(payload) / 2
+		_, _ = pw.Write(payload[:mid])
+		_, _ = pw.Write(payload[mid:])
+	}()
+	req, err := http.NewRequest(http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(targetPath), pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer admin-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream upload status=%d want 200", resp.StatusCode)
+	}
+	gotBytes, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatalf("read uploaded file: %v", err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("uploaded content mismatch: got %d bytes want %d", len(gotBytes), len(payload))
+	}
+
+	// 2. overwrite=false rejects existing file with CodePlanCollision
+	resp2, r := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(targetPath)+"&overwrite=false", "admin-token", "second")
+	if resp2.StatusCode != http.StatusConflict || r.Code != CodePlanCollision {
+		t.Fatalf("overwrite=false got st=%d code=%d want 409/%d", resp2.StatusCode, r.Code, CodePlanCollision)
+	}
+
+	// 3. overwrite=true (default) replaces existing file
+	resp3, r := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(targetPath), "admin-token", "updated-data")
+	if resp3.StatusCode != http.StatusOK || r.Code != CodeOK {
+		t.Fatalf("overwrite=true got st=%d code=%d", resp3.StatusCode, r.Code)
+	}
+	if b, _ := os.ReadFile(targetPath); string(b) != "updated-data" {
+		t.Fatalf("overwrite content=%q", string(b))
+	}
+
+	// 4. Target is a directory -> CodePlanCollision
+	dirTarget := filepath.Join(outRoot, "ShowA")
+	resp4, r := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(dirTarget), "admin-token", "nope")
+	if resp4.StatusCode != http.StatusConflict || r.Code != CodePlanCollision {
+		t.Fatalf("dir target got st=%d code=%d", resp4.StatusCode, r.Code)
+	}
+
+	// 5. Missing path -> CodeMissingParam
+	resp5, r := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload", "admin-token", "nope")
+	if resp5.StatusCode != http.StatusBadRequest || r.Code != CodeMissingParam {
+		t.Fatalf("missing path got st=%d code=%d", resp5.StatusCode, r.Code)
+	}
+
+	// 6. Out-of-whitelist path -> CodePlanPath
+	resp6, r := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape("/etc/vfast-evil.bin"), "admin-token", "nope")
+	if resp6.StatusCode != http.StatusBadRequest || r.Code != CodePlanPath {
+		t.Fatalf("outside path got st=%d code=%d want 400/%d", resp6.StatusCode, r.Code, CodePlanPath)
+	}
+
+	// 7. Read-only token rejected with 403
+	resp7, _ := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(targetPath), "read-token", "nope")
+	if resp7.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only token got st=%d want 403", resp7.StatusCode)
+	}
+
+	// 8. Exceeding fsMaxUploadBytes -> CodeBodyTooLarge and no leftover .tmp
+	origMax := atomic.LoadInt64(&fsMaxUploadBytes)
+	atomic.StoreInt64(&fsMaxUploadBytes, 64)
+	t.Cleanup(func() { atomic.StoreInt64(&fsMaxUploadBytes, origMax) })
+	tooBigPath := filepath.Join(outRoot, "ShowA", "too-big.mp4")
+	resp8, r8 := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(tooBigPath), "admin-token", strings.Repeat("A", 128))
+	if resp8.StatusCode != http.StatusRequestEntityTooLarge || r8.Code != CodeBodyTooLarge {
+		t.Fatalf("too big upload got st=%d code=%d want 413/%d", resp8.StatusCode, r8.Code, CodeBodyTooLarge)
+	}
+	if _, err := os.Stat(tooBigPath); !os.IsNotExist(err) {
+		t.Fatalf("too big file should not exist")
+	}
+
+	// 9. Aborted stream leaves no target file and cleans up .tmp
+	atomic.StoreInt64(&fsMaxUploadBytes, origMax)
+	abortedPath := filepath.Join(outRoot, "ShowA", "aborted.mp4")
+	pr2, pw2 := io.Pipe()
+	go func() {
+		_, _ = pw2.Write([]byte("partial-chunk"))
+		_ = pw2.CloseWithError(io.ErrUnexpectedEOF)
+	}()
+	abortReq, _ := http.NewRequest(http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(abortedPath), pr2)
+	abortReq.Header.Set("Authorization", "Bearer admin-token")
+	if abortResp, err := http.DefaultClient.Do(abortReq); err == nil {
+		_ = abortResp.Body.Close()
+	}
+	if _, err := os.Stat(abortedPath); !os.IsNotExist(err) {
+		t.Fatalf("aborted upload should not commit target file")
+	}
+	entries, _ := os.ReadDir(filepath.Join(outRoot, "ShowA"))
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".vfast-upload-") {
+			t.Fatalf("aborted upload left temp file behind: %s", entry.Name())
+		}
+	}
+
+	// 10. Upload directly at root level (parent == ".") and verify non-regular/reader error branches
+	rootFile := filepath.Join(outRoot, "root-ep.mp4")
+	resp10, r10 := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(rootFile), "admin-token", "root-bytes")
+	if resp10.StatusCode != http.StatusOK || r10.Code != CodeOK {
+		t.Fatalf("root file upload got st=%d code=%d", resp10.StatusCode, r10.Code)
+	}
+	if b, _ := os.ReadFile(rootFile); string(b) != "root-bytes" {
+		t.Fatalf("root file content=%q", string(b))
+	}
+	// Context-canceled upload request
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(filepath.Join(outRoot, "canceled.mp4")), strings.NewReader("abc"))
+	canceledReq.Header.Set("Authorization", "Bearer admin-token")
+	if _, err := http.DefaultClient.Do(canceledReq); err == nil {
+		t.Fatal("expected canceled request error")
+	}
+	// Direct writeStreamAtomicInRoot reader error cleans up temp file
+	rootHandle, err := os.OpenRoot(outRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootHandle.Close()
+	if _, err := writeStreamAtomicInRoot(rootHandle, "err.mp4", errReader{}, nil); err == nil {
+		t.Fatal("expected reader error from writeStreamAtomicInRoot")
+	}
+
+	// 11. Uploading under a regular file (parent cannot be created) returns error cleanly
+	badParentTarget := filepath.Join(rootFile, "child.mp4")
+	resp11, r11 := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(badParentTarget), "admin-token", "data")
+	if resp11.StatusCode < 400 || r11.Code == CodeOK {
+		t.Fatalf("bad parent upload got st=%d code=%d", resp11.StatusCode, r11.Code)
+	}
+
+	// 12. Uploading onto a symlink target -> CodePlanCollision
+	symPath := filepath.Join(outRoot, "link.mp4")
+	if err := os.Symlink(rootFile, symPath); err != nil {
+		t.Fatal(err)
+	}
+	resp12, r12 := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/upload?path="+url.QueryEscape(symPath), "admin-token", "data")
+	if resp12.StatusCode != http.StatusConflict || r12.Code != CodePlanCollision {
+		t.Fatalf("symlink upload got st=%d code=%d want 409/%d", resp12.StatusCode, r12.Code, CodePlanCollision)
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }

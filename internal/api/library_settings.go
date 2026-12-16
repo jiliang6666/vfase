@@ -29,17 +29,19 @@ type librarySettings struct {
 }
 
 type librarySettingsRecord struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name,omitempty"`
-	Enabled *bool    `json:"enabled,omitempty"`
-	Roots   []string `json:"roots,omitempty"`
-	Deleted bool     `json:"deleted,omitempty"`
+	ID        string   `json:"id"`
+	Name      string   `json:"name,omitempty"`
+	Enabled   *bool    `json:"enabled,omitempty"`
+	Roots     []string `json:"roots,omitempty"`
+	CoverMode string   `json:"cover_mode,omitempty"`
+	Deleted   bool     `json:"deleted,omitempty"`
 }
 
 type librarySettingsInput struct {
-	Name    string   `json:"name"`
-	Enabled *bool    `json:"enabled"`
-	Roots   []string `json:"roots"`
+	Name      string   `json:"name"`
+	Enabled   *bool    `json:"enabled"`
+	Roots     []string `json:"roots"`
+	CoverMode string   `json:"cover_mode,omitempty"`
 }
 
 func upsertLibrary(libraries []config.Library, value config.Library) []config.Library {
@@ -111,7 +113,7 @@ func (s *Server) loadLibrarySettings() *librarySettings {
 					continue
 				}
 				value.overrides = append(value.overrides, config.Library{
-					ID: record.ID, Name: record.Name, Enabled: record.Enabled, Roots: record.Roots,
+					ID: record.ID, Name: record.Name, Enabled: record.Enabled, Roots: record.Roots, CoverMode: record.CoverMode,
 				})
 			}
 		}
@@ -135,7 +137,7 @@ func saveLibrarySettings(dataDir string, overrides []config.Library, deleted map
 	records := make([]librarySettingsRecord, 0, len(overrides)+len(deleted))
 	for _, library := range overrides {
 		records = append(records, librarySettingsRecord{
-			ID: library.ID, Name: library.Name, Enabled: library.Enabled, Roots: library.Roots,
+			ID: library.ID, Name: library.Name, Enabled: library.Enabled, Roots: library.Roots, CoverMode: library.CoverMode,
 		})
 	}
 	ids := make([]string, 0, len(deleted))
@@ -167,17 +169,19 @@ func (s *Server) currentLibraries() []config.Library {
 }
 
 type librarySettingsView struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Enabled bool     `json:"enabled"`
-	Roots   []string `json:"roots"`
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Enabled   bool     `json:"enabled"`
+	Roots     []string `json:"roots"`
+	CoverMode string   `json:"cover_mode"`
 }
 
 func libraryViews(libraries []config.Library) []librarySettingsView {
 	items := make([]librarySettingsView, 0, len(libraries))
 	for _, library := range libraries {
 		items = append(items, librarySettingsView{
-			ID: library.ID, Name: library.Name, Enabled: library.IsEnabled(), Roots: append([]string{}, library.Roots...),
+			ID: library.ID, Name: library.Name, Enabled: library.IsEnabled(),
+			Roots: append([]string{}, library.Roots...), CoverMode: library.EffectiveCoverMode(),
 		})
 	}
 	return items
@@ -240,7 +244,13 @@ func (s *Server) handleLibrarySettingsPut(w http.ResponseWriter, r *http.Request
 	for i, root := range input.Roots {
 		input.Roots[i] = filepath.Clean(root)
 	}
-	library := config.Library{ID: r.PathValue("id"), Name: name, Enabled: input.Enabled, Roots: input.Roots}
+	library := config.Library{
+		ID:        r.PathValue("id"),
+		Name:      name,
+		Enabled:   input.Enabled,
+		Roots:     input.Roots,
+		CoverMode: strings.TrimSpace(input.CoverMode),
+	}
 	libraries, code, detail := s.updateLibrarySettings(library)
 	switch {
 	case code == CodeOK:
@@ -278,6 +288,9 @@ func (s *Server) updateLibrarySettings(library config.Library) ([]config.Library
 	existing, exists := s.libraryByID(library.ID)
 	if library.Enabled == nil && exists {
 		library.Enabled = existing.Enabled
+	}
+	if library.CoverMode == "" && exists {
+		library.CoverMode = existing.CoverMode
 	}
 	overrides := upsertLibrary(slices.Clone(current.overrides), library)
 	deleted := cloneDeletedLibraries(current.deleted)
@@ -343,6 +356,7 @@ func (s *Server) deleteLibrarySettings(ctx context.Context, id string) ([]config
 		}
 	}
 	s.evictItemCaches(itemIDs)
+	s.removeLibraryCustomCovers(id)
 	if err := s.ReloadIndex(operationCtx); err != nil {
 		s.log.Warn("reload index after library delete failed", "library", id, "error", err)
 		return nil, len(itemIDs), CodeInternal, ""
