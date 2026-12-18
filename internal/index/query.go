@@ -110,7 +110,11 @@ func (ix *Index) Items(q Query) (Page, error) {
 	entries := ix.orders[kind]
 	ranks := ix.ranks[kind]
 	if q.OrderKey != nil {
-		kind = "played"
+		customSort := strings.ToLower(strings.TrimSpace(q.Sort))
+		if customSort == "" {
+			customSort = "played"
+		}
+		kind = customSort
 		entries = make([]sortEntry, 0, len(ix.items))
 		for position := range ix.items {
 			if !ix.removed.contains(position) {

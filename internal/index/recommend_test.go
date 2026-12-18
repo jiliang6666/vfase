@@ -694,3 +694,32 @@ func TestRecommendHandlesEmptyFeatureAndNonActorPeople(t *testing.T) {
 		}
 	}
 }
+
+func TestRecommendMultipleLibraries(t *testing.T) {
+	items := []model.Item{
+		{ID: "seed", LibraryID: "lib-a", Type: model.TypeMovie, Name: "Seed", Genres: []string{"Action"}},
+		{ID: "in-a", LibraryID: "lib-a", Type: model.TypeMovie, Name: "In A", Genres: []string{"Action"}},
+		{ID: "in-b", LibraryID: "lib-b", Type: model.TypeMovie, Name: "In B", Genres: []string{"Action"}},
+		{ID: "in-c", LibraryID: "lib-c", Type: model.TypeMovie, Name: "In C", Genres: []string{"Action"}},
+	}
+	ix := Build(items, nil)
+	ids := recommendIDs(RecommendPage{Items: recommendAll(t, ix, []RecommendSeed{{ItemID: "seed"}}, RecommendOptions{
+		LibraryIDs: []string{"lib-a", "lib-b"},
+		Limit:      10,
+	})})
+	if len(ids) != 2 {
+		t.Fatalf("multi-library ids = %v, want 2 items from lib-a and lib-b", ids)
+	}
+	for _, id := range ids {
+		if id == "in-c" {
+			t.Fatalf("lib-c item leaked into lib-a,lib-b recommendation: %v", ids)
+		}
+	}
+	missing := recommendAll(t, ix, []RecommendSeed{{ItemID: "seed"}}, RecommendOptions{
+		LibraryIDs: []string{"missing-1", "missing-2"},
+		Limit:      10,
+	})
+	if len(missing) != 0 {
+		t.Fatalf("expected empty for unknown libraries, got %+v", missing)
+	}
+}

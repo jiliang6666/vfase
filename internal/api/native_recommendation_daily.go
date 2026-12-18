@@ -64,6 +64,7 @@ func (s *Server) buildDailyRecommendation(r *http.Request, ix *index.Index, cont
 	profileKey := recommendationProfileKey(context, "daily="+day)
 	pool, err := ix.WithSimilarityWeights(context.weights).Recommend(context.seedInputs, index.RecommendOptions{
 		LibraryID:             context.libraryID,
+		LibraryIDs:            context.libraryIDs,
 		Limit:                 dailyRecommendationPoolSize,
 		Exclude:               context.exclude,
 		Feedback:              context.feedback,

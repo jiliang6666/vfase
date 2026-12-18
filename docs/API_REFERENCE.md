@@ -70,6 +70,18 @@
 | `DELETE /api/v1/playback/cache` | write Bearer | 清理闲置转码文件和缩略图 |
 | `GET /api/v1/playback/statistics` | read | 播放区间按影片与演员汇总的观看时长 |
 | `GET /api/v1/playback/intervals` | read | 播放区间明细，可按用户和条目过滤 |
+| `GET /api/v1/movies/stale` | read | 久未观看且与最爱画像匹配度较低的影片 |
+| `GET /api/v1/people/stale` | read | 久未观看且与最爱画像匹配度较低的演员 |
+| `GET /api/v1/stats/watch` | read | 观影轨迹统计（月度/24小时分布、演员榜与发行商榜） |
+| `GET /api/v1/home` | read | 跨库首页聚合（最近新增未看、最近播放、续播与统计） |
+| `GET /api/v1/discovery` | read | 跨库去重四行发现推荐（daily/diverse/rewatch/gems） |
+| `GET /api/v1/search` | read | 跨库全局搜索（按匹配度排序的影片与人物及库内片数） |
+| `POST /api/v1/audit/metadata` | read | 元数据完整度与标签清洗规则单次服务端体检 |
+| `POST /api/v1/items/tags/normalize` | write Bearer | 按别名与屏蔽词规则批量预览或原子写回标签 |
+| `POST /api/v1/items/batch-delete` | write Bearer | 批量删除影片/分集及媒体文件并返回逐项明细 |
+| `GET/POST /api/v1/smart-playlists` | read / write Bearer | 跨端共享的智能片单列表与创建 |
+| `GET/PUT/DELETE /api/v1/smart-playlists/{id}` | read / write Bearer | 智能片单详情、更新与删除 |
+| `GET /api/v1/smart-playlists/{id}/items` | read | 智能片单服务端实时求值与分页（含收藏演员与三围/罩杯） |
 | `GET /api/v1/analysis/status` | read | 特征分析与队列统计 |
 | `POST /api/v1/analysis/backfill` | write 或 admin Bearer | 为缺失或过期特征持久化入队 |
 | `GET /api/v1/settings` | write 或 admin Bearer | 运行期设置、调度和状态 |
@@ -239,10 +251,10 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 | `person_ids`、`person_name`、`person_type` | 逗号分隔的人物 ID、人物全名及职业；按 ID 或姓名筛选时默认限定演员 |
 | `ids`、`parent_id` | 逗号分隔的条目 ID；剧集的直接子条目是季，季的直接子条目是集 |
 | `q` | 匹配名称、原名或演员名的关键词 |
-| `user_id`、`favorite`、`played` | 指定用户时为当前页附加 `user_data`，并可筛选收藏和已看状态 |
+| `user_id`、`favorite`、`played`、`favorite_actors_only` | 指定用户时为当前页附加 `user_data`，可筛选收藏、已看状态及仅收藏演员参演影片 |
 | `has_overview`、`has_subtitles` | 按简介或本地字幕是否存在筛选 |
 | `min_rating`、`max_rating`、`min_runtime_ticks`、`max_runtime_ticks` | 按社区评分或片长范围筛选 |
-| `sort` / `order` | `name`、`added`、`year`、`rating`、`runtime`、`index`、`premiere`、`random`、`played` / `asc`、`desc`；默认 `name` / `asc`，`played` 需要 `user_id` |
+| `sort` / `order` | `name`、`added`、`year`、`rating`、`runtime`、`index`、`premiere`、`random`、`played`、`popular` / `asc`、`desc`；默认 `name` / `asc`，`played` 与 `popular` 需要 `user_id` |
 | `limit` | 默认 50，上限 500；超出上限会截断 |
 | `cursor` | 上一页的 `next_cursor`；应进行 URL 编码并原样传回 |
 | `offset` | 从零起算的页偏移量；不能与 `cursor` 同用，返回 `total` |
@@ -258,11 +270,33 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 每个候选的 `recommendation` 对象包含 `id`、`source_item_id`、`item_id` 和从 `1` 起算的 `rank`，同一次响应的候选共用一个 `id`。从推荐入口播放时保留所选候选的对象，并在播放 `start` 上报中原样回传。
 
-`GET /api/v1/people` 接受 `q`、`library`、`limit`、`cursor`、`person_type`、`user_id` 和 `favorite`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}/items` 返回 `person` 和 `items`，`limit` 为 1–200、默认 200。`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`co_actors`、`similar_people`，`limit` 为 1–200、默认 20。非法或越界 `limit` 返回 HTTP 400 / `1001`。
+`GET /api/v1/people` 接受 `q`、`library`、`genre`、`tag`、`year`、`limit`、`cursor`、`person_type`、`user_id` 和 `favorite`，返回人物列表、可选游标和非零总数。`GET /api/v1/people/{id}` 支持可选 `library` 与 `user_id`，在返回人物资料的同时附带范围统计 `stats`（`movie_count`、`total_item_count`、`played_movie_count`、`favorite_movie_count`、`play_count`、`watched_milliseconds`、`average_rating`、`last_played_date`）。`GET /api/v1/people/{id}/items` 支持可选 `library` 与 `user_id`，返回 `person`、`items` 与 `total`，`limit` 为 1–200、默认 200。`GET /api/v1/people/{id}/related` 返回 `person`、`items`、`total_items`、`co_actors`、`similar_people`，支持 `library`、`user_id`、`include_shared_items=true` 与 `limit`（1–200、默认 20）。非法或越界 `limit` 返回 HTTP 400 / `1001`。
 
-`GET /api/v1/people/rankings` 是标准演员热度排名与统计接口，供 AV Scrape、macOS 应用与 Direct Player 直接对接。统计每个演员的 `movie_count`、`played_movie_count`、`favorite_movie_count`、`play_count`、`watched_milliseconds`、`watched_minutes`、`watched_hours`、`average_rating`、`last_played_date`、`is_favorite`、`has_image`，并按 `play_count_weight`（默认 `0.5`）、`watched_minutes_weight`（默认 `0.35`）、`movie_count_weight`（默认 `0.15`）归一化计算 0–100 热度得分 `score` 及 `score_breakdown`。支持 `user_id`（`UserId` 别名，省略时汇总全部用户）、`library`、`q`、`favorite`、`only_watched`、`min_plays`、`min_movies`、`sort`（`score`/`play_count`/`watched_minutes`/`movie_count`/`played_movie_count`/`last_played`/`name`）、`order`（`asc`/`desc`）与分页参数 `limit`（1–200，默认 20）、`offset` 或 `page`（`offset` 与 `page` 互斥，同时传入返回 `1007`；三项权重全为 0 或越界返回 `1002`）。响应顶层附带归一化 `weights`、分页元信息（`total`、`page`、`total_pages`、`has_more`）与去重汇总 `summary`。
+`GET /api/v1/people/rankings` 是标准演员热度排名与统计接口，供 AV Scrape、macOS 应用与 Direct Player 直接对接。每项附带基础资料（`overview`、`birth_date`、`gender`、`tags`、`updated_at`）以及 `movie_count`、`played_movie_count`、`favorite_movie_count`、`play_count`、`watched_milliseconds`、`watched_minutes`、`watched_hours`、`average_rating`、`last_played_date`、`is_favorite`、`has_image`，并按 `play_count_weight`（默认 `0.5`）、`watched_minutes_weight`（默认 `0.35`）、`movie_count_weight`（默认 `0.15`）归一化计算 0–100 热度得分 `score` 及 `score_breakdown`。支持 `user_id`（`UserId` 别名，省略时汇总全部用户）、`library`、`q`、`favorite`、`only_watched`、`only_unwatched`（与 `only_watched` 互斥）、`min_plays`、`min_movies`、`sort`（`score`/`play_count`/`watched_minutes`/`movie_count`/`played_movie_count`/`favorite_movie_count`/`last_played`/`name`）、`order`（`asc`/`desc`）与分页参数 `limit`（1–200，默认 20）、`offset` 或 `page`（`offset` 与 `page` 互斥，同时传入返回 `1007`；三项权重全为 0 或越界返回 `1002`）。响应顶层附带归一化 `weights`、分页元信息（`total`、`page`、`total_pages`、`has_more`）与去重汇总 `summary`。
 
-`GET /api/v1/changes` 返回当前仍存在的条目增量与已提交的 `next_revision` 水位。新客户端应把上一次的 `next_revision` 作为 `after_revision`，它基于每次写入唯一递增的 `change_revision`，同一秒内多次更新不会漏报或重复；传入超前游标时 `next_revision` 不会倒退。旧参数 `since=<unix>` 仍兼容，语义为 `updated_at >= since`，可能重复返回同一秒的条目但不会漏报。`GET /api/v1/incomplete?limit=50` 返回缺失字段最多的条目。四个聚合接口返回 `data.items`，每项为 `{"value":"...","count":1}`，按计数降序排列。
+`GET /api/v1/home` 单次聚合跨库首页数据，支持 `user_id`、`library`（逗号分隔）、`type`（默认 `Movie`）、`limit`（1–200，默认 `56`）与 `resume_limit`（1–200，默认 `12`），返回 `stats`（`total_items`、`watched_items`、`unwatched_items`、`favorite_items`、`resume_count`）、`latest_unwatched`、`recently_played` 与 `resume`。`GET /api/v1/items/resume` 同步支持逗号分隔的多库 `library` 筛选。
+
+`GET /api/v1/discovery` 单次返回跨库去重的四行发现推荐（`daily`、`diverse`、`rewatch`、`gems`），支持 `user_id`、`library`/`library_id`（逗号分隔）、`limit`（默认 `16`）、`min_rating`、`shuffle_seed`、`seed_limit` 与 `track`。`GET /api/v1/recommendations` 同步支持逗号分隔的多库 `library` / `library_id`。
+
+`GET /api/v1/search` 跨可见媒体库一次检索条目与人物，参数为必填 `q` 及可选 `library`（逗号分隔）、`type`、`person_type`、`user_id`、`item_limit`（`movie_limit` 别名，0–100，默认 `20`）、`person_limit`（`actor_limit` 别名，0–100，默认 `20`）；按精确 > 前缀 > 名称包含 > 元数据包含排序，人物项附带所选库范围的 `movie_count`。
+
+`POST /api/v1/items/lookup` 除 `paths`、`provider_ids`、`codes` 外，支持可选 `library`（逗号分隔）与 `path_prefix` 范围过滤，方便远程预检快速判定重复番号。
+
+`POST /api/v1/audit/metadata` 合并元数据缺失检查（`overview`、`image`/`cover`、`people`/`actors`、`code`、`year`、`genre`、`runtime`、`studio`）与标签清洗规则（`tag_rules: { aliases, blocked_tags }`，维度名 `tags`），单次返回命中的条目、问题列表、`normalized_tags` 与 `summary.missing_by_field`。`POST /api/v1/items/tags/normalize` 支持 `dry_run: true/false` 预览或批量写回 sidecar 与 catalog 并刷新内存索引。
+
+`POST /api/v1/items/batch-delete` 接受 `item_ids`（1–200 项），复用单条删除的路径白名单与符号链接安全校验，返回 `deleted`、`failed` 及逐项 `results` 明细。
+
+`GET /api/v1/people` 新增 `match_mode=fuzzy`（支持全角、片假名、日文异体与常见繁简折叠及 1 处编辑距离分层排序，附带 `movie_count` 与 `match_tier`）以及三围/罩杯筛选（`min_bust`/`max_bust`/`min_waist`/`max_waist`/`min_hips`/`max_hips`/`cups`，从人物简介与标签解析厘米值与罩杯）。
+
+`/api/v1/smart-playlists` 提供跨终端共享的智能片单 CRUD 与服务端实时求值（`GET /api/v1/smart-playlists/{id}/items`），原生支持 `actors`、`genres`、`tags`、`studios`、`year_from`/`year_to`、`min_rating`、`played`、`favorites_only`、`favorite_actors_only`、`runtime_minutes_min`/`max`、`actor_measurements` 与排序分页。
+
+`GET /api/v1/movies/stale` 与 `GET /api/v1/people/stale` 用于找出长时间未观看且与用户最爱画像匹配度较低的影片与演员。两者均支持 `user_id`、`library`（逗号分隔）、`inactive_days`（1–3650，默认 `180`）、`include_never_played`（默认 `true`，包含入库超过阈值且从未观看的项）、`exclude_favorites`（默认 `true`）、`max_affinity`（0–1，按最爱画像亲和度过滤）、`profile_source`（`favorites` 默认、`watched`、`both` 或 `auto`）、`q`、`sort`、`order`、`limit`（1–200，默认 `50`）与 `offset`。`/movies/stale` 另支持 `exclude_favorite_actors`（默认 `false`），`/people/stale` 另支持 `exclude_with_favorite_movies`（默认 `true`）与 `min_movies`（默认 `1`）。响应返回可回收字节数 `reclaimable_bytes`、亲和度分项 `affinity_score`、综合冷门分 `cold_score` 及可读 `reasons`。
+
+`GET /api/v1/stats/watch` 按 `user_id`、`library`（逗号分隔）、`tz_offset`（-720–840 分钟，默认 `0`）与 `limit`（1–200，默认 `50`）聚合观影轨迹，返回 `movie_count`、`watched_movie_count`、`favorite_movie_count`、`total_plays`、`nominal_duration_seconds`、`watched_milliseconds`、`monthly_last_played`、`hourly_last_played`（24 小时数组）、`actor_ranking` 与 `publisher_ranking`。
+
+`GET /api/v1/recommendations?mode=gems` 提供服务端“遗珠发现”清单（未看过、非收藏的高口碑、收藏演员参演与沉淀老片，叠加负反馈降权与可选 `shuffle_seed` 确定性扰动），支持 `offset` + `limit` 分页并返回 `total`。
+
+`GET /api/v1/changes` 返回当前仍存在的条目增量与已提交的 `next_revision` 水位。新客户端应把上一次的 `next_revision` 作为 `after_revision`，它基于每次写入唯一递增的 `change_revision`，同一秒内多次更新不会漏报或重复；传入超前游标时 `next_revision` 不会倒退。旧参数 `since=<unix>` 仍兼容，语义为 `updated_at >= since`，可能重复返回同一秒的条目但不会漏报。`GET /api/v1/incomplete` 返回元数据不完整的条目，支持 `library`、`type`、`issue`/`missing`（`overview`/`image`/`cover`/`people`/`actors`/`code`/`production_year`/`year`/`genre`/`runtime`/`studio`）、`offset` 与 `limit`（默认 50），附带 `total` 与 `summary.missing_by_field`。四个聚合接口返回 `data.items`，每项为 `{"value":"...","count":1}`，按计数降序排列。
 
 ## 播放、HLS 与字幕
 

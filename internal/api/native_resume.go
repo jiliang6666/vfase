@@ -41,7 +41,14 @@ func (s *Server) handleNativeResume(w http.ResponseWriter, r *http.Request) {
 		respondCode(w, CodeInvalidParam, map[string]string{"error": "用户不存在。"})
 		return
 	}
-	libraryID := strings.TrimSpace(query.Get("library"))
+	libraryIDs := splitCSV(query.Get("library"))
+	var libSet map[string]struct{}
+	if len(libraryIDs) > 0 {
+		libSet = make(map[string]struct{}, len(libraryIDs))
+		for _, id := range libraryIDs {
+			libSet[id] = struct{}{}
+		}
+	}
 	filtered := make([]nativeResumeItem, 0, limit)
 	total := 0
 	err := s.users.VisitResume(r.Context(), userID, func(data model.UserData) (bool, error) {
@@ -49,8 +56,10 @@ func (s *Server) handleNativeResume(w http.ResponseWriter, r *http.Request) {
 		if !exists {
 			return true, nil
 		}
-		if libraryID != "" && item.LibraryID != libraryID {
-			return true, nil
+		if libSet != nil {
+			if _, ok := libSet[item.LibraryID]; !ok {
+				return true, nil
+			}
 		}
 		if itemType != "" && !strings.EqualFold(item.Type, itemType) {
 			return true, nil

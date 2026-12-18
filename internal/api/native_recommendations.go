@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"vfast/internal/index"
 	"vfast/internal/model"
@@ -194,6 +195,8 @@ const (
 	recommendationModeWatchlist = "watchlist"
 	// recommendationModeDaily 今日推荐：按日期确定性轮换，一天之内结果不变。
 	recommendationModeDaily = "daily"
+	// recommendationModeGems 遗珠发现：未看过的高口碑、收藏演员作品与沉淀老片。
+	recommendationModeGems = "gems"
 )
 
 // nativeRecommendationSeedView 是参与口味画像的一个种子条目。
@@ -273,6 +276,8 @@ type recommendationSeed struct {
 type recommendationContext struct {
 	userID     string
 	libraryID  string
+	libraryIDs []string
+	librarySet map[string]struct{}
 	limit      int
 	seedLimit  int
 	cursor     string
@@ -295,8 +300,10 @@ type recommendationContext struct {
 	maxPerActor int
 	// minRating 是重温模式的评分下限。
 	minRating float64
-	// offset 是重温与待看完模式的偏移量。
+	// offset 是重温、待看完、今日推荐与遗珠模式的偏移量。
 	offset int
+	// shuffleSeed 是遗珠发现的可选确定性扰动种子，用于“换一批”。
+	shuffleSeed int64
 }
 
 // recommendationContext 解析推荐接口的公共参数。
@@ -314,7 +321,7 @@ func (s *Server) recommendationContext(w http.ResponseWriter, r *http.Request) (
 	}
 	switch mode {
 	case recommendationModeMatch, recommendationModeDiverse, recommendationModeDaily,
-		recommendationModeRewatch, recommendationModeWatchlist:
+		recommendationModeRewatch, recommendationModeWatchlist, recommendationModeGems:
 	default:
 		respondError(w, CodeInvalidParam)
 		return nil, false
@@ -333,13 +340,16 @@ func (s *Server) recommendationContext(w http.ResponseWriter, r *http.Request) (
 		respondError(w, code)
 		return nil, false
 	}
-	libraryID := strings.TrimSpace(query.Get("library_id"))
-	if libraryID != "" {
-		if _, ok := s.libraryByID(libraryID); !ok {
-			respondError(w, CodeLibraryNotFound)
-			return nil, false
-		}
+	rawLibraries := strings.TrimSpace(query.Get("library_id"))
+	if rawLibraries == "" {
+		rawLibraries = strings.TrimSpace(query.Get("library"))
 	}
+	libraryIDs, librarySet, libCode := s.parseValidatedLibraries(rawLibraries)
+	if libCode != CodeOK {
+		respondError(w, libCode)
+		return nil, false
+	}
+	libraryID := strings.Join(libraryIDs, ",")
 	userID := defaultRecommendationUser(query.Get("user_id"))
 	if s.users != nil && !s.dashboardUserExists(r, userID) {
 		respondCode(w, CodeInvalidParam, map[string]string{"error": "用户不存在。"})
@@ -405,9 +415,20 @@ func (s *Server) recommendationContext(w http.ResponseWriter, r *http.Request) (
 		}
 		offset = value
 	}
+	var shuffleSeed int64
+	if raw := strings.TrimSpace(query.Get("shuffle_seed")); raw != "" {
+		value, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			respondError(w, CodeInvalidParam)
+			return nil, false
+		}
+		shuffleSeed = value
+	}
 	context := &recommendationContext{
 		userID:                userID,
 		libraryID:             libraryID,
+		libraryIDs:            libraryIDs,
+		librarySet:            librarySet,
 		limit:                 limit,
 		seedLimit:             seedLimit,
 		cursor:                strings.TrimSpace(query.Get("cursor")),
@@ -421,6 +442,7 @@ func (s *Server) recommendationContext(w http.ResponseWriter, r *http.Request) (
 		maxPerActor:           maxPerActor,
 		minRating:             minRating,
 		offset:                offset,
+		shuffleSeed:           shuffleSeed,
 	}
 	if s.users == nil {
 		return context, true
@@ -656,11 +678,15 @@ func (s *Server) handleNativeRecommendations(w http.ResponseWriter, r *http.Requ
 	case recommendationModeDaily:
 		s.handleRecommendationDaily(w, r, ix, context)
 		return
+	case recommendationModeGems:
+		s.handleRecommendationGems(w, ix, context)
+		return
 	}
 	s.recommendationSeeds(ix, context)
 	profileKey := recommendationProfileKey(context, "profile")
 	page, err := ix.WithSimilarityWeights(context.weights).Recommend(context.seedInputs, index.RecommendOptions{
 		LibraryID:             context.libraryID,
+		LibraryIDs:            context.libraryIDs,
 		Limit:                 context.limit,
 		Exclude:               context.exclude,
 		Feedback:              context.feedback,
@@ -688,11 +714,15 @@ func (s *Server) handleNativeRecommendations(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-// handleRecommendationRewatch 返回已看完且评分高的条目，供重温提醒使用。
-//
-// 评分优先取个人星级，没有个人星级时用社区评分折算到 1–5；低于 min_rating
-// 的条目不返回。列表按评分降序，最久没看的排在前面。
-func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.Index, context *recommendationContext) {
+func (c *recommendationContext) matchesLibrary(libraryID string) bool {
+	if len(c.librarySet) == 0 {
+		return true
+	}
+	_, ok := c.librarySet[libraryID]
+	return ok
+}
+
+func (s *Server) computeRecommendationRewatch(ix *index.Index, context *recommendationContext, extraExclude map[string]struct{}) []nativeRecommendationItemView {
 	type entry struct {
 		item      model.Item
 		score     float64
@@ -704,11 +734,16 @@ func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.In
 		if !value.Played {
 			continue
 		}
+		if extraExclude != nil {
+			if _, skip := extraExclude[itemID]; skip {
+				continue
+			}
+		}
 		item, ok := ix.Item(itemID)
 		if !ok || item.IsTVContainer() {
 			continue
 		}
-		if context.libraryID != "" && item.LibraryID != context.libraryID {
+		if !context.matchesLibrary(item.LibraryID) {
 			continue
 		}
 		if context.feedback.IsHiddenItem(item) {
@@ -738,17 +773,29 @@ func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.In
 		}
 		return entries[i].item.ID < entries[j].item.ID
 	})
-	total := len(entries)
-	items := make([]nativeRecommendationItemView, 0, context.limit)
-	for _, value := range paginateEntries(len(entries), context.offset, context.limit) {
-		item := entries[value].item
+	items := make([]nativeRecommendationItemView, 0, len(entries))
+	for _, value := range entries {
 		items = append(items, nativeRecommendationItemView{
-			Item:  viewItem(item),
-			Score: roundRecommendationScore(entries[value].score / 5),
+			Item:  viewItem(value.item),
+			Score: roundRecommendationScore(value.score / 5),
 			Reasons: []string{
-				"重温提醒: 评分 " + strconv.FormatFloat(entries[value].score, 'f', 1, 64),
+				"重温提醒: 评分 " + strconv.FormatFloat(value.score, 'f', 1, 64),
 			},
 		})
+	}
+	return items
+}
+
+// handleRecommendationRewatch 返回已看完且评分高的条目，供重温提醒使用。
+//
+// 评分优先取个人星级，没有个人星级时用社区评分折算到 1–5；低于 min_rating
+// 的条目不返回。列表按评分降序，最久没看的排在前面。
+func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.Index, context *recommendationContext) {
+	all := s.computeRecommendationRewatch(ix, context, nil)
+	total := len(all)
+	items := make([]nativeRecommendationItemView, 0, context.limit)
+	for _, value := range paginateEntries(total, context.offset, context.limit) {
+		items = append(items, all[value])
 	}
 	respondOK(w, nativeRecommendationView{
 		UserID: context.userID,
@@ -757,6 +804,160 @@ func (s *Server) handleRecommendationRewatch(w http.ResponseWriter, ix *index.In
 		Total:  total,
 		Offset: context.offset,
 	})
+}
+
+func (s *Server) computeRecommendationGems(ix *index.Index, context *recommendationContext, extraExclude map[string]struct{}) []nativeRecommendationItemView {
+	favActors := make(map[string]string)
+	ix.ForEachPerson(func(person *model.Person) bool {
+		if context.userData[person.ID].IsFavorite {
+			favActors[person.ID] = person.Name
+		}
+		return true
+	})
+
+	classicYearCutoff := time.Now().Year() - 3
+	type gemEntry struct {
+		item      model.Item
+		score     float64
+		effective float64
+		reasons   []string
+	}
+	entries := make([]gemEntry, 0)
+	ix.ForEachMatch(index.Query{
+		LibraryIDs: context.libraryIDs,
+		Types:      []string{model.TypeMovie},
+	}, func(item *model.Item) bool {
+		if item.Type != model.TypeMovie {
+			return true
+		}
+		if _, excluded := context.exclude[item.ID]; excluded {
+			return true
+		}
+		if extraExclude != nil {
+			if _, excluded := extraExclude[item.ID]; excluded {
+				return true
+			}
+		}
+		if context.userData[item.ID].IsFavorite {
+			return true
+		}
+		if context.feedback.IsHiddenItem(*item) {
+			return true
+		}
+
+		score := 0.0
+		reasons := make([]string, 0, 3)
+		for _, credit := range item.People {
+			if !strings.EqualFold(strings.TrimSpace(credit.Type), model.RoleActor) {
+				continue
+			}
+			if name, ok := favActors[credit.PersonID]; ok {
+				score += 0.45
+				if name == "" {
+					name = credit.Name
+				}
+				if name != "" {
+					reasons = append(reasons, "收藏演员: "+name)
+				}
+				break
+			}
+		}
+		if item.CommunityRating >= 7.0 {
+			bonus := (item.CommunityRating - 6.0) * 0.11
+			if bonus > 0.45 {
+				bonus = 0.45
+			}
+			score += bonus
+			reasons = append(reasons, "高口碑: "+strconv.FormatFloat(item.CommunityRating, 'f', 1, 64))
+		}
+		if item.ProductionYear > 0 && item.ProductionYear <= classicYearCutoff {
+			score += 0.12
+			reasons = append(reasons, "经典沉淀: "+strconv.Itoa(item.ProductionYear))
+		}
+		if score <= 0.25 {
+			return true
+		}
+		score *= context.feedback.PenaltyMultiplier(*item)
+		if score > 1 {
+			score = 1
+		}
+		if len(reasons) == 0 && len(item.Studios) > 0 && strings.TrimSpace(item.Studios[0]) != "" {
+			reasons = append(reasons, "制片方: "+strings.TrimSpace(item.Studios[0]))
+		}
+		effective := score
+		if context.shuffleSeed != 0 {
+			effective += gemDeterministicJitter(item.ID, context.shuffleSeed) * 0.05
+		}
+		entries = append(entries, gemEntry{
+			item:      *item,
+			score:     score,
+			effective: effective,
+			reasons:   reasons,
+		})
+		return true
+	})
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].effective != entries[j].effective {
+			return entries[i].effective > entries[j].effective
+		}
+		if entries[i].score != entries[j].score {
+			return entries[i].score > entries[j].score
+		}
+		if entries[i].item.CommunityRating != entries[j].item.CommunityRating {
+			return entries[i].item.CommunityRating > entries[j].item.CommunityRating
+		}
+		return entries[i].item.ID < entries[j].item.ID
+	})
+
+	items := make([]nativeRecommendationItemView, 0, len(entries))
+	for _, entry := range entries {
+		items = append(items, nativeRecommendationItemView{
+			Item:    viewItem(entry.item),
+			Score:   roundRecommendationScore(entry.score),
+			Reasons: entry.reasons,
+		})
+	}
+	return items
+}
+
+// handleRecommendationGems 返回未看过的高口碑、收藏演员参演与沉淀老片，用于“遗珠发现”。
+//
+// 规则对齐客户端遗珠发现：排除已看/在看/已收藏/已屏蔽条目，按收藏演员（+0.45）、
+// 高口碑（>=7.0 最高 +0.45）、沉淀年份（距今 >=3 年 +0.12）合成得分，叠加负反馈
+// 降权与可选 shuffle_seed 确定性扰动。
+func (s *Server) handleRecommendationGems(w http.ResponseWriter, ix *index.Index, context *recommendationContext) {
+	all := s.computeRecommendationGems(ix, context, nil)
+	total := len(all)
+	items := make([]nativeRecommendationItemView, 0, context.limit)
+	for _, idx := range paginateEntries(total, context.offset, context.limit) {
+		items = append(items, all[idx])
+	}
+	respondOK(w, nativeRecommendationView{
+		UserID: context.userID,
+		Mode:   context.mode,
+		Items:  items,
+		Total:  total,
+		Offset: context.offset,
+	})
+}
+
+func gemDeterministicJitter(itemID string, seed int64) float64 {
+	var hash uint64 = 14695981039346656037
+	for i := 0; i < len(itemID); i++ {
+		hash ^= uint64(itemID[i])
+		hash *= 1099511628211
+	}
+	bits := uint64(seed)
+	for i := 0; i < 8; i++ {
+		hash ^= bits & 0xff
+		hash *= 1099511628211
+		bits >>= 8
+	}
+	hash ^= hash >> 33
+	hash *= 0xff51afd7ed558ccd
+	hash ^= hash >> 33
+	return float64(hash%10000) / 10000.0
 }
 
 // handleRecommendationWatchlist 返回收藏里还没看完的条目。
@@ -777,7 +978,7 @@ func (s *Server) handleRecommendationWatchlist(w http.ResponseWriter, ix *index.
 		if !ok || item.IsTVContainer() {
 			continue
 		}
-		if context.libraryID != "" && item.LibraryID != context.libraryID {
+		if !context.matchesLibrary(item.LibraryID) {
 			continue
 		}
 		if context.feedback.IsHiddenItem(item) {
@@ -869,6 +1070,7 @@ func (s *Server) handleItemRecommendations(w http.ResponseWriter, r *http.Reques
 		{ItemID: item.ID, Weight: 1},
 	}, index.RecommendOptions{
 		LibraryID:             context.libraryID,
+		LibraryIDs:            context.libraryIDs,
 		Limit:                 context.limit,
 		Exclude:               context.exclude,
 		Feedback:              context.feedback,

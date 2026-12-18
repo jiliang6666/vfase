@@ -3,12 +3,14 @@ package api
 import (
 	"errors"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"vfast/internal/index"
 	"vfast/internal/model"
+	"vfast/internal/userstore"
 )
 
 const relatedLimitMaximum = 200
@@ -225,15 +227,31 @@ func (s *Server) handleItemRelated(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type personStats struct {
+	LibraryIDs          []string `json:"library_ids,omitempty"`
+	MovieCount          int      `json:"movie_count"`
+	TotalItemCount      int      `json:"total_item_count"`
+	PlayedMovieCount    int      `json:"played_movie_count"`
+	FavoriteMovieCount  int      `json:"favorite_movie_count"`
+	PlayCount           int      `json:"play_count"`
+	WatchedMilliseconds int64    `json:"watched_milliseconds"`
+	AverageRating       float64  `json:"average_rating,omitempty"`
+	LastPlayedDate      string   `json:"last_played_date,omitempty"`
+}
+
 type personView struct {
 	model.Person
-	UserData *model.UserData `json:"user_data,omitempty"`
+	UserData   *model.UserData `json:"user_data,omitempty"`
+	Stats      *personStats    `json:"stats,omitempty"`
+	MovieCount *int            `json:"movie_count,omitempty"`
+	MatchTier  *int            `json:"match_tier,omitempty"`
 }
 
 // handlePeople 处理 GET /api/v1/people。
 //
-// 权限：read。支持 q/library/person_type/favorite 过滤与 limit/cursor 分页。
-// 参数非法返回 1001，游标无效返回 1006。
+// 权限：read。支持 q/library/person_type/genre/tag/year/favorite/match_mode 及三围/罩杯过滤，
+// 默认使用 limit/cursor 分页；match_mode=fuzzy 支持简繁/假名归一化与一处编辑距离分层排序。
+// 参数非法返回 1001，越界返回 1002，游标无效返回 1006。
 func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
@@ -250,7 +268,25 @@ func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = value
 	}
+	matchMode := strings.ToLower(strings.TrimSpace(query.Get("match_mode")))
+	if matchMode != "" && matchMode != "contains" && matchMode != "fuzzy" {
+		respondError(w, CodeInvalidParam)
+		return
+	}
+	measurements, mCode := parseMeasurementQueryParams(query)
+	if mCode != CodeOK {
+		respondError(w, mCode)
+		return
+	}
 	personTypes := splitCSV(query.Get("person_type"))
+	libraries := splitCSV(query.Get("library"))
+	genres := splitCSV(query.Get("genre"))
+	tags := splitCSV(query.Get("tag"))
+	years, yearCode := parseYears(query.Get("year"))
+	if yearCode != 0 {
+		respondError(w, yearCode)
+		return
+	}
 	favorite, code := nativeOptionalQueryBool(query, "favorite")
 	if code != CodeOK {
 		respondError(w, code)
@@ -274,17 +310,143 @@ func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, err := ix.People(index.PeopleQuery{
-		Query:      query.Get("q"),
-		LibraryIDs: splitCSV(query.Get("library")),
-		Limit:      limit,
-		Cursor:     query.Get("cursor"),
-		Match: func(person *model.Person) bool {
-			if len(personTypes) > 0 && !ix.PersonHasType(person.ID, personTypes...) {
+	var allowedByItems map[string]struct{}
+	var movieCounts map[string]int
+	needItemScan := len(genres) > 0 || len(tags) > 0 || len(years) > 0 || matchMode == "fuzzy"
+	if needItemScan {
+		if len(genres) > 0 || len(tags) > 0 || len(years) > 0 || len(libraries) > 0 {
+			allowedByItems = make(map[string]struct{})
+		}
+		if matchMode == "fuzzy" {
+			movieCounts = make(map[string]int)
+		}
+		ix.ForEachMatch(index.Query{
+			LibraryIDs: libraries,
+			Genres:     genres,
+			Tags:       tags,
+			Years:      years,
+		}, func(item *model.Item) bool {
+			seen := make(map[string]struct{}, len(item.People))
+			for _, credit := range item.People {
+				if credit.PersonID == "" {
+					continue
+				}
+				if len(personTypes) > 0 && !nativeContainsFold(personTypes, credit.Type) {
+					continue
+				}
+				if _, dup := seen[credit.PersonID]; dup {
+					continue
+				}
+				seen[credit.PersonID] = struct{}{}
+				if allowedByItems != nil {
+					allowedByItems[credit.PersonID] = struct{}{}
+				}
+				if movieCounts != nil && item.Type == model.TypeMovie {
+					movieCounts[credit.PersonID]++
+				}
+			}
+			return true
+		})
+	}
+	baseMatch := func(person *model.Person) bool {
+		if len(personTypes) > 0 && !ix.PersonHasType(person.ID, personTypes...) {
+			return false
+		}
+		if allowedByItems != nil {
+			if _, ok := allowedByItems[person.ID]; !ok {
 				return false
 			}
-			return favorite == nil || flags[person.ID].IsFavorite == *favorite
-		},
+		}
+		if favorite != nil && flags[person.ID].IsFavorite != *favorite {
+			return false
+		}
+		if measurements != nil && !matchesMeasurementCriteria(parsePersonMeasurements(person), measurements) {
+			return false
+		}
+		return true
+	}
+
+	if matchMode == "fuzzy" {
+		term := strings.TrimSpace(query.Get("q"))
+		offset, offCode := nativeOffset(query)
+		if offCode != CodeOK {
+			respondError(w, offCode)
+			return
+		}
+		if limit <= 0 {
+			limit = 50
+		} else if limit > 500 {
+			limit = 500
+		}
+		type fuzzyEntry struct {
+			person     model.Person
+			tier       int
+			dist       int
+			movieCount int
+		}
+		matched := make([]fuzzyEntry, 0)
+		ix.ForEachPerson(func(person *model.Person) bool {
+			if !baseMatch(person) {
+				return true
+			}
+			tier, dist := 0, 0
+			if term != "" {
+				var ok bool
+				tier, dist, ok = bestFuzzyPersonMatch(term, person)
+				if !ok {
+					return true
+				}
+			}
+			matched = append(matched, fuzzyEntry{
+				person:     *person,
+				tier:       tier,
+				dist:       dist,
+				movieCount: movieCounts[person.ID],
+			})
+			return true
+		})
+		sort.SliceStable(matched, func(i, j int) bool {
+			if matched[i].tier != matched[j].tier {
+				return matched[i].tier < matched[j].tier
+			}
+			if matched[i].dist != matched[j].dist {
+				return matched[i].dist < matched[j].dist
+			}
+			if matched[i].movieCount != matched[j].movieCount {
+				return matched[i].movieCount > matched[j].movieCount
+			}
+			li := strings.ToLower(matched[i].person.Name)
+			lj := strings.ToLower(matched[j].person.Name)
+			if li != lj {
+				return li < lj
+			}
+			return matched[i].person.ID < matched[j].person.ID
+		})
+		total := len(matched)
+		items := make([]personView, 0, min(limit, total))
+		for _, idx := range paginateEntries(total, offset, limit) {
+			entry := matched[idx]
+			mc := entry.movieCount
+			view := personView{Person: entry.person, MovieCount: &mc}
+			if term != "" {
+				t := entry.tier
+				view.MatchTier = &t
+			}
+			if userID != "" {
+				view.UserData = nativeUserDataOrDefault(flags, userID, entry.person.ID)
+			}
+			items = append(items, view)
+		}
+		respondOK(w, listData{Items: items, Total: total})
+		return
+	}
+
+	page, err := ix.People(index.PeopleQuery{
+		Query:      query.Get("q"),
+		LibraryIDs: libraries,
+		Limit:      limit,
+		Cursor:     query.Get("cursor"),
+		Match:      baseMatch,
 	})
 	if errors.Is(err, index.ErrInvalidCursor) {
 		respondError(w, CodeInvalidCursor)
@@ -307,7 +469,8 @@ func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 
 // handlePerson 处理 GET /api/v1/people/{id}。
 //
-// 权限：read。返回人物详情；不存在返回 1200。
+// 权限：read。返回人物详情及作品统计（支持可选 library 与 user_id）；
+// 人物不存在返回 1200，媒体库不存在返回 1700，用户非法返回 1001。
 func (s *Server) handlePerson(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
@@ -319,12 +482,19 @@ func (s *Server) handlePerson(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
+	libraries, libSet, libCode := s.parseValidatedLibraries(r.URL.Query().Get("library"))
+	if libCode != CodeOK {
+		respondError(w, libCode)
+		return
+	}
 	view := personView{Person: person}
 	userID, code := s.nativeReadUserID(r, false)
 	if code != CodeOK {
 		respondError(w, code)
 		return
 	}
+	var playbackSummaries map[string]userstore.ItemPlaybackSummary
+	var watchTotals map[string]int64
 	if userID != "" {
 		data, err := s.users.UserData(r.Context(), userID, person.ID)
 		if err != nil {
@@ -332,14 +502,89 @@ func (s *Server) handlePerson(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		view.UserData = &data
+		playbackSummaries, err = s.users.ItemPlaybackSummaries(r.Context(), userID)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		watchTotals, err = s.users.WatchTotals(r.Context(), userID)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
 	}
+	stats := computePersonStats(ix.PersonItems(person.ID, 0), libraries, libSet, playbackSummaries, watchTotals)
+	view.Stats = &stats
 	respondOK(w, view)
+}
+
+func (s *Server) parseValidatedLibraries(raw string) ([]string, map[string]struct{}, int) {
+	libraries := splitCSV(raw)
+	if len(libraries) == 0 {
+		return nil, nil, CodeOK
+	}
+	libSet := make(map[string]struct{}, len(libraries))
+	for _, libID := range libraries {
+		if _, exists := s.libraryByID(libID); !exists {
+			return nil, nil, CodeLibraryNotFound
+		}
+		libSet[libID] = struct{}{}
+	}
+	return libraries, libSet, CodeOK
+}
+
+func computePersonStats(
+	items []model.Item,
+	libraries []string,
+	libSet map[string]struct{},
+	playbackSummaries map[string]userstore.ItemPlaybackSummary,
+	watchTotals map[string]int64,
+) personStats {
+	stats := personStats{LibraryIDs: libraries}
+	ratingSum := 0.0
+	ratedMovies := 0
+	for _, item := range items {
+		if libSet != nil {
+			if _, ok := libSet[item.LibraryID]; !ok {
+				continue
+			}
+		}
+		stats.TotalItemCount++
+		if item.Type != model.TypeMovie {
+			continue
+		}
+		stats.MovieCount++
+		if item.CommunityRating > 0 {
+			ratingSum += item.CommunityRating
+			ratedMovies++
+		}
+		if playbackSummaries != nil {
+			pb := playbackSummaries[item.ID]
+			if pb.Played {
+				stats.PlayedMovieCount++
+			}
+			if pb.IsFavorite {
+				stats.FavoriteMovieCount++
+			}
+			stats.PlayCount += pb.PlayCount
+			if pb.LastPlayedDate != "" && pb.LastPlayedDate > stats.LastPlayedDate {
+				stats.LastPlayedDate = pb.LastPlayedDate
+			}
+		}
+		if watchTotals != nil {
+			stats.WatchedMilliseconds += watchTotals[item.ID]
+		}
+	}
+	if ratedMovies > 0 {
+		stats.AverageRating = roundDecimals(ratingSum/float64(ratedMovies), 2)
+	}
+	return stats
 }
 
 // handlePersonItems 处理 GET /api/v1/people/{id}/items。
 //
-// 权限：read。返回人物资料及其参演条目，limit 默认 200。
-// 人物不存在返回 1200，limit 非法返回 1001。
+// 权限：read。返回人物资料及其参演条目，支持可选 library（逗号分隔）与 user_id，limit 默认 200。
+// 人物不存在返回 1200，媒体库不存在返回 1700，limit 非法返回 1001。
 func (s *Server) handlePersonItems(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
@@ -356,7 +601,26 @@ func (s *Server) handlePersonItems(w http.ResponseWriter, r *http.Request) {
 		respondError(w, code)
 		return
 	}
-	items := ix.PersonItems(person.ID, limit)
+	_, libSet, libCode := s.parseValidatedLibraries(r.URL.Query().Get("library"))
+	if libCode != CodeOK {
+		respondError(w, libCode)
+		return
+	}
+	allItems := ix.PersonItems(person.ID, 0)
+	if libSet != nil {
+		filtered := make([]model.Item, 0, len(allItems))
+		for _, item := range allItems {
+			if _, ok := libSet[item.LibraryID]; ok {
+				filtered = append(filtered, item)
+			}
+		}
+		allItems = filtered
+	}
+	total := len(allItems)
+	items := allItems
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
 	views := viewItems(items)
 	userID, code := s.nativeReadUserID(r, false)
 	if code != CodeOK {
@@ -380,19 +644,24 @@ func (s *Server) handlePersonItems(w http.ResponseWriter, r *http.Request) {
 	respondOK(w, map[string]interface{}{
 		"person": person,
 		"items":  views,
+		"total":  total,
 	})
 }
 
-// coActor 是人物合作关系的一项：共同作品数与人物资料。
+// coActor 是人物合作关系的一项：共同作品数、人物资料及可选的用户互动与合作影片。
 type coActor struct {
-	Person model.Person `json:"person"`
-	Count  int          `json:"count"`
+	Person      model.Person `json:"person"`
+	Count       int          `json:"count"`
+	IsFavorite  *bool        `json:"is_favorite,omitempty"`
+	PlayCount   *int         `json:"play_count,omitempty"`
+	SharedItems []itemView   `json:"shared_items,omitempty"`
 }
 
 // handlePersonRelated 处理 GET /api/v1/people/{id}/related。
 //
-// 权限：read。返回人物、作品、合作演员（按共同作品数降序）与相似人物。
-// limit 默认 20；人物不存在返回 1200，limit 非法返回 1001。
+// 权限：read。返回人物、作品、合作演员（基于全量作品按共同作品数降序）与相似人物。
+// 支持可选 library（逗号分隔多库）、user_id（附加收藏/播放统计）与 include_shared_items=true。
+// limit 默认 20；人物不存在返回 1200，媒体库不存在返回 1700，参数非法返回 1001。
 func (s *Server) handlePersonRelated(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
@@ -404,42 +673,161 @@ func (s *Server) handlePersonRelated(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
-	limit, code := parseRelatedLimit(r.URL.Query().Get("limit"), 20)
+	query := r.URL.Query()
+	limit, code := parseRelatedLimit(query.Get("limit"), 20)
 	if code != CodeOK {
 		respondError(w, code)
 		return
 	}
-	items := ix.PersonItems(person.ID, 200)
-	// 先统计共同作品数，再按次数和姓名稳定排序。
+	libraries := splitCSV(query.Get("library"))
+	var libSet map[string]struct{}
+	if len(libraries) > 0 {
+		libSet = make(map[string]struct{}, len(libraries))
+		for _, libID := range libraries {
+			if _, exists := s.libraryByID(libID); !exists {
+				respondError(w, CodeLibraryNotFound)
+				return
+			}
+			libSet[libID] = struct{}{}
+		}
+	}
+	includeShared, code := parseOptionalBoolDefault(query, "include_shared_items", false)
+	if code != CodeOK {
+		respondError(w, code)
+		return
+	}
+	userID := strings.TrimSpace(query.Get("user_id"))
+	if userID == "" {
+		userID = strings.TrimSpace(query.Get("UserId"))
+	}
+	var userData map[string]model.UserData
+	if userID != "" {
+		if s.users == nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		if !s.dashboardUserExists(r, userID) {
+			respondError(w, CodeInvalidParam)
+			return
+		}
+		var err error
+		userData, err = s.users.AllUserData(r.Context(), userID)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+	}
+
+	allItems := ix.PersonItems(person.ID, 0)
+	if libSet != nil {
+		filtered := make([]model.Item, 0, len(allItems))
+		for _, item := range allItems {
+			if _, ok := libSet[item.LibraryID]; ok {
+				filtered = append(filtered, item)
+			}
+		}
+		allItems = filtered
+	}
+	// 全量统计共同作品，每部作品对同一合作演员只计一次。
 	counts := map[string]int{}
-	for _, item := range items {
+	sharedByPartner := map[string][]model.Item{}
+	sharedPlays := map[string]int{}
+	for _, item := range allItems {
+		seen := map[string]struct{}{}
+		itemPlays := 0
+		if userData != nil {
+			itemPlays = max(0, userData[item.ID].PlayCount)
+		}
 		for _, credit := range item.People {
-			if credit.PersonID != person.ID {
-				counts[credit.PersonID]++
+			if credit.PersonID == "" || credit.PersonID == person.ID {
+				continue
+			}
+			if _, dup := seen[credit.PersonID]; dup {
+				continue
+			}
+			seen[credit.PersonID] = struct{}{}
+			counts[credit.PersonID]++
+			sharedPlays[credit.PersonID] += itemPlays
+			if includeShared {
+				sharedByPartner[credit.PersonID] = append(sharedByPartner[credit.PersonID], item)
 			}
 		}
 	}
 	coActors := make([]coActor, 0, len(counts))
 	for id, count := range counts {
-		if other, ok := ix.Person(id); ok {
-			coActors = append(coActors, coActor{Person: other, Count: count})
+		other, ok := ix.Person(id)
+		if !ok {
+			continue
 		}
+		entry := coActor{Person: other, Count: count}
+		if userData != nil {
+			fav := userData[id].IsFavorite
+			plays := sharedPlays[id]
+			entry.IsFavorite = &fav
+			entry.PlayCount = &plays
+		}
+		if includeShared {
+			list := sharedByPartner[id]
+			sort.SliceStable(list, func(i, j int) bool {
+				li := relatedItemDate(list[i])
+				lj := relatedItemDate(list[j])
+				if li != lj {
+					return li > lj
+				}
+				return list[i].ID < list[j].ID
+			})
+			views := viewItems(list)
+			if userData != nil {
+				for idx := range views {
+					views[idx].UserData = nativeUserDataOrDefault(userData, userID, views[idx].ID)
+				}
+			}
+			entry.SharedItems = views
+		}
+		coActors = append(coActors, entry)
 	}
 	sort.Slice(coActors, func(i, j int) bool {
 		if coActors[i].Count != coActors[j].Count {
 			return coActors[i].Count > coActors[j].Count
 		}
-		return coActors[i].Person.Name < coActors[j].Person.Name
+		if coActors[i].IsFavorite != nil && coActors[j].IsFavorite != nil && *coActors[i].IsFavorite != *coActors[j].IsFavorite {
+			return *coActors[i].IsFavorite
+		}
+		if coActors[i].PlayCount != nil && coActors[j].PlayCount != nil && *coActors[i].PlayCount != *coActors[j].PlayCount {
+			return *coActors[i].PlayCount > *coActors[j].PlayCount
+		}
+		if coActors[i].Person.Name != coActors[j].Person.Name {
+			return coActors[i].Person.Name < coActors[j].Person.Name
+		}
+		return coActors[i].Person.ID < coActors[j].Person.ID
 	})
 	if len(coActors) > limit {
 		coActors = coActors[:limit]
 	}
+	returnedItems := allItems
+	if len(returnedItems) > relatedLimitMaximum {
+		returnedItems = returnedItems[:relatedLimitMaximum]
+	}
+	itemViews := viewItems(returnedItems)
+	if userData != nil {
+		for idx := range itemViews {
+			itemViews[idx].UserData = nativeUserDataOrDefault(userData, userID, itemViews[idx].ID)
+		}
+	}
 	respondOK(w, map[string]interface{}{
 		"person":         person,
-		"items":          viewItems(items),
+		"items":          itemViews,
+		"total_items":    len(allItems),
 		"co_actors":      coActors,
 		"similar_people": ix.SimilarPeople(person.ID, limit),
 	})
+}
+
+func relatedItemDate(item model.Item) string {
+	if strings.TrimSpace(item.PremiereDate) != "" {
+		return item.PremiereDate
+	}
+	return item.DateCreated
 }
 
 // parseRelatedLimit 校验人物与关联接口的数量参数，允许省略并使用默认值。
@@ -494,26 +882,281 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var (
+	itemCodePrefixPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)^FC2[-_ ](?:PPV[-_ ])?([0-9]{3,})(?:$|[\s\[\(【（._-])`),
+		regexp.MustCompile(`(?i)^([A-Za-z]{2,12})[-_]([0-9]{2,})(?:$|[\s\[\(【（._-])`),
+		regexp.MustCompile(`(?i)^([0-9]{6})[-_]([0-9]{2,})(?:$|[\s\[\(【（._-])`),
+	}
+	itemCodeWholePatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)^FC2[-_ ](?:PPV[-_ ])?([0-9]{3,})(?:$|[\s\[\(【（._-])`),
+		regexp.MustCompile(`(?i)^([A-Za-z]{2,12})[-_ ]?([0-9]{2,})(?:$|[\s\[\(【（._-])`),
+		regexp.MustCompile(`(?i)^([0-9]{6})[-_]([0-9]{2,})(?:$|[\s\[\(【（._-])`),
+	}
+)
+
+func normalizeIncompleteIssue(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "overview", "missing_overview":
+		return "overview", true
+	case "image", "cover", "missing_cover", "missing_image":
+		return "image", true
+	case "people", "actor", "actors", "missing_actors", "missing_people":
+		return "people", true
+	case "code", "missing_code":
+		return "code", true
+	case "production_year", "year", "missing_year":
+		return "production_year", true
+	case "genre", "missing_genre":
+		return "genre", true
+	case "runtime", "missing_runtime":
+		return "runtime", true
+	case "studio", "missing_studio":
+		return "studio", true
+	default:
+		return "", false
+	}
+}
+
+func itemHasCode(item model.Item) bool {
+	for k, v := range item.ProviderIDs {
+		if strings.EqualFold(k, "avscrape") && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	matchesAny := func(raw string, patterns []*regexp.Regexp) bool {
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			return false
+		}
+		for _, re := range patterns {
+			if re.MatchString(text) {
+				return true
+			}
+		}
+		return false
+	}
+	if matchesAny(item.OriginalTitle, itemCodePrefixPatterns) || matchesAny(item.Name, itemCodePrefixPatterns) {
+		return true
+	}
+	return matchesAny(item.SortName, itemCodeWholePatterns)
+}
+
+func itemHasPrimaryCover(item model.Item) bool {
+	for _, img := range item.Images {
+		if strings.EqualFold(strings.TrimSpace(img.Type), model.ImagePrimary) {
+			return true
+		}
+	}
+	return len(item.Images) > 0
+}
+
+func itemHasActorCredit(item model.Item) bool {
+	for _, credit := range item.People {
+		if strings.TrimSpace(credit.Name) == "" {
+			continue
+		}
+		if credit.Type == "" || strings.EqualFold(strings.TrimSpace(credit.Type), model.RoleActor) {
+			return true
+		}
+	}
+	return false
+}
+
+func itemAuditIssues(item model.Item, includeCode bool) []string {
+	issues := append([]string(nil), model.MissingFields(item)...)
+	hasIssue := func(target string) bool {
+		for _, v := range issues {
+			if v == target {
+				return true
+			}
+		}
+		return false
+	}
+	if !itemHasPrimaryCover(item) && !hasIssue("image") {
+		issues = append(issues, "image")
+	}
+	if !itemHasActorCredit(item) && !hasIssue("people") {
+		issues = append(issues, "people")
+	}
+	if includeCode && !itemHasCode(item) {
+		issues = append(issues, "code")
+	}
+	return issues
+}
+
 // handleIncomplete 处理 GET /api/v1/incomplete。
 //
-// 权限：read。返回至少缺失一个元数据字段的条目，limit 默认 50。
-// 排序规则是缺失字段多者优先，其次按名称与 ID。
+// 权限：read。返回元数据不完整的条目，默认 limit=50，按缺失字段多者优先。
+// 支持可选 library（逗号分隔多库）、type、issue/missing（按缺失维度筛选，支持
+// overview/image/cover/people/actors/code/production_year/genre/runtime/studio）、
+// offset 与 limit 分页，并附带 total 与 missing_by_field 汇总。
 func (s *Server) handleIncomplete(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
 	if ix == nil {
 		respondError(w, CodeInternal)
 		return
 	}
+	query := r.URL.Query()
 	limit := 50
-	if raw := r.URL.Query().Get("limit"); raw != "" {
+	if raw := query.Get("limit"); raw != "" {
 		value, err := strconv.Atoi(raw)
 		if err != nil {
 			respondError(w, CodeInvalidParam)
 			return
 		}
-		limit = value
+		if value < 0 {
+			respondError(w, CodeOutOfRange)
+			return
+		}
+		if value > 0 {
+			limit = min(value, 500)
+		}
 	}
-	respondOK(w, map[string]interface{}{"items": viewItems(ix.Incomplete(limit))})
+	offset := 0
+	if raw := strings.TrimSpace(query.Get("offset")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil {
+			respondError(w, CodeInvalidParam)
+			return
+		}
+		if value < 0 {
+			respondError(w, CodeOutOfRange)
+			return
+		}
+		offset = value
+	}
+	itemType := strings.TrimSpace(query.Get("type"))
+	if !validItemType(itemType) {
+		respondError(w, CodeInvalidParam)
+		return
+	}
+	libraries := splitCSV(query.Get("library"))
+	for _, libID := range libraries {
+		if _, ok := s.libraryByID(libID); !ok {
+			respondError(w, CodeLibraryNotFound)
+			return
+		}
+	}
+	rawIssues := append(splitCSV(query.Get("issue")), splitCSV(query.Get("missing"))...)
+	issueFilter := make(map[string]struct{}, len(rawIssues))
+	checkCode := false
+	for _, raw := range rawIssues {
+		canonical, ok := normalizeIncompleteIssue(raw)
+		if !ok {
+			respondError(w, CodeInvalidParam)
+			return
+		}
+		issueFilter[canonical] = struct{}{}
+		if canonical == "code" {
+			checkCode = true
+		}
+	}
+
+	// 无附加筛选时走现有快速路径，同时附带 total 与分页字段。
+	if len(libraries) == 0 && itemType == "" && len(issueFilter) == 0 && offset == 0 {
+		all := ix.Incomplete(0)
+		missingByField := make(map[string]int)
+		for _, item := range all {
+			for _, field := range model.MissingFields(item) {
+				missingByField[field]++
+			}
+		}
+		page := all
+		if len(page) > limit {
+			page = page[:limit]
+		}
+		respondOK(w, map[string]interface{}{
+			"items":  viewItems(page),
+			"total":  len(all),
+			"offset": 0,
+			"limit":  limit,
+			"summary": map[string]interface{}{
+				"incomplete_count": len(all),
+				"missing_by_field": missingByField,
+			},
+		})
+		return
+	}
+
+	type candidate struct {
+		item         model.Item
+		issues       []string
+		matchedCount int
+	}
+	var matched []candidate
+	totalScanned := 0
+	missingByField := make(map[string]int)
+
+	ix.ForEachMatch(index.Query{
+		LibraryIDs: libraries,
+		Type:       itemType,
+	}, func(item *model.Item) bool {
+		totalScanned++
+		issues := itemAuditIssues(*item, checkCode)
+		if len(issues) == 0 {
+			return true
+		}
+		hit := 0
+		if len(issueFilter) == 0 {
+			hit = len(issues)
+		} else {
+			for _, f := range issues {
+				if _, ok := issueFilter[f]; ok {
+					hit++
+				}
+			}
+			if hit == 0 {
+				return true
+			}
+		}
+		for _, f := range issues {
+			missingByField[f]++
+		}
+		matched = append(matched, candidate{
+			item:         *item,
+			issues:       issues,
+			matchedCount: hit,
+		})
+		return true
+	})
+
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].matchedCount != matched[j].matchedCount {
+			return matched[i].matchedCount > matched[j].matchedCount
+		}
+		if len(matched[i].issues) != len(matched[j].issues) {
+			return len(matched[i].issues) > len(matched[j].issues)
+		}
+		if matched[i].item.Name != matched[j].item.Name {
+			return matched[i].item.Name < matched[j].item.Name
+		}
+		return matched[i].item.ID < matched[j].item.ID
+	})
+
+	total := len(matched)
+	views := make([]itemView, 0)
+	if offset < total {
+		end := min(offset+limit, total)
+		views = make([]itemView, 0, end-offset)
+		for _, entry := range matched[offset:end] {
+			view := viewItem(entry.item)
+			view.MissingFields = entry.issues
+			view.MetadataStatus = "incomplete"
+			views = append(views, view)
+		}
+	}
+	respondOK(w, map[string]interface{}{
+		"items":  views,
+		"total":  total,
+		"offset": offset,
+		"limit":  limit,
+		"summary": map[string]interface{}{
+			"total_scanned":    totalScanned,
+			"incomplete_count": total,
+			"missing_by_field": missingByField,
+		},
+	})
 }
 
 // validItemType 校验条目类型查询参数；空值表示不限制。

@@ -25,6 +25,8 @@ type RecommendSeed struct {
 type RecommendOptions struct {
 	// LibraryID 限制候选媒体库；为空时在整个索引里挑选。
 	LibraryID string
+	// LibraryIDs 限制多个候选媒体库；非空时优先于 LibraryID。
+	LibraryIDs []string
 	// Limit 是单页返回数量上限。
 	Limit int
 	// Exclude 是从候选中排除的条目 ID，例如已看与在看的条目。
@@ -469,7 +471,22 @@ func (ix *Index) recommendCandidateOrdinals(seedOrdinals []int, options Recommen
 		seeds[ordinal] = struct{}{}
 	}
 	var library bitset
-	if options.LibraryID != "" {
+	if len(options.LibraryIDs) > 0 {
+		for _, id := range options.LibraryIDs {
+			bits := ix.libraryBits[id]
+			if bits == nil {
+				continue
+			}
+			if library == nil {
+				library = bits.clone()
+			} else {
+				library.union(bits)
+			}
+		}
+		if library == nil {
+			return nil
+		}
+	} else if options.LibraryID != "" {
 		library = ix.libraryBits[options.LibraryID]
 		if library == nil {
 			return nil

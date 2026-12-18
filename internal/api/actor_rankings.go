@@ -42,6 +42,11 @@ type actorRankingItem struct {
 	ID                  string              `json:"id"`
 	Name                string              `json:"name"`
 	OriginalName        string              `json:"original_name,omitempty"`
+	Overview            string              `json:"overview,omitempty"`
+	BirthDate           string              `json:"birth_date,omitempty"`
+	Gender              string              `json:"gender,omitempty"`
+	Tags                []string            `json:"tags,omitempty"`
+	UpdatedAt           int64               `json:"updated_at,omitempty"`
 	HasImage            bool                `json:"has_image"`
 	IsFavorite          bool                `json:"is_favorite"`
 	MovieCount          int                 `json:"movie_count"`
@@ -74,18 +79,19 @@ type actorRankingResponse struct {
 }
 
 type actorRankingParams struct {
-	userID      string
-	libraryIDs  []string
-	search      string
-	favorite    *bool
-	onlyWatched bool
-	minPlays    int
-	minMovies   int
-	weights     actorRankingWeights
-	sortBy      string
-	order       string
-	limit       int
-	offset      int
+	userID        string
+	libraryIDs    []string
+	search        string
+	favorite      *bool
+	onlyWatched   bool
+	onlyUnwatched bool
+	minPlays      int
+	minMovies     int
+	weights       actorRankingWeights
+	sortBy        string
+	order         string
+	limit         int
+	offset        int
 }
 
 type actorRankingAccumulator struct {
@@ -175,6 +181,13 @@ func (s *Server) handlePeopleRankings(w http.ResponseWriter, r *http.Request) {
 							acc.item.Name = person.Name
 						}
 						acc.item.OriginalName = person.OriginalName
+						acc.item.Overview = person.Overview
+						acc.item.BirthDate = person.BirthDate
+						acc.item.Gender = person.Gender
+						if len(person.Tags) > 0 {
+							acc.item.Tags = append([]string(nil), person.Tags...)
+						}
+						acc.item.UpdatedAt = person.UpdatedAt
 						acc.item.HasImage = strings.TrimSpace(person.ImagePath) != ""
 					}
 					acc.item.IsFavorite = playbackSummaries[personID].IsFavorite
@@ -268,6 +281,9 @@ func (s *Server) handlePeopleRankings(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if params.onlyWatched && acc.item.PlayCount <= 0 && acc.item.WatchedMilliseconds <= 0 {
+			continue
+		}
+		if params.onlyUnwatched && (acc.item.PlayCount > 0 || acc.item.PlayedMovieCount > 0 || acc.item.WatchedMilliseconds > 0) {
 			continue
 		}
 		if acc.item.PlayCount < params.minPlays {
@@ -396,6 +412,16 @@ func parseActorRankingParams(query url.Values) (actorRankingParams, int) {
 	if onlyWatched != nil {
 		params.onlyWatched = *onlyWatched
 	}
+	onlyUnwatched, code := nativeOptionalQueryBool(query, "only_unwatched")
+	if code != CodeOK {
+		return params, code
+	}
+	if onlyUnwatched != nil {
+		params.onlyUnwatched = *onlyUnwatched
+	}
+	if params.onlyWatched && params.onlyUnwatched {
+		return params, CodeInvalidParam
+	}
 
 	if raw := strings.TrimSpace(query.Get("min_plays")); raw != "" {
 		value, err := strconv.Atoi(raw)
@@ -428,7 +454,7 @@ func parseActorRankingParams(query url.Values) (actorRankingParams, int) {
 	switch sortBy {
 	case "", "score":
 		sortBy = "score"
-	case "play_count", "movie_count", "played_movie_count", "last_played", "name":
+	case "play_count", "movie_count", "played_movie_count", "favorite_movie_count", "last_played", "name":
 	case "watched_minutes", "watched_hours", "watched_milliseconds":
 		sortBy = "watched_minutes"
 	default:
@@ -505,6 +531,8 @@ func sortActorRankings(items []*actorRankingAccumulator, sortBy, order string) {
 			cmp = compareInt(left.item.MovieCount, right.item.MovieCount)
 		case "played_movie_count":
 			cmp = compareInt(left.item.PlayedMovieCount, right.item.PlayedMovieCount)
+		case "favorite_movie_count":
+			cmp = compareInt(left.item.FavoriteMovieCount, right.item.FavoriteMovieCount)
 		case "last_played":
 			cmp = strings.Compare(left.item.LastPlayedDate, right.item.LastPlayedDate)
 		case "name":

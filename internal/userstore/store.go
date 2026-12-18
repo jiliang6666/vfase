@@ -220,6 +220,18 @@ CREATE TABLE IF NOT EXISTS admin_task_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_task_runs_task
   ON admin_task_runs(task, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS smart_playlists (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  library_id TEXT NOT NULL DEFAULT '',
+  rules_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_smart_playlists_user
+  ON smart_playlists(user_id, updated_at DESC, id);
 `
 
 // User is a compatibility account.

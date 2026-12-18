@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"net/url"
@@ -124,16 +125,23 @@ func (s *Server) nativeItemFilters(r *http.Request) (nativeItemSelection, int) {
 	if code != CodeOK {
 		return selection, code
 	}
+	favoriteActorsOnly, code := nativeOptionalQueryBool(query, "favorite_actors_only")
+	if code != CodeOK {
+		return selection, code
+	}
 	userID, code := s.nativeReadUserID(r, false)
 	if code != CodeOK {
 		return selection, code
 	}
 	selection.userID = userID
-	if strings.EqualFold(query.Get("sort"), "played") && userID == "" {
+	sortMode := strings.ToLower(strings.TrimSpace(query.Get("sort")))
+	needsUserSort := sortMode == "played" || sortMode == "popular"
+	needFavoriteActors := favoriteActorsOnly != nil && *favoriteActorsOnly
+	if (needsUserSort || needFavoriteActors) && userID == "" {
 		return selection, CodeInvalidParam
 	}
 	var flags map[string]model.UserData
-	if favorite != nil || played != nil || strings.EqualFold(query.Get("sort"), "played") {
+	if favorite != nil || played != nil || needsUserSort || needFavoriteActors {
 		if userID == "" {
 			return selection, CodeInvalidParam
 		}
@@ -143,7 +151,8 @@ func (s *Server) nativeItemFilters(r *http.Request) (nativeItemSelection, int) {
 			return selection, CodeInternal
 		}
 	}
-	if strings.EqualFold(query.Get("sort"), "played") {
+	switch sortMode {
+	case "played":
 		selection.orderKey = func(item *model.Item) string {
 			parsed, err := time.Parse(time.RFC3339Nano, flags[item.ID].LastPlayedDate)
 			if err != nil {
@@ -151,13 +160,32 @@ func (s *Server) nativeItemFilters(r *http.Request) (nativeItemSelection, int) {
 			}
 			return strconv.FormatInt(parsed.Unix()+1_000_000_000_000, 10)
 		}
+	case "popular":
+		selection.orderKey = func(item *model.Item) string {
+			data := flags[item.ID]
+			fav := 0
+			if data.IsFavorite {
+				fav = 1
+			}
+			plays := max(0, data.PlayCount)
+			dateKey := "0000-00-00"
+			if parsed, ok := parseStaleTime(item.PremiereDate); ok {
+				dateKey = parsed.Format("2006-01-02")
+			}
+			title := strings.ToLower(strings.TrimSpace(item.SortName))
+			if title == "" {
+				title = strings.ToLower(strings.TrimSpace(item.Name))
+			}
+			return fmt.Sprintf("%d|%010d|%s|%s", fav, plays, dateKey, title)
+		}
 	}
-	if parentID != "" || hasRating || hasRuntime || favorite != nil || played != nil || overview != nil || subtitles != nil || len(personIDs) > 0 || len(personTypes) > 0 || personName != "" {
+	if parentID != "" || hasRating || hasRuntime || favorite != nil || played != nil || overview != nil || subtitles != nil || needFavoriteActors || len(personIDs) > 0 || len(personTypes) > 0 || personName != "" {
 		selection.match = func(item *model.Item) bool {
 			data := flags[item.ID]
 			return (parentID == "" || item.Type == model.TypeSeason && item.SeriesID == parentID ||
 				item.Type == model.TypeEpisode && item.SeasonID == parentID) &&
 				nativePersonMatches(item.People, personIDs, personTypes, personName) &&
+				(!needFavoriteActors || nativeHasFavoriteActor(item.People, flags)) &&
 				(!hasRating || item.CommunityRating >= minRating && item.CommunityRating <= maxRating) &&
 				(!hasRuntime || item.RuntimeTicks >= minRuntime && item.RuntimeTicks <= maxRuntime) &&
 				(favorite == nil || *favorite == data.IsFavorite) &&
@@ -182,6 +210,18 @@ func nativePersonMatches(people []model.ItemPerson, ids, types []string, name st
 		if (len(ids) == 0 || nativeContainsFold(ids, person.PersonID)) &&
 			(len(types) == 0 || nativeContainsFold(types, person.Type)) &&
 			(name == "" || strings.EqualFold(person.Name, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeHasFavoriteActor(people []model.ItemPerson, flags map[string]model.UserData) bool {
+	for _, credit := range people {
+		if !strings.EqualFold(strings.TrimSpace(credit.Type), model.RoleActor) {
+			continue
+		}
+		if credit.PersonID != "" && flags[credit.PersonID].IsFavorite {
 			return true
 		}
 	}

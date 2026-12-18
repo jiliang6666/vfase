@@ -1932,6 +1932,250 @@ request POST "/api/v1/people/rankings" "$ADMIN" '{}'
 expect_status 405 "people rankings method not allowed"
 expect_code 1008 "people rankings method not allowed"
 
+# 久未观看且低最爱画像匹配（/movies/stale、/people/stale）、观影轨迹（/stats/watch）、
+# 遗珠发现（mode=gems）、体检增强（/incomplete）、人物关系与排序增强
+request GET "/api/v1/movies/stale?user_id=$DEFAULT_USER_ID&inactive_days=1&profile_source=auto&limit=20" "$READ"
+expect_status 200 "stale movies success"
+expect_code 0 "stale movies success"
+expect_contains '"profile_source":"auto"' "stale movies profile_source"
+expect_contains '"reclaimable_bytes":' "stale movies summary"
+
+request GET "/api/v1/movies/stale?inactive_days=0" "$READ"
+expect_status 400 "stale movies inactive_days out of range"
+expect_code 1002 "stale movies inactive_days out of range"
+
+request GET "/api/v1/movies/stale?library=missing-lib" "$READ"
+expect_status 404 "stale movies unknown library"
+expect_code 1700 "stale movies unknown library"
+
+request GET "/api/v1/movies/stale?max_affinity=1.5" "$READ"
+expect_status 400 "stale movies max_affinity out of range"
+expect_code 1002 "stale movies max_affinity out of range"
+
+request GET "/api/v1/people/stale?user_id=$DEFAULT_USER_ID&inactive_days=1&profile_source=auto&limit=20" "$READ"
+expect_status 200 "stale people success"
+expect_code 0 "stale people success"
+expect_contains '"total_actors":' "stale people summary"
+
+request GET "/api/v1/people/stale?inactive_days=abc" "$READ"
+expect_status 400 "stale people bad inactive_days"
+expect_code 1001 "stale people bad inactive_days"
+
+request GET "/api/v1/people/stale?library=missing-lib" "$READ"
+expect_status 404 "stale people unknown library"
+expect_code 1700 "stale people unknown library"
+
+request GET "/api/v1/stats/watch?user_id=$DEFAULT_USER_ID&tz_offset=480&limit=10" "$READ"
+expect_status 200 "watch stats success"
+expect_code 0 "watch stats success"
+expect_contains '"tz_offset_minutes":480' "watch stats tz_offset"
+expect_contains '"monthly_last_played":' "watch stats monthly"
+expect_contains '"hourly_last_played":' "watch stats hourly"
+expect_contains '"publisher_ranking":' "watch stats publishers"
+
+request GET "/api/v1/stats/watch?tz_offset=999" "$READ"
+expect_status 400 "watch stats bad tz_offset"
+expect_code 1002 "watch stats bad tz_offset"
+
+request GET "/api/v1/stats/watch?library=missing-lib" "$READ"
+expect_status 404 "watch stats unknown library"
+expect_code 1700 "watch stats unknown library"
+
+request GET "/api/v1/recommendations?mode=gems&user_id=$DEFAULT_USER_ID&shuffle_seed=42&limit=10&offset=0" "$READ"
+expect_status 200 "recommendations gems success"
+expect_code 0 "recommendations gems success"
+expect_contains '"mode":"gems"' "recommendations gems mode"
+
+request GET "/api/v1/recommendations?mode=gems&shuffle_seed=not-int" "$READ"
+expect_status 400 "recommendations gems invalid shuffle_seed"
+expect_code 1001 "recommendations gems invalid shuffle_seed"
+
+request GET "/api/v1/incomplete?issue=overview,code&offset=0&limit=10" "$READ"
+expect_status 200 "incomplete audit filtered success"
+expect_code 0 "incomplete audit filtered success"
+expect_contains '"missing_by_field":' "incomplete audit summary"
+
+request GET "/api/v1/incomplete?issue=bogus" "$READ"
+expect_status 400 "incomplete invalid issue"
+expect_code 1001 "incomplete invalid issue"
+
+request GET "/api/v1/incomplete?library=missing-lib" "$READ"
+expect_status 404 "incomplete unknown library"
+expect_code 1700 "incomplete unknown library"
+
+request GET "/api/v1/items?type=Movie&sort=popular&order=desc&user_id=$DEFAULT_USER_ID&limit=10" "$READ"
+expect_status 200 "items sort popular success"
+expect_code 0 "items sort popular success"
+
+request GET "/api/v1/items?type=Movie&sort=popular&limit=10" "$READ"
+expect_status 400 "items sort popular requires user_id"
+expect_code 1001 "items sort popular requires user_id"
+
+request GET "/api/v1/people?genre=Drama&year=2024&limit=10" "$READ"
+expect_status 200 "people filter by genre and year"
+expect_code 0 "people filter by genre and year"
+
+request GET "/api/v1/people?year=bad" "$READ"
+expect_status 400 "people bad year filter"
+expect_code 1001 "people bad year filter"
+
+request GET "/api/v1/people/rankings?user_id=$DEFAULT_USER_ID&sort=favorite_movie_count&only_unwatched=false&limit=10" "$READ"
+expect_status 200 "people rankings favorite_movie_count sort"
+expect_code 0 "people rankings favorite_movie_count sort"
+
+request GET "/api/v1/people/rankings?only_watched=true&only_unwatched=true" "$READ"
+expect_status 400 "people rankings conflicting watch filters"
+expect_code 1001 "people rankings conflicting watch filters"
+
+request GET "/api/v1/people/$PERSON_ID/related?user_id=$DEFAULT_USER_ID&include_shared_items=true&limit=10" "$READ"
+expect_status 200 "person related enhanced success"
+expect_code 0 "person related enhanced success"
+expect_contains '"total_items":' "person related total_items"
+
+request GET "/api/v1/people/$PERSON_ID/related?library=missing-lib" "$READ"
+expect_status 404 "person related unknown library"
+expect_code 1700 "person related unknown library"
+
+# 新增原生聚合接口：/api/v1/home、/api/v1/discovery、/api/v1/search、人物 stats、收藏演员筛选与 lookup 范围过滤
+request GET "/api/v1/home?library=lib&user_id=$DEFAULT_USER_ID&limit=10&resume_limit=5" "$READ"
+expect_status 200 "home ok"
+expect_code 0 "home ok"
+expect_contains '"latest_unwatched":[' "home latest_unwatched"
+expect_contains '"recently_played":[' "home recently_played"
+expect_contains '"resume":[' "home resume"
+expect_contains '"stats":{' "home stats"
+request GET "/api/v1/home?library=missing-lib" "$READ"
+expect_status 404 "home unknown library"
+expect_code 1700 "home unknown library"
+
+request GET "/api/v1/discovery?library=lib&user_id=$DEFAULT_USER_ID&limit=5&track=false" "$READ"
+expect_status 200 "discovery ok"
+expect_code 0 "discovery ok"
+expect_contains '"daily":[' "discovery daily"
+expect_contains '"diverse":[' "discovery diverse"
+expect_contains '"rewatch":[' "discovery rewatch"
+expect_contains '"gems":[' "discovery gems"
+request GET "/api/v1/discovery?library=missing-lib" "$READ"
+expect_status 404 "discovery unknown library"
+expect_code 1700 "discovery unknown library"
+
+request GET "/api/v1/search?q=API&library=lib&user_id=$DEFAULT_USER_ID" "$READ"
+expect_status 200 "search ok"
+expect_code 0 "search ok"
+expect_contains '"items":[' "search items"
+expect_contains '"people":[' "search people"
+request GET "/api/v1/search?q=" "$READ"
+expect_status 400 "search empty q"
+expect_code 1001 "search empty q"
+request GET "/api/v1/search?q=API&library=missing-lib" "$READ"
+expect_status 404 "search unknown library"
+expect_code 1700 "search unknown library"
+
+request GET "/api/v1/items?favorite_actors_only=true&user_id=$DEFAULT_USER_ID" "$READ"
+expect_status 200 "items favorite_actors_only ok"
+expect_code 0 "items favorite_actors_only ok"
+request GET "/api/v1/items?favorite_actors_only=true" "$READ"
+expect_status 400 "items favorite_actors_only missing user_id"
+expect_code 1001 "items favorite_actors_only missing user_id"
+
+request POST /api/v1/items/lookup "$READ" '{"codes":["ABC-123"],"library":"lib","path_prefix":"/"}'
+expect_status 200 "lookup scoped ok"
+expect_code 0 "lookup scoped ok"
+request POST /api/v1/items/lookup "$READ" '{"codes":["ABC-123"],"library":"missing-lib"}'
+expect_status 404 "lookup scoped unknown library"
+expect_code 1700 "lookup scoped unknown library"
+
+request GET "/api/v1/people/$PERSON_ID?library=lib&user_id=$DEFAULT_USER_ID" "$READ"
+expect_status 200 "person detail stats ok"
+expect_code 0 "person detail stats ok"
+expect_contains '"stats":{' "person detail stats present"
+request GET "/api/v1/people/$PERSON_ID?library=missing-lib" "$READ"
+expect_status 404 "person detail unknown library"
+expect_code 1700 "person detail unknown library"
+request GET "/api/v1/people/$PERSON_ID/items?library=lib" "$READ"
+expect_status 200 "person items library ok"
+expect_code 0 "person items library ok"
+expect_contains '"total":' "person items total present"
+
+# P1-P2 原生接口：人物模糊匹配与三围过滤、元数据含标签规则体检、批量标签归一化、批量删除与智能片单 CRUD/求值
+request GET "/api/v1/people?q=API&match_mode=fuzzy&library=lib" "$READ"
+expect_status 200 "people fuzzy search ok"
+expect_code 0 "people fuzzy search ok"
+request GET "/api/v1/people?match_mode=invalid" "$READ"
+expect_status 400 "people invalid match_mode"
+expect_code 1001 "people invalid match_mode"
+request GET "/api/v1/people?min_bust=90&max_bust=80" "$READ"
+expect_status 400 "people invalid bust range"
+expect_code 1002 "people invalid bust range"
+
+request POST /api/v1/audit/metadata "$READ" '{"library":"lib","type":"Movie","issues":["overview","tags"],"tag_rules":{"aliases":[{"from":"Drama","to":"剧情"}],"blocked_tags":["广告"]},"limit":20,"offset":0}'
+expect_status 200 "audit metadata ok"
+expect_code 0 "audit metadata ok"
+expect_contains '"audited_count":' "audit metadata summary"
+request POST /api/v1/audit/metadata "$READ" '{"library":"missing-lib"}'
+expect_status 404 "audit metadata unknown library"
+expect_code 1700 "audit metadata unknown library"
+
+request POST /api/v1/items/tags/normalize "$WRITE_TOKEN" '{"library":"lib","dry_run":true,"tag_rules":{"aliases":[{"from":"Drama","to":"剧情"}],"blocked_tags":["广告"]}}'
+expect_status 200 "tags normalize dry_run ok"
+expect_code 0 "tags normalize dry_run ok"
+expect_contains '"dry_run":true' "tags normalize dry_run flag"
+request POST /api/v1/items/tags/normalize "$READ" '{"dry_run":true,"tag_rules":{"blocked_tags":["广告"]}}'
+expect_status 403 "tags normalize read forbidden"
+expect_code 1103 "tags normalize read forbidden"
+request POST /api/v1/items/tags/normalize "$WRITE_TOKEN" '{"tag_rules":{}}'
+expect_status 400 "tags normalize empty rules"
+expect_code 1001 "tags normalize empty rules"
+
+request POST /api/v1/items/batch-delete "$WRITE_TOKEN" '{"item_ids":["nonexistent-batch-id"]}'
+expect_status 200 "batch delete missing item handled"
+expect_code 0 "batch delete missing item handled"
+expect_contains '"failed":1' "batch delete failed count"
+request POST /api/v1/items/batch-delete "$READ" '{"item_ids":["nonexistent-batch-id"]}'
+expect_status 403 "batch delete read forbidden"
+expect_code 1103 "batch delete read forbidden"
+request POST /api/v1/items/batch-delete "$WRITE_TOKEN" '{"item_ids":[]}'
+expect_status 400 "batch delete empty ids"
+expect_code 1001 "batch delete empty ids"
+
+request POST /api/v1/smart-playlists "$WRITE_TOKEN" "{\"user_id\":\"$DEFAULT_USER_ID\",\"name\":\"API 智能片单\",\"library_id\":\"lib\",\"rules\":{\"min_rating\":0,\"sort\":\"added\",\"order\":\"desc\"}}"
+expect_status 200 "smart playlist create ok"
+expect_code 0 "smart playlist create ok"
+SP_ID=$(printf '%s' "$BODY" | sed -n 's/.*"id":"\(sp_[^"]*\)".*/\1/p')
+[ -n "$SP_ID" ] || fail "smart playlist id missing: $BODY"
+
+request GET "/api/v1/smart-playlists?user_id=$DEFAULT_USER_ID" "$READ"
+expect_status 200 "smart playlist list ok"
+expect_code 0 "smart playlist list ok"
+expect_contains "\"id\":\"$SP_ID\"" "smart playlist in list"
+
+request GET "/api/v1/smart-playlists/$SP_ID" "$READ"
+expect_status 200 "smart playlist get ok"
+expect_code 0 "smart playlist get ok"
+
+request GET "/api/v1/smart-playlists/$SP_ID/items?limit=10&offset=0" "$READ"
+expect_status 200 "smart playlist evaluate ok"
+expect_code 0 "smart playlist evaluate ok"
+expect_contains '"total":' "smart playlist evaluate total"
+
+request PUT "/api/v1/smart-playlists/$SP_ID" "$WRITE_TOKEN" '{"name":"API 智能片单更新","library_id":"lib","rules":{"favorites_only":false,"sort":"popular","order":"desc"}}'
+expect_status 200 "smart playlist update ok"
+expect_code 0 "smart playlist update ok"
+expect_contains 'API 智能片单更新' "smart playlist updated name"
+
+request DELETE "/api/v1/smart-playlists/$SP_ID" "$WRITE_TOKEN"
+expect_status 200 "smart playlist delete ok"
+expect_code 0 "smart playlist delete ok"
+expect_contains '"deleted":true' "smart playlist deleted flag"
+
+request GET "/api/v1/smart-playlists/$SP_ID" "$READ"
+expect_status 404 "smart playlist get deleted"
+expect_code 1200 "smart playlist get deleted"
+
+request POST /api/v1/smart-playlists "$WRITE_TOKEN" '{"name":"","rules":{}}'
+expect_status 400 "smart playlist empty name"
+expect_code 1001 "smart playlist empty name"
+
 # 区间明细：native 与 Jellyfin 两个真实会话都应留下区间，无位置与拖动会话不应留下。
 request GET "/api/v1/playback/intervals?user_id=$DEFAULT_USER_ID&item_id=$ITEM_ID&limit=50" "$READ"
 expect_status 200 "playback intervals"

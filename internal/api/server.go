@@ -480,9 +480,15 @@ func (s *Server) Handler() http.Handler {
 	// 服务运行状态与 SSE 事件流。
 	s.route(mux, "GET /api/v1/status", s.require(accessRead, s.handleStatus))
 	s.route(mux, "GET /api/v1/overview", s.require(accessRead, s.handleOverview))
+	s.route(mux, "GET /api/v1/home", s.require(accessRead, s.handleHome))
+	s.route(mux, "GET /api/v1/discovery", s.require(accessRead, s.handleDiscovery))
+	s.route(mux, "GET /api/v1/search", s.require(accessRead, s.handleSearch))
 	s.route(mux, "GET /api/v1/users", s.require(accessRead, s.handleUsers))
 	s.route(mux, "GET /api/v1/movies", s.require(accessRead, s.handleMovies))
+	// 字面路径与 PUT /api/v1/movies/{id} 共用前缀；避免注册无方法兜底与后者冲突。
+	mux.HandleFunc("GET /api/v1/movies/stale", s.require(accessRead, s.handleStaleMovies))
 	mux.HandleFunc("PUT /api/v1/movies/{id}", s.requireBearer(accessWrite, s.handleMovieUpdate))
+	s.route(mux, "GET /api/v1/stats/watch", s.require(accessRead, s.handleWatchStats))
 	s.route(mux, "GET /api/v1/schedules", s.require(accessRead, s.handleSchedules))
 	mux.HandleFunc("POST /api/v1/schedules/{name}/run", s.requireBearer(accessAdmin, s.handleScheduleRun))
 	s.route(mux, "GET /api/v1/settings", s.requireBearer(accessWrite, s.handleSettingsGet))
@@ -555,9 +561,19 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "PUT /api/v1/items/{id}/metadata", s.requireBearer(accessWrite, s.handleNativeItemMetadata))
 	s.route(mux, "GET /api/v1/items/{id}/user-data", s.require(accessRead, s.handleNativeItemUserData))
 	mux.HandleFunc("PUT /api/v1/items/{id}/user-data", s.requireBearer(accessWrite, s.handleNativeItemUserDataUpdate))
-	// 这两个字面路径与 /api/v1/items/{id} 共用前缀；不能再注册无方法兜底，
+	// 这几个字面路径与 /api/v1/items/{id} 共用前缀；不能再注册无方法兜底，
 	// 否则会和 items/{id} 的兜底模式冲突。错误方法由后者的兜底返回 1008。
 	mux.HandleFunc("GET /api/v1/items/resume", s.require(accessRead, s.handleNativeResume))
+	mux.HandleFunc("POST /api/v1/items/lookup", s.require(accessRead, s.handleNativeItemLookup))
+	mux.HandleFunc("POST /api/v1/items/batch-delete", s.requireBearer(accessWrite, s.handleNativeBatchDeleteItems))
+	s.route(mux, "POST /api/v1/items/tags/normalize", s.requireBearer(accessWrite, s.handleBatchTagNormalize))
+	s.route(mux, "POST /api/v1/audit/metadata", s.require(accessRead, s.handleMetadataAudit))
+	s.route(mux, "GET /api/v1/smart-playlists", s.require(accessRead, s.handleSmartPlaylistsList))
+	mux.HandleFunc("POST /api/v1/smart-playlists", s.requireBearer(accessWrite, s.handleSmartPlaylistCreate))
+	s.route(mux, "GET /api/v1/smart-playlists/{id}", s.require(accessRead, s.handleSmartPlaylistGet))
+	mux.HandleFunc("PUT /api/v1/smart-playlists/{id}", s.requireBearer(accessWrite, s.handleSmartPlaylistUpdate))
+	mux.HandleFunc("DELETE /api/v1/smart-playlists/{id}", s.requireBearer(accessWrite, s.handleSmartPlaylistDelete))
+	s.route(mux, "GET /api/v1/smart-playlists/{id}/items", s.require(accessRead, s.handleSmartPlaylistItems))
 	s.route(mux, "GET /api/v1/recommendations", s.require(accessRead, s.handleNativeRecommendations))
 	s.route(mux, "GET /api/v1/recommendations/attributions", s.require(accessRead, s.handleNativeRecommendationAttributions))
 	s.route(mux, "GET /api/v1/recommendations/feedback", s.require(accessRead, s.handleNativeRecommendationFeedback))
@@ -565,7 +581,6 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/recommendations/dislikes", s.require(accessRead, s.handleNativeRecommendationDislikesList))
 	mux.HandleFunc("POST /api/v1/recommendations/dislikes", s.requireBearer(accessWrite, s.handleNativeRecommendationDislikeUpsert))
 	s.route(mux, "DELETE /api/v1/recommendations/dislikes/{id}", s.requireBearer(accessWrite, s.handleNativeRecommendationDislikeDelete))
-	mux.HandleFunc("POST /api/v1/items/lookup", s.require(accessRead, s.handleNativeItemLookup))
 	// 原生播放协商、直放流、HLS Remux/转码、字幕与转码管理。
 	s.route(mux, "POST /api/v1/items/{id}/playback", s.require(accessRead, s.handleNativePlayback))
 	s.route(mux, "GET /api/v1/items/{id}/stream", s.require(accessRead, s.handleNativeStream))
@@ -594,6 +609,7 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "GET /api/v1/people", s.require(accessRead, s.handlePeople))
 	// 字面路径与 /api/v1/people/{id} 共用前缀；错误方法由后者的无方法兜底返回 1008。
 	mux.HandleFunc("GET /api/v1/people/rankings", s.require(accessRead, s.handlePeopleRankings))
+	mux.HandleFunc("GET /api/v1/people/stale", s.require(accessRead, s.handleStalePeople))
 	s.route(mux, "GET /api/v1/people/{id}", s.require(accessRead, s.handlePerson))
 	s.route(mux, "GET /api/v1/people/{id}/items", s.require(accessRead, s.handlePersonItems))
 	s.route(mux, "GET /api/v1/people/{id}/related", s.require(accessRead, s.handlePersonRelated))

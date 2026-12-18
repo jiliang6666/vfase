@@ -191,6 +191,42 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		`{"version":"0.1.0-dev","uptime_seconds":12,"items":0,"playable_items":0,"titles":0,"people":0,"libraries":0,"types":{},"analyzed":0,"index_version":1,"last_scan_at":0}`)
 	set("GET", "/api/v1/overview", "全库条目、影片和观看行为统计。playable_items 是可播放的视频条目数（影片与分集），titles 是影片与剧集标题数（同一剧集只计一次）。watched_milliseconds 为所选用户的影片累计观看毫秒数。playback_metrics 为服务启动以来直放、Remux、转码的协商次数和平均协商毫秒数。",
 		`{"items":0,"playable_items":0,"titles":0,"movies":0,"series":0,"episodes":0,"people":0,"actors":0,"tags":0,"studios":0,"genres":0,"favorites":0,"played":0,"resume":0,"plays":0,"watched_milliseconds":0,"sessions":0,"recent_7d":0,"recent_30d":0,"with_overview":0,"with_images":0,"total_hours":0,"average_rating":0,"user_id":"<user-id>","libraries":[],"years":[],"decades":[],"top_genres":[],"top_tags":[],"top_studios":[],"top_actors":[],"ratings":[],"runtimes":[]}`, userID)
+	set("GET", "/api/v1/home", "单次聚合跨库首页数据：最近新增未看、最近播放、续播列表及观看汇总统计，替代客户端按库并发拼装。",
+		`{"user_id":"<user-id>","library_ids":["movies"],"type":"Movie","stats":{"total_items":10,"watched_items":3,"unwatched_items":7,"favorite_items":2,"resume_count":1},"latest_unwatched":[],"recently_played":[],"resume":[]}`,
+		userID, query("library", "string", "媒体库 ID，多个值以逗号分隔；省略时统计全部库。"),
+		query("type", "string", "Movie、Series、Season 或 Episode；默认 Movie。"),
+		query("limit", "integer", "最近新增未看与最近播放各自返回条数 1–200，默认 56。"),
+		query("resume_limit", "integer", "续播列表返回条数 1–200，默认 12。"))
+	addErrors("GET", "/api/v1/home",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "用户、类型、limit 或 resume_limit 参数非法。"),
+		nativeDocError(CodeOutOfRange, "limit 或 resume_limit 超出 1–200。"))
+	set("GET", "/api/v1/discovery", "单次返回跨库去重的四行发现推荐：daily（今日推荐）、diverse（换换口味）、rewatch（重温提醒）与 gems（遗珠发现），共用同一份用户画像与负反馈上下文。",
+		`{"user_id":"<user-id>","library_ids":["movies"],"day":"2026-02-03","seed_count":5,"daily":[],"diverse":[],"rewatch":[],"gems":[]}`,
+		query("user_id", "string", "读取谁的观看记录；省略时使用默认用户。"),
+		query("library", "string", "媒体库 ID，逗号分隔；library_id 为兼容别名。"),
+		query("limit", "integer", "每行返回条数 1–200，默认 16。"),
+		query("min_rating", "number", "重温行评分下限 1–5，默认 4。"),
+		query("shuffle_seed", "integer", "遗珠行确定性扰动种子，默认 0。"),
+		query("seed_limit", "integer", "画像种子数量 1–200，默认 50。"),
+		query("track", "boolean", "设为 false 时不记录曝光。"))
+	addErrors("GET", "/api/v1/discovery",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "用户或数值参数非法。"),
+		nativeDocError(CodeOutOfRange, "limit、seed_limit 或权重超出范围。"))
+	set("GET", "/api/v1/search", "跨可见媒体库一次检索影片与人物，按匹配度（精确 > 前缀 > 包含）排序，并附带人物在所选库范围内的影片数。",
+		`{"query":"Example","library_ids":["movies"],"items":[],"total_items":0,"people":[],"total_people":0}`,
+		query("q", "string", "搜索关键词（必填，非空）。"),
+		query("library", "string", "媒体库 ID，多个值以逗号分隔。"),
+		query("type", "string", "可选条目类型：Movie、Series、Season 或 Episode。"),
+		query("person_type", "string", "可选人物职业过滤（如 Actor），逗号分隔。"),
+		userID,
+		query("item_limit", "integer", "条目返回上限 0–100，默认 20；movie_limit 为兼容别名。"),
+		query("person_limit", "integer", "人物返回上限 0–100，默认 20；actor_limit 为兼容别名。"))
+	addErrors("GET", "/api/v1/search",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "q 为空，或用户、类型、limit 参数非法。"),
+		nativeDocError(CodeOutOfRange, "item_limit 或 person_limit 超出 0–100。"))
 	set("GET", "/api/v1/users", "可记录观看数据的本地用户和导入用户；source 为 local 或 jellyfin。",
 		`{"items":[{"id":"<user-id>","name":"vfast","source":"local"}]}`)
 	set("GET", "/api/v1/movies", "影片与所选用户的数据，含总数、偏移、每条进度和筛选结果的 summary。user_data.watched_milliseconds 为该影片累计观看毫秒数；user_data.rating 为个人星级，未评分时省略。",
@@ -219,6 +255,32 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		body("play_count", "integer", "播放次数，0–1000000。", false),
 		body("last_played_date", "string", "最近观看时间，RFC3339；空字符串清除。", false), personalRating)
 	addErrors("PUT", "/api/v1/movies/{id}", notFound, nativeDocError(CodeInvalidParam, "没有有效的更新字段或字段取值非法。"))
+	set("GET", "/api/v1/movies/stale", "找出长时间未观看（含入库久未播放）且与用户最爱画像匹配度较低的影片，返回亲和度分项、冷门分与可回收字节数。",
+		`{"user_id":"<user-id>","profile_source":"favorites","effective_profile":"favorites","has_profile":true,"inactive_days":180,"sort":"cold_score","order":"desc","total":1,"limit":50,"offset":0,"has_more":false,"summary":{"total":1,"never_played_count":1,"reclaimable_bytes":1073741824,"profile_seed_count":5,"favorite_actor_seed_count":2},"items":[]}`,
+		userID, query("library", "string", "媒体库 ID，逗号分隔。"),
+		query("inactive_days", "integer", "未观看天数阈值 1–3650，默认 180。"),
+		query("include_never_played", "boolean", "是否包含入库超过阈值且从未播放的影片，默认 true。"),
+		query("exclude_favorites", "boolean", "是否排除已收藏影片，默认 true。"),
+		query("exclude_favorite_actors", "boolean", "是否排除收藏演员参演的影片，默认 false。"),
+		query("max_affinity", "number", "最爱画像亲和度上限 0–1；传入后仅返回低于等于该阈值的影片。"),
+		query("profile_source", "string", "画像来源：favorites（默认）、watched、both 或 auto。"),
+		query("q", "string", "按影片名称或原名筛选。"),
+		query("sort", "string", "cold_score（默认）、affinity、inactive_days、size_bytes、added 或 name。"),
+		query("order", "string", "asc 或 desc；affinity/added/name 默认 asc，其余默认 desc。"),
+		query("limit", "integer", "每页条数 1–200，默认 50。"), query("offset", "integer", "起始偏移量，默认 0。"))
+	addErrors("GET", "/api/v1/movies/stale",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "用户、布尔、排序或数值参数格式非法。"),
+		nativeDocError(CodeOutOfRange, "inactive_days、max_affinity、limit 或 offset 超出允许范围。"))
+	set("GET", "/api/v1/stats/watch", "按用户与媒体库聚合观影轨迹：已看片数、累计播放、名义/实际观看时长、按月与24小时最后播放分布、演员播放榜与发行商播放榜。",
+		`{"user_id":"<user-id>","tz_offset_minutes":480,"movie_count":100,"watched_movie_count":25,"favorite_movie_count":8,"total_plays":40,"nominal_duration_seconds":144000,"watched_milliseconds":7200000,"monthly_last_played":[{"month":"2026-02","movie_count":5}],"hourly_last_played":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3,0],"actor_ranking":[],"publisher_ranking":[]}`,
+		userID, query("library", "string", "媒体库 ID，逗号分隔。"),
+		query("tz_offset", "integer", "客户端相对 UTC 的时区分钟偏移（-720 至 840），默认 0。"),
+		query("limit", "integer", "演员榜与发行商榜返回上限 1–200，默认 50。"))
+	addErrors("GET", "/api/v1/stats/watch",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "用户、tz_offset 或 limit 格式非法。"),
+		nativeDocError(CodeOutOfRange, "tz_offset 或 limit 超出允许范围。"))
 	set("GET", "/api/v1/schedules", "每个任务的配置、运行状态和最近 20 条执行记录，server_time 为 Unix 秒。",
 		`{"items":[{"name":"scan","config":{"enabled":false,"mode":"daily","interval_minutes":1440,"daily_time":"03:00"},"status":{"running":false},"history":[]}],"server_time":1760000000}`)
 	set("POST", "/api/v1/schedules/{name}/run", "手动启动扫描、分析入队或立即备份；run_id、task_id 仅在可用时返回，分析入队不代表提取完成。",
@@ -366,8 +428,9 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		query("tag", "string", "标签名称，多个值用逗号分隔。"),
 		query("studio", "string", "工作室名称，多个值用逗号分隔。"),
 		query("person", "string", "人物 ID；person_id 是兼容别名，person 优先。"),
+		query("favorite_actors_only", "boolean", "设为 true 时仅返回含当前用户收藏演员参演的条目（需 user_id）。"),
 		query("q", "string", "搜索名称、原名或演员名称。"),
-		query("sort", "string", "name、added 或 year；默认 name。"),
+		query("sort", "string", "name、added、year、rating、runtime、index、premiere、random、played 或 popular；默认 name。"),
 		query("order", "string", "asc 或 desc；默认 asc。"),
 		limit, cursor, query("with_total", "boolean", "设为 true 才计算总数；结果为零时 total 可能省略。"))
 	addErrors("GET", "/api/v1/items", nativeDocError(CodeInvalidParam, "类型、年份或 limit 格式不合法。"),
@@ -526,16 +589,16 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodeOutOfRange, "年份、评分或片长超出范围。"))
 	set("GET", "/api/v1/items/resume", "用户的续播条目，按最近观看排序；条目不存在于当前索引时跳过。",
 		`{"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"user_data":{"user_id":"<user-id>","item_id":"<item-id>","playback_position_ticks":420000000},"progress_pct":42}],"total":1}`,
-		userID, query("library", "string", "媒体库 ID；精确匹配。"),
+		userID, query("library", "string", "媒体库 ID，多个值以逗号分隔。"),
 		query("type", "string", "Movie、Series 或 Episode；省略表示不限。"),
 		query("limit", "integer", "返回数量 1–200，默认 50。"))
 	addErrors("GET", "/api/v1/items/resume", nativeDocError(CodeInvalidParam, "用户、类型或 limit 非法。"),
 		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
-	set("GET", "/api/v1/recommendations", "推荐列表。mode=match 按已看完与收藏的影片聚合口味画像给未看条目排序；mode=diverse 按与画像的距离推荐，用于换换口味；mode=daily 今日推荐，按日期在候选池里确定性轮换，一天之内结果不变、第二天更新，响应带 day（服务日期）与 total；mode=rewatch 列出已看完且评分高的条目；mode=watchlist 列出收藏里没看完的条目。默认排除已看、在看以及与种子近重复的条目。",
+	set("GET", "/api/v1/recommendations", "推荐列表。mode=match 按已看完与收藏的影片聚合口味画像给未看条目排序；mode=diverse 按与画像的距离推荐，用于换换口味；mode=daily 今日推荐，按日期在候选池里确定性轮换，一天之内结果不变、第二天更新，响应带 day（服务日期）与 total；mode=rewatch 列出已看完且评分高的条目；mode=watchlist 列出收藏里没看完的条目；mode=gems 遗珠发现，列出未看的高口碑、收藏演员作品与沉淀老片。默认排除已看、在看以及与种子近重复的条目。",
 		`{"user_id":"<user-id>","mode":"match","seed_count":2,"seeds":[{"item":{"id":"<seed-id>","name":"Example","metadata_status":"complete"},"rating":5,"weight":0.6,"source":"watched"}],"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1},"score":0.9,"visual_score":0.9,"rhythm_score":0.8,"audio_score":0.7,"tag_score":1,"genre_score":1,"cast_score":1,"rating_score":0.875,"feedback_score":0.62,"seed_matches":2,"reasons":["题材: 动作"]}],"next_cursor":"<cursor>"}`,
 		query("user_id", "string", "读取谁的观看记录；省略时使用默认用户。"),
-		query("mode", "string", "match、diverse、daily、rewatch 或 watchlist；默认 match。"),
-		query("library_id", "string", "只在指定媒体库内挑选候选；省略或为空时搜索整个索引。"),
+		query("mode", "string", "match、diverse、daily、rewatch、watchlist 或 gems；默认 match。"),
+		query("library_id", "string", "只在指定媒体库内挑选候选（逗号分隔多库，library 为兼容别名）；省略或为空时搜索整个索引。"),
 		query("seed_limit", "integer", "参与口味画像的种子影片数量 1–200，默认 50。"),
 		query("include_watched", "boolean", "设为 true 时已看与在看的条目也可作为候选。"),
 		query("quality_weight", "number", "社区评分的附加权重，0–1；默认 0。"),
@@ -543,7 +606,8 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		query("freshness_half_life_days", "integer", "新鲜度半衰期天数 1–365，默认 30。"),
 		query("max_per_actor", "integer", "单页内同一演员最多出现的次数 0–10；0 表示不限制。"),
 		query("min_rating", "number", "重温模式的评分下限 1–5，默认 4。"),
-		query("offset", "integer", "重温、待看完与今日推荐模式的偏移量，默认 0。"),
+		query("shuffle_seed", "integer", "遗珠模式（mode=gems）的可选确定性扰动种子，默认 0。"),
+		query("offset", "integer", "重温、待看完、今日推荐与遗珠模式的偏移量，默认 0。"),
 		query("rating_weight", "number", "本次请求的星级通道权重覆盖，0–1。"),
 		query("feedback_weight", "number", "本次请求的推荐反馈通道权重覆盖，0–1。"),
 		query("track", "boolean", "设为 false 时不记录本次候选曝光。"),
@@ -598,15 +662,88 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		body("play_count", "integer", "播放次数 0–1000000。", false),
 		body("last_played_date", "string", "最近观看时间，RFC3339；空字符串清除。", false), personalRating)
 	addErrors("PUT", "/api/v1/items/{id}/user-data", notFound, nativeDocError(CodeInvalidParam, "没有有效的更新字段或字段取值非法。"))
-	setBody("POST", "/api/v1/items/lookup", "按路径、provider IDs 或外部编码批量定位条目；保持查询顺序，未命中项放入 missing。",
+	setBody("POST", "/api/v1/items/lookup", "按路径、provider IDs 或外部编码批量定位条目；支持可选 library 与 path_prefix 范围限定；保持查询顺序，未命中项放入 missing。",
 		`{"items":[{"query_type":"path","query":"/media/ABC-123/ABC-123.mkv","item":{"id":"<item-id>","name":"Example","metadata_status":"complete"}}],"missing":[{"query_type":"codes","query":"NOPE"}]}`,
-		`{"paths":["/media/ABC-123/ABC-123.mkv"],"provider_ids":[{"tmdb":"1"}],"codes":["ABC-123"]}`, true,
+		`{"paths":["/media/ABC-123/ABC-123.mkv"],"provider_ids":[{"tmdb":"1"}],"codes":["ABC-123"],"library":"movies","path_prefix":"/media"}`, true,
 		body("paths", "string[]", "精确路径；同时匹配媒体源路径。", false),
 		body("provider_ids", "object[]", "每个对象内所有键值都匹配同一条目。", false),
-		body("codes", "string[]", "不区分大小写匹配任意 provider_id 值，并回退匹配文件名主干。", false))
+		body("codes", "string[]", "不区分大小写匹配任意 provider_id 值，并回退匹配文件名主干。", false),
+		body("library", "string", "可选媒体库 ID（逗号分隔），仅保留所选库内命中的条目。", false),
+		body("path_prefix", "string", "可选目录路径前缀，仅保留位于该目录下的命中条目。", false))
 	addErrors("POST", "/api/v1/items/lookup",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
 		nativeDocError(CodeInvalidParam, "请求为空或字段类型非法。"),
 		nativeDocError(CodeOutOfRange, "查询项超过 200 个或单项超过 1024 字符。"))
+	setBody("POST", "/api/v1/items/batch-delete", "按序批量删除指定影片/分集及其媒体文件，返回每项的 deleted/failed 状态与错误码。",
+		`{"deleted":1,"failed":1,"results":[{"id":"<item-id>","status":"deleted"},{"id":"missing","status":"failed","code":1200,"message":"资源不存在"}]}`,
+		`{"item_ids":["<item-id>"]}`, true,
+		body("item_ids", "string[]", "待删除条目 ID 列表，1–200 项。", true))
+	addErrors("POST", "/api/v1/items/batch-delete",
+		nativeDocError(CodeInvalidParam, "item_ids 为空或格式非法。"),
+		nativeDocError(CodeOutOfRange, "item_ids 超过 200 项。"))
+	setBody("POST", "/api/v1/items/tags/normalize", "按标签别名与广告屏蔽词规则批量预览（dry_run=true）或写回 sidecar 与 catalog 并刷新内存索引。",
+		`{"dry_run":true,"scanned":10,"updated":2,"unchanged":8,"failed":0,"not_found":0,"results":[{"item_id":"<item-id>","name":"Example","status":"would_update","before":["中文字幕","广告"],"after":["中字"]}]}`,
+		`{"library":"movies","dry_run":true,"tag_rules":{"aliases":[{"from":"中文字幕","to":"中字"}],"blocked_tags":["广告"]}}`, true,
+		body("library", "string", "可选媒体库 ID，逗号分隔。", false),
+		body("item_ids", "string[]", "可选限定条目 ID 列表，最多 500 项。", false),
+		body("dry_run", "boolean", "为 true 时仅预览变更，不落盘写入。", false),
+		body("tag_rules", "object", "标签清洗规则：aliases（from/to 或 source/target）与 blocked_tags。", true))
+	addErrors("POST", "/api/v1/items/tags/normalize",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "tag_rules 为空或字段类型非法。"),
+		nativeDocError(CodeOutOfRange, "item_ids 超过 500 项。"))
+	setBody("POST", "/api/v1/audit/metadata", "结合元数据完整度（overview/image/people/code/year/genre/runtime/studio）与标签归一化规则单次服务端体检，返回待处理清单与分项汇总。",
+		`{"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"issues":["tags"],"normalized_tags":["中字"]}],"total":1,"offset":0,"limit":50,"summary":{"audited_count":100,"matched_count":1,"missing_by_field":{"tags":1}}}`,
+		`{"library":"movies","issues":["overview","cover","tags"],"tag_rules":{"aliases":[{"from":"中文字幕","to":"中字"}],"blocked_tags":["广告"]},"limit":50,"offset":0}`, false,
+		body("library", "string", "可选媒体库 ID，逗号分隔。", false),
+		body("type", "string", "可选条目类型：Movie、Series、Season 或 Episode。", false),
+		body("issues", "string[]", "可选体检维度：overview、image/cover、people/actors、code、year、genre、runtime、studio、tags。", false),
+		body("tag_rules", "object", "可选标签清洗规则（aliases 与 blocked_tags）。", false),
+		body("limit", "integer", "每页条数 1–500，默认 50。", false),
+		body("offset", "integer", "起始偏移量，默认 0。", false))
+	addErrors("POST", "/api/v1/audit/metadata",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "type、issues 或请求字段非法。"),
+		nativeDocError(CodeOutOfRange, "limit 或 offset 超出范围。"))
+	smartPlaylistItem := `{"id":"sp_01","user_id":"<user-id>","name":"收藏演员高分未看","library_id":"movies","rules":{"min_rating":8,"played":false,"favorite_actors_only":true,"sort":"added","order":"desc"},"created_at":1760000000,"updated_at":1760000000}`
+	set("GET", "/api/v1/smart-playlists", "列出指定用户的服务端持久化智能片单，跨终端共享。",
+		`{"user_id":"<user-id>","items":[`+smartPlaylistItem+`]}`, userID)
+	addErrors("GET", "/api/v1/smart-playlists", nativeDocError(CodeInvalidParam, "用户不存在。"))
+	setBody("POST", "/api/v1/smart-playlists", "创建并持久化智能片单规则（支持收藏演员与三围/罩杯条件）。",
+		`{"item":`+smartPlaylistItem+`}`,
+		`{"name":"收藏演员高分未看","library_id":"movies","rules":{"min_rating":8,"played":false,"favorite_actors_only":true,"sort":"added","order":"desc"}}`, true,
+		body("user_id", "string", "用户 ID；省略时使用默认用户。", false),
+		body("name", "string", "片单名称，1–60 字符。", true),
+		body("library_id", "string", "可选媒体库 ID（逗号分隔）；省略表示全部库。", false),
+		body("rules", "object", "片单规则：actors、genres、tags、studios、year_from/to、min_rating、played、favorites_only、favorite_actors_only、runtime_minutes_min/max、actor_measurements、sort、order。", true))
+	addErrors("POST", "/api/v1/smart-playlists",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "名称、用户、罩杯或排序字段非法。"),
+		nativeDocError(CodeOutOfRange, "年份、评分、片长、三围或条件数量超出范围。"))
+	set("GET", "/api/v1/smart-playlists/{id}", "按 ID 读取智能片单详情。", `{"item":`+smartPlaylistItem+`}`, id)
+	addErrors("GET", "/api/v1/smart-playlists/{id}", notFound)
+	setBody("PUT", "/api/v1/smart-playlists/{id}", "更新已存在的智能片单名称、库范围与规则。",
+		`{"item":`+smartPlaylistItem+`}`,
+		`{"name":"重命名片单","library_id":"movies","rules":{"favorites_only":true,"sort":"popular","order":"desc"}}`, true, id,
+		body("name", "string", "片单名称，1–60 字符。", true),
+		body("library_id", "string", "可选媒体库 ID（逗号分隔）。", false),
+		body("rules", "object", "完整智能片单规则对象。", true))
+	addErrors("PUT", "/api/v1/smart-playlists/{id}", notFound,
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "名称或规则字段非法。"),
+		nativeDocError(CodeOutOfRange, "规则数值或数组长度超出范围。"))
+	set("DELETE", "/api/v1/smart-playlists/{id}", "按 ID 删除智能片单。", `{"id":"sp_01","deleted":true}`, id)
+	addErrors("DELETE", "/api/v1/smart-playlists/{id}", notFound)
+	set("GET", "/api/v1/smart-playlists/{id}/items", "按智能片单规则实时求值并返回分页影片列表（服务端直接求值收藏演员与三围/罩杯条件）。",
+		`{"playlist":`+smartPlaylistItem+`,"items":[],"total":0,"offset":0,"limit":50}`,
+		id, userID,
+		query("sort", "string", "可选单次覆盖排序字段。"),
+		query("order", "string", "可选单次覆盖排序方向：asc 或 desc。"),
+		query("limit", "integer", "每页条数 1–500，默认 50。"),
+		query("offset", "integer", "起始偏移量，默认 0。"))
+	addErrors("GET", "/api/v1/smart-playlists/{id}/items", notFound,
+		nativeDocError(CodeInvalidParam, "user_id、sort、order、limit 或 offset 非法。"),
+		nativeDocError(CodeOutOfRange, "limit 或 offset 超出范围。"))
 	setBody("POST", "/api/v1/playback/report", "统一处理 start、progress、ping、stop。progress 与 stop 会同步用户播放位置，并按有效进度样本累计观看时长。stop 同时终止关联转码会话。",
 		`{"event":"start","play_session_id":"<session-id>"}`,
 		`{"event":"start","play_session_id":"<session-id>","item_id":"<item-id>","position_ticks":0,"recommendation":{"id":"<recommendation-id>","source_item_id":"<seed-id>","item_id":"<item-id>","rank":1}}`,
@@ -744,10 +881,23 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		`{"enabled":false,"feature_version":1}`)
 	set("POST", "/api/v1/analysis/backfill", "返回本次成功持久化入队数量；并不代表 FFmpeg 分析已完成。", `{"queued":0}`)
 	addErrors("POST", "/api/v1/analysis/backfill", nativeDocError(CodeConflict, "分析库或媒体索引不可用。"))
-	set("GET", "/api/v1/people", "人物列表；有下一页时返回 next_cursor，总数非零时返回 total。",
+	set("GET", "/api/v1/people", "人物列表；默认游标分页；match_mode=fuzzy 支持简繁/日文异体/假名归一化与一处编辑距离分层排序，并支持三围与罩杯筛选。",
 		`{"items":[]}`, query("q", "string", "按人物名称搜索。"),
-		query("library", "string", "媒体库 ID，多个值以逗号分隔。"), limit, cursor)
-	addErrors("GET", "/api/v1/people", nativeDocError(CodeInvalidParam, "limit 不是整数。"), nativeDocError(CodeInvalidCursor, "分页游标无效。"))
+		query("match_mode", "string", "匹配模式：contains（默认）或 fuzzy（简繁/假名/1编辑距离分层排序）。"),
+		query("library", "string", "媒体库 ID，多个值以逗号分隔。"),
+		query("person_type", "string", "职业过滤（如 Actor），多个值以逗号分隔。"),
+		query("genre", "string", "按参演作品的类型筛选，逗号分隔。"),
+		query("tag", "string", "按参演作品的标签筛选，逗号分隔。"),
+		query("year", "string", "按参演作品的年份筛选，逗号分隔。"),
+		query("min_bust", "number", "最小胸围（cm，>0）。"), query("max_bust", "number", "最大胸围（cm，>0）。"),
+		query("min_waist", "number", "最小腰围（cm，>0）。"), query("max_waist", "number", "最大腰围（cm，>0）。"),
+		query("min_hips", "number", "最小臀围（cm，>0）。"), query("max_hips", "number", "最大臀围（cm，>0）。"),
+		query("cups", "string", "罩杯字母列表，逗号分隔（如 C,E,FF）。"),
+		userID, query("favorite", "boolean", "按人物收藏状态筛选（需 user_id）。"), limit, cursor,
+		query("offset", "integer", "仅 match_mode=fuzzy 支持的偏移量，默认 0。"))
+	addErrors("GET", "/api/v1/people", nativeDocError(CodeInvalidParam, "limit、year、match_mode、cups 或 favorite 格式非法。"),
+		nativeDocError(CodeOutOfRange, "三围区间或偏移量越界。"),
+		nativeDocError(CodeInvalidCursor, "分页游标无效。"))
 	set("GET", "/api/v1/people/rankings", "演员热度排名与标准统计接口。聚合每个演员的影片数量、已看/收藏影片数、播放次数、观看毫秒/分钟/小时、平均评分与最近观看时间，并按播放次数、观看分钟、影片数量的归一化权重计算 0–100 热度得分，支持多维筛选与分页。",
 		`{"user_id":"<user-id>","weights":{"play_count":0.5,"watched_minutes":0.35,"movie_count":0.15},"sort":"score","order":"desc","total":1,"limit":20,"offset":0,"page":1,"total_pages":1,"has_more":false,"summary":{"total_actors":1,"active_actors":1,"favorite_actors":0,"total_movies":3,"total_play_count":10,"total_watched_milliseconds":5400000,"total_watched_minutes":90,"total_watched_hours":1.5},"items":[{"rank":1,"id":"<person-id>","name":"Alice","has_image":true,"is_favorite":false,"movie_count":3,"played_movie_count":2,"favorite_movie_count":1,"play_count":10,"watched_milliseconds":5400000,"watched_minutes":90,"watched_hours":1.5,"average_rating":8.5,"last_played_date":"2026-02-03T04:05:06Z","score":100,"score_breakdown":{"play_count":50,"watched_minutes":35,"movie_count":15}}]}`,
 		query("user_id", "string", "用户 ID；省略时汇总所有用户。UserId 是兼容别名。"),
@@ -755,12 +905,13 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		query("q", "string", "按演员姓名或原名模糊搜索。"),
 		query("favorite", "boolean", "按演员收藏状态筛选。"),
 		query("only_watched", "boolean", "设为 true 时仅返回有播放次数或观看时长的演员。"),
+		query("only_unwatched", "boolean", "设为 true 时仅返回完全未观看过的演员；与 only_watched 互斥。"),
 		query("min_plays", "integer", "最小播放次数下限（>= 0）。"),
 		query("min_movies", "integer", "最小影片数量下限（>= 0）。"),
 		query("play_count_weight", "number", "播放次数权重（>= 0，默认 0.5）；三个权重归一化后计算得分。"),
 		query("watched_minutes_weight", "number", "播放分钟权重（>= 0，默认 0.35）。"),
 		query("movie_count_weight", "number", "影片数量权重（>= 0，默认 0.15）。"),
-		query("sort", "string", "排序字段：score（默认）、play_count、watched_minutes（兼容 watched_hours/watched_milliseconds）、movie_count、played_movie_count、last_played 或 name。"),
+		query("sort", "string", "排序字段：score（默认）、play_count、watched_minutes（兼容 watched_hours/watched_milliseconds）、movie_count、played_movie_count、favorite_movie_count、last_played 或 name。"),
 		query("order", "string", "排序方向：asc 或 desc；name 默认 asc，其余默认 desc。"),
 		query("limit", "integer", "每页条数 1–200，默认 20。"),
 		query("offset", "integer", "起始偏移量（>= 0），与 page 互斥。"),
@@ -769,14 +920,43 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodeInvalidParam, "权重、排序、布尔或分页参数格式非法。"),
 		nativeDocError(CodeOutOfRange, "limit、offset、page、min_plays、min_movies 或权重超出允许范围（含三项权重全为 0）。"),
 		nativeDocError(CodePaginationConflict, "同时传入了 offset 与 page。"))
-	set("GET", "/api/v1/people/{id}", "人物 ID、姓名、可选简介与出生日期等资料。", `{"id":"<person-id>","name":"Example","updated_at":1760000000}`, id)
-	addErrors("GET", "/api/v1/people/{id}", notFound)
-	set("GET", "/api/v1/people/{id}/items", "人物资料及其参演的条目。", `{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[]}`,
-		id, query("limit", "integer", "返回数量 1–200，默认 200。"))
-	addErrors("GET", "/api/v1/people/{id}/items", notFound, nativeDocError(CodeInvalidParam, "limit 不是 1–200 的整数。"))
-	set("GET", "/api/v1/people/{id}/related", "人物资料、作品、合作演员及相似人物；co_actors 含 person 和共同作品数 count。",
-		`{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[],"co_actors":[],"similar_people":[]}`, id, relationLimit)
-	addErrors("GET", "/api/v1/people/{id}/related", notFound, nativeDocError(CodeInvalidParam, "limit 不是 1–200 的整数。"))
+	set("GET", "/api/v1/people/stale", "找出长时间未观看且参演作品与用户最爱画像匹配度较低的演员，汇总可回收空间与原因。",
+		`{"user_id":"<user-id>","profile_source":"favorites","effective_profile":"favorites","has_profile":true,"inactive_days":180,"sort":"cold_score","order":"desc","total":1,"limit":50,"offset":0,"has_more":false,"summary":{"total_actors":1,"never_played_actors":1,"total_movies":3,"reclaimable_bytes":3221225472,"profile_seed_count":5,"favorite_actor_seed_count":2},"items":[]}`,
+		userID, query("library", "string", "媒体库 ID，逗号分隔。"),
+		query("inactive_days", "integer", "未观看天数阈值 1–3650，默认 180。"),
+		query("include_never_played", "boolean", "是否包含从未播放且最近入库超过阈值的演员，默认 true。"),
+		query("exclude_favorites", "boolean", "是否排除已收藏演员，默认 true。"),
+		query("exclude_with_favorite_movies", "boolean", "是否排除参演过收藏影片的演员，默认 true。"),
+		query("max_affinity", "number", "最爱画像平均亲和度上限 0–1。"),
+		query("profile_source", "string", "画像来源：favorites（默认）、watched、both 或 auto。"),
+		query("min_movies", "integer", "最小作品数下限 1–10000，默认 1。"),
+		query("q", "string", "按演员姓名或原名筛选。"),
+		query("sort", "string", "cold_score（默认）、affinity、inactive_days、size_bytes、movie_count 或 name。"),
+		query("order", "string", "asc 或 desc；affinity/name 默认 asc，其余默认 desc。"),
+		query("limit", "integer", "每页条数 1–200，默认 50。"), query("offset", "integer", "起始偏移量，默认 0。"))
+	addErrors("GET", "/api/v1/people/stale",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "用户、布尔、排序或数值参数格式非法。"),
+		nativeDocError(CodeOutOfRange, "inactive_days、max_affinity、min_movies、limit 或 offset 超出允许范围。"))
+	set("GET", "/api/v1/people/{id}", "人物 ID、姓名、简介、出生日期等资料，以及可选库/用户范围的作品与观看统计 stats。",
+		`{"id":"<person-id>","name":"Example","updated_at":1760000000,"stats":{"movie_count":3,"total_item_count":3,"played_movie_count":1,"favorite_movie_count":1,"play_count":2,"watched_milliseconds":600000}}`,
+		id, query("library", "string", "可选媒体库 ID，逗号分隔；限定 stats 统计范围。"), userID)
+	addErrors("GET", "/api/v1/people/{id}", notFound,
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "user_id 不存在。"))
+	set("GET", "/api/v1/people/{id}/items", "人物资料及其参演的条目，支持按 library 过滤并返回匹配总数 total。",
+		`{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[],"total":0}`,
+		id, query("library", "string", "可选媒体库 ID，逗号分隔。"), userID, query("limit", "integer", "返回数量 1–200，默认 200。"))
+	addErrors("GET", "/api/v1/people/{id}/items", notFound,
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "limit 或 user_id 非法。"))
+	set("GET", "/api/v1/people/{id}/related", "人物资料、作品、合作演员及相似人物；co_actors 基于全量作品统计，可选附带共同作品清单与用户收藏/播放统计。",
+		`{"person":{"id":"<person-id>","name":"Example","updated_at":0},"items":[],"total_items":0,"co_actors":[],"similar_people":[]}`,
+		id, query("library", "string", "可选媒体库 ID，逗号分隔。"),
+		userID, query("include_shared_items", "boolean", "设为 true 时在 co_actors 中返回共同作品 shared_items。"), relationLimit)
+	addErrors("GET", "/api/v1/people/{id}/related", notFound,
+		nativeDocError(CodeLibraryNotFound, "指定媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "limit、user_id 或 include_shared_items 参数非法。"))
 	for _, dimension := range []string{"genres", "tags", "studios", "years"} {
 		set("GET", "/api/v1/"+dimension, "聚合值及条目数，按数量降序排列。", `{"items":[{"value":"Example","count":1}]}`)
 	}
@@ -786,9 +966,17 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		query("after_revision", "integer", "上次响应的 next_revision；返回 change_revision 严格更大的条目。"))
 	addErrors("GET", "/api/v1/changes",
 		nativeDocError(CodeInvalidParam, "since 或 after_revision 不是合法整数。"))
-	set("GET", "/api/v1/incomplete", "元数据不完整条目，按缺失字段数量降序排列。",
-		`{"items":[]}`, query("limit", "integer", "返回数量，默认 50。"))
-	addErrors("GET", "/api/v1/incomplete", nativeDocError(CodeInvalidParam, "limit 不是整数。"))
+	set("GET", "/api/v1/incomplete", "元数据不完整与体检条目，按命中缺失字段数量降序排列，支持按媒体库、类型与缺失维度筛选和分页。",
+		`{"items":[],"total":0,"offset":0,"limit":50,"summary":{"incomplete_count":0,"missing_by_field":{}}}`,
+		query("library", "string", "可选媒体库 ID，逗号分隔。"),
+		query("type", "string", "条目类型：Movie、Series、Season 或 Episode。"),
+		query("issue", "string", "缺失维度筛选（逗号分隔，missing 为兼容别名）：overview、image/cover、people/actors、code、production_year/year、genre、runtime、studio。"),
+		query("offset", "integer", "起始偏移量，默认 0。"),
+		query("limit", "integer", "返回数量 1–500，默认 50。"))
+	addErrors("GET", "/api/v1/incomplete",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeInvalidParam, "limit、offset、type 或 issue 参数非法。"),
+		nativeDocError(CodeOutOfRange, "limit 或 offset 为负数。"))
 	details["GET /api/v1/openapi.json"] = apiDocDetail{Responses: []apiDocResponse{{
 		Status: 200, ContentType: "application/json",
 		Description: "OpenAPI 3.1 JSON，包含服务信息及原生和兼容接口的 paths；不使用原生响应信封。",
