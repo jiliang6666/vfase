@@ -16,8 +16,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bradfitz/resizejpeg"
@@ -29,6 +31,8 @@ const (
 	MaxDimension = 8192
 
 	defaultCapacity     = 2048
+	defaultMemBytes     = 64 << 20
+	maxMemEntryBytes    = 512 << 10
 	jpegQuality         = 85
 	maxTargetPixels     = 20_000_000
 	maxSourcePixels     = 200_000_000
@@ -52,25 +56,46 @@ type Request struct {
 }
 
 // Result points at either a generated cache file or the original source.
+// When Data is non-empty, callers can serve the thumbnail directly from memory
+// without opening the cache file on disk.
 type Result struct {
 	Path    string
 	MTimeNS int64
+	Data    []byte
 }
 
 // Cache stores generated JPEG thumbnails on disk and keeps a bounded LRU of
-// recently used cache paths both in memory and on disk.
+// recently used cache paths on disk plus a bounded in-memory byte LRU for hot thumbnails.
 type Cache struct {
-	root     string
-	capacity int
-	diskMu   sync.RWMutex
-	buildSem chan struct{}
+	root        string
+	capacity    int
+	maxMemBytes int64
+	diskMu      sync.RWMutex
+	buildSem    chan struct{}
 
 	mu       sync.Mutex
 	clearGen uint64
 	order    *list.List
 	entries  map[string]*list.Element
+	memOrder *list.List
+	memBytes int64
 	itemKeys map[string]map[string]struct{}
 	inflight map[string]*flight
+
+	memHits  atomic.Uint64
+	diskHits atomic.Uint64
+	misses   atomic.Uint64
+}
+
+// CacheStats reports in-memory cache utilization and hit/miss counters.
+type CacheStats struct {
+	MemoryBytes    int64  `json:"memory_bytes"`
+	MaxMemoryBytes int64  `json:"max_memory_bytes"`
+	Entries        int    `json:"entries"`
+	Hits           uint64 `json:"hits"`
+	MemoryHits     uint64 `json:"memory_hits"`
+	DiskHits       uint64 `json:"disk_hits"`
+	Misses         uint64 `json:"misses"`
 }
 
 type cacheEntry struct {
@@ -78,6 +103,8 @@ type cacheEntry struct {
 	itemID  string
 	path    string
 	mtimeNS int64
+	data    []byte
+	memElem *list.Element
 }
 
 type flight struct {
@@ -94,16 +121,60 @@ func New(root string, capacity int) *Cache {
 	}
 	workers := min(maxBuildWorkersHard, max(2, runtime.NumCPU()))
 	cache := &Cache{
-		root:     filepath.Clean(root),
-		capacity: capacity,
-		buildSem: make(chan struct{}, workers),
-		order:    list.New(),
-		entries:  make(map[string]*list.Element),
-		itemKeys: make(map[string]map[string]struct{}),
-		inflight: make(map[string]*flight),
+		root:        filepath.Clean(root),
+		capacity:    capacity,
+		maxMemBytes: defaultMemBytes,
+		buildSem:    make(chan struct{}, workers),
+		order:       list.New(),
+		entries:     make(map[string]*list.Element),
+		memOrder:    list.New(),
+		itemKeys:    make(map[string]map[string]struct{}),
+		inflight:    make(map[string]*flight),
 	}
 	cache.removeLegacyFiles()
 	return cache
+}
+
+// SetMaxMemoryBytes adjusts the bounded in-memory byte cache budget.
+// A non-positive value disables in-memory byte caching while keeping disk LRU active.
+func (c *Cache) SetMaxMemoryBytes(limit int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.maxMemBytes = max(int64(0), limit)
+	c.trimMemoryLocked()
+	c.mu.Unlock()
+}
+
+// MemoryBytes returns the total thumbnail payload bytes currently held in RAM.
+func (c *Cache) MemoryBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	used := c.memBytes
+	c.mu.Unlock()
+	return used
+}
+
+// Stats returns a snapshot of in-memory cache capacity, usage, and hit/miss counters.
+func (c *Cache) Stats() CacheStats {
+	if c == nil {
+		return CacheStats{}
+	}
+	c.mu.Lock()
+	stats := CacheStats{
+		MemoryBytes:    c.memBytes,
+		MaxMemoryBytes: c.maxMemBytes,
+		Entries:        len(c.entries),
+	}
+	c.mu.Unlock()
+	stats.MemoryHits = c.memHits.Load()
+	stats.DiskHits = c.diskHits.Load()
+	stats.Misses = c.misses.Load()
+	stats.Hits = stats.MemoryHits + stats.DiskHits
+	return stats
 }
 
 // Get returns a cached thumbnail, generates one, or falls back to the source
@@ -114,14 +185,25 @@ func (c *Cache) Get(req Request) (Result, error) {
 		return source, nil
 	}
 	key := cacheKey(req)
-	cachePath := filepath.Join(c.root, cacheFileName(req))
+	prefix := itemCachePrefix(req.ItemID)
+	fileName := prefix + "-" + key + ".jpg"
+	cachePath := filepath.Join(c.root, prefix[:2], fileName)
 
 	c.diskMu.RLock()
 	if result, ok := c.fromMemory(key); ok {
 		c.diskMu.RUnlock()
 		return result, nil
 	}
-	if result, ok := existingResult(cachePath); ok {
+	if result, ok := c.loadExistingResult(cachePath); ok {
+		c.diskHits.Add(1)
+		c.rememberForItem(req.ItemID, key, result)
+		c.diskMu.RUnlock()
+		return result, nil
+	}
+	// Backward compatibility: check unsharded legacy location before rebuilding.
+	legacyPath := filepath.Join(c.root, fileName)
+	if result, ok := c.loadExistingResult(legacyPath); ok {
+		c.diskHits.Add(1)
 		c.rememberForItem(req.ItemID, key, result)
 		c.diskMu.RUnlock()
 		return result, nil
@@ -160,17 +242,20 @@ func (c *Cache) EvictItem(itemID string) {
 		_ = os.Remove(path)
 	}
 
-	prefix := itemCachePrefix(itemID) + "-"
-	entries, err := os.ReadDir(c.root)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.Type().IsRegular() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".jpg") {
+	itemPrefix := itemCachePrefix(itemID)
+	prefix := itemPrefix + "-"
+	for _, dir := range []string{filepath.Join(c.root, itemPrefix[:2]), c.root} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
 			continue
 		}
-		_ = os.Remove(filepath.Join(c.root, name))
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.Type().IsRegular() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".jpg") {
+				continue
+			}
+			_ = os.Remove(filepath.Join(dir, name))
+		}
 	}
 }
 
@@ -185,22 +270,36 @@ func DimensionETag(sourceETag string, maxWidth, maxHeight int) string {
 }
 
 func cacheKey(req Request) string {
-	sum := sha1.Sum([]byte(fmt.Sprintf(
-		"%s\x00%s\x00%d\x00%d\x00%d\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d",
-		req.ItemID, req.Type, req.Index, req.MaxWidth, req.MaxHeight,
-		req.SourceETag, req.SourcePath, req.SourceMTimeNS, req.SourceSizeBytes,
-		req.SourceWidth, req.SourceHeight,
-	)))
+	var buf [256]byte
+	b := buf[:0]
+	b = append(b, req.ItemID...)
+	b = append(b, 0)
+	b = append(b, req.Type...)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, int64(req.Index), 10)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, int64(req.MaxWidth), 10)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, int64(req.MaxHeight), 10)
+	b = append(b, 0)
+	b = append(b, req.SourceETag...)
+	b = append(b, 0)
+	b = append(b, req.SourcePath...)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, req.SourceMTimeNS, 10)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, req.SourceSizeBytes, 10)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, int64(req.SourceWidth), 10)
+	b = append(b, 0)
+	b = strconv.AppendInt(b, int64(req.SourceHeight), 10)
+	sum := sha1.Sum(b)
 	return hex.EncodeToString(sum[:])
 }
 
 func itemCachePrefix(itemID string) string {
 	sum := sha1.Sum([]byte(itemID))
 	return hex.EncodeToString(sum[:])
-}
-
-func cacheFileName(req Request) string {
-	return itemCachePrefix(req.ItemID) + "-" + cacheKey(req) + ".jpg"
 }
 
 func (c *Cache) currentClearGen() uint64 {
@@ -233,6 +332,7 @@ func (c *Cache) buildOnce(key, cachePath string, req Request, startGen uint64) (
 	c.inflight[key] = pending
 	c.mu.Unlock()
 
+	c.misses.Add(1)
 	result, err, evicted := c.buildAndRemember(key, cachePath, req, startGen)
 	for _, path := range evicted {
 		_ = os.Remove(path)
@@ -266,6 +366,9 @@ func (c *Cache) buildAndRemember(key, cachePath string, req Request, startGen ui
 	result, ok := existingResult(cachePath)
 	if !ok {
 		return sourceFallback, fmt.Errorf("thumbnail cache file missing after write: %s", cachePath), nil
+	}
+	if len(encoded) <= maxMemEntryBytes {
+		result.Data = encoded
 	}
 	c.mu.Lock()
 	evicted := c.rememberLockedItem(req.ItemID, key, result)
@@ -462,22 +565,68 @@ func existingResult(path string) (Result, bool) {
 	return Result{Path: path, MTimeNS: info.ModTime().UnixNano()}, true
 }
 
+func (c *Cache) loadExistingResult(path string) (Result, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return Result{}, false
+	}
+	res := Result{Path: path, MTimeNS: info.ModTime().UnixNano()}
+	if c.maxMemBytes > 0 && info.Size() <= maxMemEntryBytes {
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+			res.Data = data
+		}
+	}
+	return res, true
+}
+
 func (c *Cache) fromMemory(key string) (Result, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	elem, ok := c.entries[key]
 	if !ok {
+		c.mu.Unlock()
 		return Result{}, false
 	}
 	entry := elem.Value.(*cacheEntry)
-	info, err := os.Stat(entry.path)
+	if len(entry.data) > 0 {
+		c.order.MoveToFront(elem)
+		if entry.memElem != nil {
+			c.memOrder.MoveToFront(entry.memElem)
+		}
+		res := Result{Path: entry.path, MTimeNS: entry.mtimeNS, Data: entry.data}
+		c.mu.Unlock()
+		c.memHits.Add(1)
+		return res, true
+	}
+	path := entry.path
+	c.mu.Unlock()
+
+	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		c.removeLocked(elem)
+		c.mu.Lock()
+		if cur, still := c.entries[key]; still && cur == elem {
+			c.removeLocked(cur)
+		}
+		c.mu.Unlock()
 		return Result{}, false
 	}
-	entry.mtimeNS = info.ModTime().UnixNano()
-	c.order.MoveToFront(elem)
-	return Result{Path: entry.path, MTimeNS: entry.mtimeNS}, true
+	var data []byte
+	if c.maxMemBytes > 0 && info.Size() <= maxMemEntryBytes {
+		if raw, readErr := os.ReadFile(path); readErr == nil && len(raw) > 0 {
+			data = raw
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.diskHits.Add(1)
+	if cur, still := c.entries[key]; still && cur == elem {
+		entry.mtimeNS = info.ModTime().UnixNano()
+		c.order.MoveToFront(elem)
+		if len(data) > 0 {
+			c.setEntryDataLocked(entry, data)
+		}
+		return Result{Path: entry.path, MTimeNS: entry.mtimeNS, Data: entry.data}, true
+	}
+	return Result{Path: path, MTimeNS: info.ModTime().UnixNano(), Data: data}, true
 }
 
 func (c *Cache) remember(key string, result Result) {
@@ -502,12 +651,19 @@ func (c *Cache) rememberLockedItem(itemID, key string, result Result) []string {
 		}
 		entry.path = result.Path
 		entry.mtimeNS = result.MTimeNS
+		if len(result.Data) > 0 {
+			c.setEntryDataLocked(entry, result.Data)
+		}
 		c.order.MoveToFront(elem)
 		return nil
 	}
-	elem := c.order.PushFront(&cacheEntry{key: key, itemID: itemID, path: result.Path, mtimeNS: result.MTimeNS})
+	entry := &cacheEntry{key: key, itemID: itemID, path: result.Path, mtimeNS: result.MTimeNS}
+	elem := c.order.PushFront(entry)
 	c.entries[key] = elem
 	c.trackItemKeyLocked(itemID, key)
+	if len(result.Data) > 0 {
+		c.setEntryDataLocked(entry, result.Data)
+	}
 	var evicted []string
 	for c.order.Len() > c.capacity {
 		oldest := c.order.Back()
@@ -518,6 +674,42 @@ func (c *Cache) rememberLockedItem(itemID, key string, result Result) []string {
 		c.removeLocked(oldest)
 	}
 	return evicted
+}
+
+func (c *Cache) setEntryDataLocked(entry *cacheEntry, data []byte) {
+	if c.maxMemBytes <= 0 || len(data) == 0 || len(data) > maxMemEntryBytes || int64(len(data)) > c.maxMemBytes {
+		return
+	}
+	if entry.memElem != nil {
+		c.memBytes -= int64(len(entry.data))
+		entry.data = data
+		c.memBytes += int64(len(data))
+		c.memOrder.MoveToFront(entry.memElem)
+	} else {
+		entry.data = data
+		entry.memElem = c.memOrder.PushFront(entry)
+		c.memBytes += int64(len(data))
+	}
+	c.trimMemoryLocked()
+}
+
+func (c *Cache) trimMemoryLocked() {
+	for c.memBytes > c.maxMemBytes && c.memOrder.Len() > 0 {
+		oldest := c.memOrder.Back()
+		oldEntry := oldest.Value.(*cacheEntry)
+		c.detachEntryDataLocked(oldEntry)
+	}
+}
+
+func (c *Cache) detachEntryDataLocked(entry *cacheEntry) {
+	if entry.memElem != nil {
+		c.memOrder.Remove(entry.memElem)
+		entry.memElem = nil
+	}
+	if len(entry.data) > 0 {
+		c.memBytes -= int64(len(entry.data))
+		entry.data = nil
+	}
 }
 
 func (c *Cache) trackItemKeyLocked(itemID, key string) {
@@ -536,15 +728,21 @@ func (c *Cache) trackItemKeyLocked(itemID, key string) {
 }
 
 func (c *Cache) isOwnedCacheFile(path string) bool {
-	if path == "" || c.root == "" {
+	if path == "" || c.root == "" || !strings.HasSuffix(path, ".jpg") {
 		return false
 	}
-	return filepath.Clean(filepath.Dir(path)) == filepath.Clean(c.root) &&
-		strings.HasSuffix(path, ".jpg")
+	cleanRoot := filepath.Clean(c.root)
+	dir := filepath.Clean(filepath.Dir(path))
+	if dir == cleanRoot {
+		return true
+	}
+	parent := filepath.Clean(filepath.Dir(dir))
+	return parent == cleanRoot && shardDirName.MatchString(filepath.Base(dir))
 }
 
 func (c *Cache) removeLocked(elem *list.Element) {
 	entry := elem.Value.(*cacheEntry)
+	c.detachEntryDataLocked(entry)
 	delete(c.entries, entry.key)
 	if entry.itemID != "" {
 		if keys := c.itemKeys[entry.itemID]; keys != nil {

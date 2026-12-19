@@ -40,6 +40,7 @@
 | PUT | `/api/v1/library-settings/{id}` | 创建、更新、启停、多根目录、重启保持 | 非法 ID/根目录/嵌套 `1001`、扫描中 `1202` |
 | DELETE | `/api/v1/library-settings/{id}` | 删除覆盖库与基础库、清理索引/人物/扫描历史、重启后保持删除、磁盘文件不变 | 未认证 `1100`、只读 `1103`、库不存在 `1700`、扫描中 `1202` |
 | POST | `/api/v1/scan` | 全库、单库、`library_id` 别名、空库 | 只读 Key `1103`、库不存在 `1700`、非法 JSON `1003`、错误 Content-Type `1004`、超限 `1005` |
+| POST | `/api/v1/scan/paths` | 新增目录/文件更新/删除同步与内存索引即时可见 | 只读 Key `1103`、空 paths `1000`、相对路径 `1001`、越界/不存在路径 `1304`、库不存在 `1700` |
 | GET | `/api/v1/scan/{taskId}` | 运行中、成功、失败 | 任务不存在 `1300` |
 | POST | `/api/v1/scan`（根目录不可访问） | 任务失败 `1303`，已有条目不被删除 | 恢复后重扫正常 |
 | POST / GET | `/api/v1/plans` 与 `/api/v1/plans/{id}` | 临时库预览、保留源文件、查询已持久化计划 | 读写密钥 `1103`、未知计划 `1400` |
@@ -67,7 +68,6 @@
 | GET / POST | `/api/v1/recommendations/feedback` 与 `/rebuild` | 曝光累加、候选接受率与种子点击率重建、排序与回读 | 重建失败 `1900`、limit 越界 `1002` |
 | GET | `/api/v1/movies`（星级筛选） | `rating`/`min_rating`/`max_rating`、未评分排除、`sort=rating` | 非半星或越界 `1001` |
 | GET | `/api/v1/items/{id}/similar`（星级通道） | `user_id`、`rating_weight`/`feedback_weight`、候选星级筛选、曝光记录 | 权重越界 `1002`、用户不存在 `1001` |
-| GET | `/api/v1/items/{id}/trickplay` 与 `/api/v1/items/{id}/trickplay/{file}` | 真实视频生成 WebVTT 坐标和 JPEG 图集 | 缺少令牌 `1100`、条目或图集不存在 `1200` |
 | GET | `/api/v1/items/{id}/subtitles/{index}` 与 Jellyfin 字幕路由 | 真实内嵌文本转 WebVTT、PGS 原样提取为 SUP、外挂转换 | 非字幕轨道 `1610`、输出格式不匹配 |
 | GET | 原生和 Jellyfin HLS | 绝对音轨号映射、同会话双声道切换单声道 | 非音频轨道 `1001`、旧音轨的分片 404 |
 | GET / DELETE | `/api/v1/playback/cache` | 查看磁盘占用、清除过期缓存、清理后继续读取活动分片 | 只读令牌不能清理 `1103` |
@@ -77,7 +77,9 @@
 | GET | `/api/v1/people/{id}` | 详情 | 不存在 `1200` |
 | GET | `/api/v1/people/{id}/items` | 跨库作品集、合法 limit 1/200 | 人物不存在 `1200`、非法或越界 limit `1001` |
 | GET | `/api/v1/people/{id}/related` | 合作演员、相似人物、合法 limit 1/200 | 不存在 `1200`、非法或越界 limit `1001` |
-| GET | `/api/v1/people/{id}/images/{type}` | 已配置图片 200 | 无图片/人物不存在 404 |
+| GET | `/api/v1/people/{id}/images/{type}` | 原图与 `maxWidth`/`maxHeight` 降采样、`304` | 无图片/人物不存在 404、非法尺寸 `1001`/`1002` |
+| POST | `/api/v1/search/by-image` | JSON Base64 与 raw `image/*` 搜片、多库过滤、越界处理 | 坏图 `1001`、超限 `1002`/`1005`、错误类型 `1004` |
+| POST | `/api/v1/items/{id}/prewarm` | 空体与 JSON 参数预热、返回偏移与缩略图状态 | 不存在 `1600`、未知字段 `1003` |
 | GET | `/api/v1/genres`、`tags`、`studios`、`years` | 取值与计数 | 无索引 500 `1900` |
 | GET | `/api/v1/changes` | `after_revision` 精确增量、`since` 兼容 | 非法游标 `1001` |
 | GET | `/api/v1/incomplete` | 缺失字段清单 | 非法 limit `1001` |
@@ -104,7 +106,8 @@
 |---|---|---|---|
 | GET | `/health` | 存活、条目数、最后扫描时间 | 无 |
 | GET | `/api/v1/status` | 版本、运行时长、索引版本、类型分布 | 无索引时降级 |
-| GET | `/api/v1/events` | 实时 `scan.progress` / `scan.finished`、`Last-Event-ID` 重放、心跳 | 未认证 `1100` |
+| GET | `/api/v1/metrics` | 请求统计、P50/P95/P99 分位、Top 路由、缓存与内存指标 | 未认证 `1100` |
+| GET | `/api/v1/events` | 实时 `scan.progress` / `scan.finished` / `user_data.changed`、`Last-Event-ID` 重放、心跳 | 未认证 `1100` |
 | GET | `/api/v1/openapi.json` | OpenAPI 3.1，包含原生与 Jellyfin 兼容路径 | 未认证 `1100` |
 | GET | `/api/v1/api-docs` | 原生与 Jellyfin 分组路由清单 | 未认证 `1100` |
 

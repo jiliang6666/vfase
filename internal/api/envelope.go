@@ -185,3 +185,12 @@ func respondCode(w http.ResponseWriter, code int, detail interface{}) {
 func respondError(w http.ResponseWriter, code int) {
 	respondCode(w, code, nil)
 }
+
+// markDeprecated 为已过时接口或旧参数附加 RFC 9745 Deprecation 与
+// RFC 8288 successor-version Link 响应头，提醒客户端迁移到更高性能的替代接口。
+func markDeprecated(w http.ResponseWriter, successor string) {
+	w.Header().Set("Deprecation", "true")
+	if successor != "" {
+		w.Header().Add("Link", "<"+successor+">; rel=\"successor-version\"")
+	}
+}

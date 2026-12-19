@@ -329,9 +329,27 @@ func TestPlaybackSessionsAndCountIdempotence(t *testing.T) {
 	if err := store.PingSession(ctx, "missing"); err != ErrNotFound {
 		t.Fatalf("missing ping err = %v", err)
 	}
+	if uid, itemID, ok := (*Store)(nil).SessionTarget(ctx, "", "ps1"); ok || uid != "" || itemID != "" {
+		t.Fatalf("nil store SessionTarget = (%q, %q, %v)", uid, itemID, ok)
+	}
+	if _, _, ok := store.SessionTarget(ctx, "", ""); ok {
+		t.Fatal("empty playSessionID SessionTarget should return false")
+	}
+	if uid, itemID, ok := store.SessionTarget(ctx, "", "ps1"); !ok || uid != DefaultUserID || itemID != "item" {
+		t.Fatalf("wildcard SessionTarget = (%q, %q, %v)", uid, itemID, ok)
+	}
+	if uid, itemID, ok := store.SessionTarget(ctx, DefaultUserID, "ps1"); !ok || uid != DefaultUserID || itemID != "item" {
+		t.Fatalf("user-scoped SessionTarget = (%q, %q, %v)", uid, itemID, ok)
+	}
+	if _, _, ok := store.SessionTarget(ctx, "other-user", "ps1"); ok {
+		t.Fatal("wrong-user SessionTarget should return false")
+	}
 	position = 70
 	if err := store.StopSession(ctx, "ps1", &position); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, ok := store.SessionTarget(ctx, "", "ps1"); ok {
+		t.Fatal("stopped SessionTarget should return false")
 	}
 	if err := store.StopSession(ctx, "missing", nil); err != nil {
 		t.Fatalf("stop missing should be idempotent: %v", err)

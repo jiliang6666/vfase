@@ -90,21 +90,25 @@ func (ix *Index) ScoreProfileAffinity(seeds []RecommendSeed, options ProfileAffi
 		return map[string]AffinityScore{}
 	}
 
-	matches := ix.seedMatchCounts(profile, seedOrdinals, ordinals)
+	matches := ix.seedMatchCounts(seedOrdinals)
 	candidates := make([]similarityCandidate, 0, len(ordinals))
 	seenActors := make(map[string]struct{})
 	for _, ordinal := range ordinals {
 		item := ix.items[ordinal]
+		seedMatches := 0
+		if ordinal < len(matches) {
+			seedMatches = int(matches[ordinal])
+		}
 		candidate := similarityCandidate{
 			ordinal:     ordinal,
-			seedMatches: matches[ordinal],
+			seedMatches: seedMatches,
 			values: [similarityChannelCount]float64{
 				similarityVisual:       -2,
 				similarityRhythm:       -2,
 				similarityAudio:        -2,
-				similarityTag:          profileKeyCosine(normalizedKeys(item.Tags), profile.tags, ix.tagIDF, ix.tagNorm2[ordinal], profile.tagNorm),
-				similarityGenre:        profileKeyCosine(normalizedKeys(item.Genres), profile.genres, ix.genreIDF, ix.genreNorm2[ordinal], profile.genreNorm),
-				similarityCast:         ix.profileCastSimilarity(item, profile.actors, seenActors),
+				similarityTag:          profileKeyCosine(ix.tagsOfOrdinal(ordinal), profile.tags, ix.tagIDF, ix.tagNorm2[ordinal], profile.tagNorm),
+				similarityGenre:        profileKeyCosine(ix.genresOfOrdinal(ordinal), profile.genres, ix.genreIDF, ix.genreNorm2[ordinal], profile.genreNorm),
+				similarityCast:         ix.profileCastSimilarityOrdinal(ordinal, item, profile.actors, seenActors),
 				similaritySeriesStudio: profileSeriesStudio(item, profile.series, profile.studios),
 			},
 		}

@@ -49,6 +49,7 @@ func (s *Server) handleJellyfinUpdateItem(w http.ResponseWriter, r *http.Request
 			return
 		}
 		s.applyItemMutation(index.Mutation{Person: &person})
+		s.thumbnails.EvictItem(personThumbnailCacheKey(person.ID))
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

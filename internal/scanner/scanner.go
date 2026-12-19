@@ -211,7 +211,7 @@ func (s *Scanner) emittedSidecarTargets(item model.Item, meta *sidecar.Metadata)
 }
 
 func (s *Scanner) needsEmittedSidecars(c candidate, cachedState string) bool {
-	if len(c.docs) == 0 {
+	if len(s.emit) == 0 || len(c.docs) == 0 {
 		return false
 	}
 	item := model.Item{Path: c.video.path, Folder: c.folder}
@@ -224,16 +224,32 @@ func (s *Scanner) needsEmittedSidecars(c candidate, cachedState string) bool {
 			return false
 		}
 	}
-	primaryFormat := sidecar.DetectFormat(s.sidecarWritePath(item))
+	primaryFormat := sidecar.DetectFormat(s.selectSidecarWritePathFromDocs(item, c.docs))
 	var cached map[string]sidecarFileState
-	if cachedState != "" {
-		_ = json.Unmarshal([]byte(cachedState), &cached)
-	}
+	parsedCache := false
+	normFolder := normalizePath(c.folder)
 	for _, format := range s.emit {
 		if format == primaryFormat {
 			continue
 		}
+		if !parsedCache {
+			parsedCache = true
+			if cachedState != "" {
+				_ = json.Unmarshal([]byte(cachedState), &cached)
+			}
+		}
 		path := s.sidecarPathForFormat(item, format)
+		normPath := normalizePath(path)
+		if c.tv.containerType == "" && normalizePath(filepath.Dir(normPath)) == normFolder {
+			doc, ok := findDocEntry(c.docs, normPath)
+			if !ok {
+				return true
+			}
+			previous, hasCached := cached[format]
+			if !hasCached || previous.Size != doc.size || previous.MtimeNS != doc.mtime {
+				return true
+			}
+		}
 		file, err := os.Open(path)
 		if err != nil {
 			return true
@@ -261,6 +277,15 @@ func (s *Scanner) needsEmittedSidecars(c candidate, cachedState string) bool {
 		}
 	}
 	return false
+}
+
+func findDocEntry(docs []dirEntry, normPath string) (dirEntry, bool) {
+	for _, doc := range docs {
+		if normalizePath(doc.path) == normPath {
+			return doc, true
+		}
+	}
+	return dirEntry{}, false
 }
 
 func (s *Scanner) emittedSidecarState(item model.Item) string {
@@ -726,27 +751,72 @@ func (s *Scanner) sidecarPath(item model.Item) string {
 		}
 		return s.sidecarPathForFormat(item, s.primary)
 	}
-	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
 	entries, _ := os.ReadDir(item.Folder)
-	for _, format := range []string{s.primary, "nfo", "json"} {
-		fallback := ""
+	return pickMovieSidecar(s.primary, item, func(yield func(name string) bool) {
 		for _, entry := range entries {
-			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), "."+format) {
+			if entry.IsDir() {
 				continue
 			}
-			base := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+			if !yield(entry.Name()) {
+				return
+			}
+		}
+	})
+}
+
+func (s *Scanner) selectSidecarWritePathFromDocs(item model.Item, docs []dirEntry) string {
+	path := normalizePath(item.NFOPath)
+	extension := strings.ToLower(filepath.Ext(path))
+	if path != "" && (extension == ".nfo" || extension == ".json") && pathWithin(item.Folder, path) {
+		if normalizePath(filepath.Dir(path)) == normalizePath(item.Folder) {
+			if _, ok := findDocEntry(docs, path); ok {
+				return path
+			}
+		} else if _, err := os.Stat(path); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return path
+		}
+	}
+	if tvSidecarStem(item) != "" {
+		return s.sidecarPath(item)
+	}
+	return pickMovieSidecar(s.primary, item, func(yield func(name string) bool) {
+		for _, doc := range docs {
+			if !yield(filepath.Base(doc.path)) {
+				return
+			}
+		}
+	})
+}
+
+func pickMovieSidecar(primary string, item model.Item, iterate func(yield func(name string) bool)) string {
+	stem := strings.TrimSuffix(filepath.Base(item.Path), filepath.Ext(item.Path))
+	for _, format := range []string{primary, sidecar.SourceNFO, sidecar.SourceJSON} {
+		ext := "." + format
+		fallback := ""
+		matched := ""
+		iterate(func(name string) bool {
+			fileExt := filepath.Ext(name)
+			if !strings.EqualFold(fileExt, ext) {
+				return true
+			}
+			base := strings.TrimSuffix(name, fileExt)
 			if strings.EqualFold(base, stem) {
-				return filepath.Join(item.Folder, entry.Name())
+				matched = filepath.Join(item.Folder, name)
+				return false
 			}
 			if fallback == "" && strings.EqualFold(base, "movie") {
-				fallback = filepath.Join(item.Folder, entry.Name())
+				fallback = filepath.Join(item.Folder, name)
 			}
+			return true
+		})
+		if matched != "" {
+			return matched
 		}
 		if fallback != "" {
 			return fallback
 		}
 	}
-	if s.primary == sidecar.SourceJSON {
+	if primary == sidecar.SourceJSON {
 		return filepath.Join(item.Folder, "movie.json")
 	}
 	return filepath.Join(item.Folder, "movie.nfo")
@@ -801,20 +871,12 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	if err != nil {
 		return Result{}, err
 	}
-	movedItems := make(map[string]string)
-	for id, item := range state {
-		if item.Path == "" || itemID(item.Path) == id {
-			continue
-		}
-		if previous := movedItems[item.Path]; previous == "" || id < previous {
-			movedItems[item.Path] = id
-		}
-	}
+	movedItems := movedItemsByPath(state)
 
 	var candidates []candidate
 	incompleteDirs := make(map[string]struct{})
 	var warnings []Warning
-	const discoverPercent, ingestPercent = 20, 90
+	const discoverPercent = 20
 	for rootIndex, root := range lib.Roots {
 		root = normalizePath(root)
 		var reportRoot func(int)
@@ -827,30 +889,77 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 		if err != nil {
 			return Result{}, fmt.Errorf("walk %s: %w", root, err)
 		}
-		tvEpisodes, tvContainers := discoverTV(root, result, lib, s.primary, state)
-		candidates = append(candidates, tvContainers...)
-		for folder, videos := range result.media {
-			for _, video := range videos {
-				candidates = append(candidates, candidate{
-					root:        root,
-					folder:      folder,
-					video:       video,
-					identity:    movedItems[normalizePath(video.path)],
-					tv:          tvEpisodes[video.path],
-					docs:        result.documents[folder],
-					images:      result.images[folder],
-					extrafanart: result.images[filepath.Join(folder, "extrafanart")],
-					subtitles:   result.subtitles[folder],
-					incomplete:  result.hasIncompleteWithin(folder),
-				})
-			}
-		}
+		appendRootCandidates(&candidates, root, result, lib, s.primary, state, movedItems)
 		for _, path := range result.incompletePaths() {
 			incompleteDirs[path] = struct{}{}
 			warnings = append(warnings, Warning{Path: path, Reason: "子目录不可读，已保留该范围内的既有条目"})
 		}
 		progress("discover", 0, 0, discoverPercent*(rootIndex+1)/len(lib.Roots))
 	}
+	res, _, err := s.ingestCandidates(ctx, lib, started, state, candidates, incompleteDirs, warnings, progress, nil, nil)
+	return res, err
+}
+
+func movedItemsByPath(state map[string]catalog.ItemState) map[string]string {
+	movedItems := make(map[string]string)
+	for id, item := range state {
+		if item.Path == "" || itemID(item.Path) == id {
+			continue
+		}
+		if previous := movedItems[item.Path]; previous == "" || id < previous {
+			movedItems[item.Path] = id
+		}
+	}
+	return movedItems
+}
+
+func appendRootCandidates(
+	dst *[]candidate,
+	root string,
+	result *walkResult,
+	lib Library,
+	primary string,
+	state map[string]catalog.ItemState,
+	movedItems map[string]string,
+) {
+	tvEpisodes, tvContainers := discoverTV(root, result, lib, primary, state)
+	*dst = append(*dst, tvContainers...)
+	for folder, videos := range result.media {
+		incomplete := result.hasIncompleteWithin(folder)
+		docs := result.documents[folder]
+		images := result.images[folder]
+		extrafanart := result.images[filepath.Join(folder, "extrafanart")]
+		subtitles := result.subtitles[folder]
+		for _, video := range videos {
+			*dst = append(*dst, candidate{
+				root:        root,
+				folder:      folder,
+				video:       video,
+				identity:    movedItems[normalizePath(video.path)],
+				tv:          tvEpisodes[video.path],
+				docs:        docs,
+				images:      images,
+				extrafanart: extrafanart,
+				subtitles:   subtitles,
+				incomplete:  incomplete,
+			})
+		}
+	}
+}
+
+func (s *Scanner) ingestCandidates(
+	ctx context.Context,
+	lib Library,
+	started time.Time,
+	state map[string]catalog.ItemState,
+	candidates []candidate,
+	incompleteDirs map[string]struct{},
+	warnings []Warning,
+	progress func(phase string, processed, total, percent int),
+	filterCandidate func(candidate) bool,
+	allowDelete func(id string, existing catalog.ItemState) bool,
+) (Result, []model.Item, error) {
+	const discoverPercent, ingestPercent = 20, 90
 	// 固定顺序让增量结果可复现，也便于测试。
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].video.path == candidates[j].video.path {
@@ -859,9 +968,20 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 		return candidates[i].video.path < candidates[j].video.path
 	})
 	candidates = groupMediaVersions(candidates, state)
+	if filterCandidate != nil {
+		filtered := candidates[:0]
+		for _, c := range candidates {
+			if filterCandidate(c) {
+				filtered = append(filtered, c)
+			}
+		}
+		candidates = filtered
+	}
 
 	total := len(candidates)
-	progress("ingest", 0, total, discoverPercent)
+	if progress != nil {
+		progress("ingest", 0, total, discoverPercent)
+	}
 
 	seen := make(map[string]struct{}, total)
 	for _, c := range candidates {
@@ -879,6 +999,9 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	jobs := make(chan candidate)
 	var wg sync.WaitGroup
 	processedCandidate := func() {
+		if progress == nil || total == 0 {
+			return
+		}
 		processed := int(done.Add(1))
 		progress("ingest", processed, total, discoverPercent+(ingestPercent-discoverPercent)*processed/total)
 	}
@@ -926,13 +1049,13 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 		case <-ctx.Done():
 			close(jobs)
 			wg.Wait()
-			return Result{}, ctx.Err()
+			return Result{}, nil, ctx.Err()
 		}
 	}
 	close(jobs)
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
 
 	var (
@@ -964,60 +1087,68 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 		targets, err := s.emittedSidecarTargets(outcome.item, outcome.meta)
 		if err != nil {
 			cleanupSidecarStagings(emitStagings)
-			return Result{}, fmt.Errorf("prepare emitted sidecars: %w", err)
+			return Result{}, nil, fmt.Errorf("prepare emitted sidecars: %w", err)
 		}
 		staging, err := prepareSidecarTargets(outcome.item.Folder, targets)
 		if err != nil {
 			cleanupSidecarStagings(emitStagings)
-			return Result{}, fmt.Errorf("write emitted sidecars: %w", err)
+			return Result{}, nil, fmt.Errorf("write emitted sidecars: %w", err)
 		}
 		emitStagings = append(emitStagings, staging)
 	}
 
 	var stale []string
 	for id, existing := range state {
-		if _, ok := seen[id]; !ok {
-			if pathInAny(existing.Path, incompleteDirs) || tvContainerMayBeIncomplete(existing, incompleteDirs) {
-				continue
-			}
-			stale = append(stale, id)
+		if _, ok := seen[id]; ok {
+			continue
 		}
+		if allowDelete != nil && !allowDelete(id, existing) {
+			continue
+		}
+		if pathInAny(existing.Path, incompleteDirs) || tvContainerMayBeIncomplete(existing, incompleteDirs) {
+			continue
+		}
+		stale = append(stale, id)
 	}
 	stats.Removed = len(stale)
 	sort.Strings(stale)
 
 	if err := ctx.Err(); err != nil {
 		cleanupSidecarStagings(emitStagings)
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	const scanUpsertBatch = 100
-	progress("index", total, total, ingestPercent)
+	if progress != nil {
+		progress("index", total, total, ingestPercent)
+	}
 	if err := s.store.UpdateDateCreated(ctx, dateCreatedUpdates); err != nil {
 		cleanupSidecarStagings(emitStagings)
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	sort.Slice(changed, func(i, j int) bool { return changed[i].ID < changed[j].ID })
 	for start := 0; start < len(changed); start += scanUpsertBatch {
 		if err := ctx.Err(); err != nil {
 			cleanupSidecarStagings(emitStagings)
-			return Result{}, err
+			return Result{}, nil, err
 		}
 		end := min(start+scanUpsertBatch, len(changed))
 		if err := s.store.UpsertItems(ctx, changed[start:end]); err != nil {
 			cleanupSidecarStagings(emitStagings)
-			return Result{}, err
+			return Result{}, nil, err
 		}
-		progress("index", total, total, ingestPercent+(98-ingestPercent)*end/len(changed))
+		if progress != nil {
+			progress("index", total, total, ingestPercent+(98-ingestPercent)*end/len(changed))
+		}
 	}
 	if err := s.store.DeleteItems(ctx, stale); err != nil {
 		cleanupSidecarStagings(emitStagings)
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	for _, staging := range emitStagings {
 		if err := staging.commit(); err != nil {
 			rollbackErr := rollbackSidecarStagings(emitStagings)
 			cleanupSidecarStagings(emitStagings)
-			return Result{}, errors.Join(fmt.Errorf("commit emitted sidecars: %w", err), rollbackErr)
+			return Result{}, nil, errors.Join(fmt.Errorf("commit emitted sidecars: %w", err), rollbackErr)
 		}
 	}
 	cleanupSidecarStagings(emitStagings)
@@ -1036,14 +1167,16 @@ func (s *Scanner) ScanLibrary(ctx context.Context, lib Library, onProgress func(
 	if err := s.store.RecordScanRun(ctx, lib.ID, started, time.Now(), stats); err != nil {
 		s.log.Warn("record scan run failed", "library", lib.ID, "error", err)
 	}
-	progress("done", total, total, 99)
+	if progress != nil {
+		progress("done", total, total, 99)
+	}
 	return Result{
 		Stats:      stats,
 		Warnings:   warnings,
 		Items:      total,
 		ChangedIDs: changedIDs,
 		RemovedIDs: stale,
-	}, nil
+	}, changed, nil
 }
 
 // build 解析一个候选条目。指纹未变化时调用方已经跳过，因此这里只处理变更。
@@ -1417,9 +1550,9 @@ func (s *Scanner) fingerprint(c candidate, nfoPath string) string {
 	}
 	docs := c.docs
 	if len(docs) > 0 {
-		selected := normalizePath(s.sidecarWritePath(model.Item{
+		selected := normalizePath(s.selectSidecarWritePathFromDocs(model.Item{
 			Path: c.video.path, Folder: c.folder, NFOPath: nfoPath,
-		}))
+		}, docs))
 		docs = nil
 		for _, doc := range c.docs {
 			if normalizePath(doc.path) == selected {

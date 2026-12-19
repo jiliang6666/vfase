@@ -141,5 +141,6 @@ func (s *Server) handleNativeItemUserDataUpdate(w http.ResponseWriter, r *http.R
 		respondError(w, CodeInternal)
 		return
 	}
+	s.publishUserDataChanged(userID, id, value)
 	respondOK(w, value)
 }

@@ -83,47 +83,29 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.checkReadETag(w, r, ix, userID != "", userID) {
+		return
+	}
 
 	termLower := strings.ToLower(term)
 
-	// 1. 检索条目并顺带统计所选范围内每个人物的出演影片数。
+	// 1. 借助 n-gram 倒排索引缩小候选集，再做精确相关性打分。
 	type rankedItem struct {
 		item model.Item
 		rank int
 	}
 	matchedItems := make([]rankedItem, 0)
-	personMovieCounts := make(map[string]int)
-	personInScope := make(map[string]struct{})
-	scopedPeople := len(libraries) > 0 || itemType != "" || len(personTypes) > 0
-
-	ix.ForEachMatch(index.Query{
-		LibraryIDs: libraries,
-		Type:       itemType,
-	}, func(item *model.Item) bool {
-		seenPeople := make(map[string]struct{}, len(item.People))
-		for _, credit := range item.People {
-			if credit.PersonID == "" {
-				continue
-			}
-			if len(personTypes) > 0 && !nativeContainsFold(personTypes, credit.Type) {
-				continue
-			}
-			if _, dup := seenPeople[credit.PersonID]; dup {
-				continue
-			}
-			seenPeople[credit.PersonID] = struct{}{}
-			personInScope[credit.PersonID] = struct{}{}
-			if item.Type == model.TypeMovie {
-				personMovieCounts[credit.PersonID]++
-			}
-		}
-		if itemLimit > 0 {
+	if itemLimit > 0 {
+		ix.ForEachSearchCandidate(index.Query{
+			LibraryIDs: libraries,
+			Type:       itemType,
+		}, termLower, func(item *model.Item) bool {
 			if rank, ok := rankItemSearchMatch(item, termLower); ok {
 				matchedItems = append(matchedItems, rankedItem{item: *item, rank: rank})
 			}
-		}
-		return true
-	})
+			return true
+		})
+	}
 
 	sort.SliceStable(matchedItems, func(i, j int) bool {
 		if matchedItems[i].rank != matchedItems[j].rank {
@@ -155,7 +137,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		itemsOut = append(itemsOut, view)
 	}
 
-	// 2. 检索人物。
+	// 2. 检索人物：先用人物 n-gram 候选过滤，再按位图统计命中人物在范围内的影片数。
 	type rankedPerson struct {
 		person     model.Person
 		rank       int
@@ -163,19 +145,21 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	matchedPeople := make([]rankedPerson, 0)
 	if personLimit > 0 {
-		ix.ForEachPerson(func(person *model.Person) bool {
-			if scopedPeople {
-				if _, ok := personInScope[person.ID]; !ok {
-					return true
-				}
+		scopeCounter := ix.NewPersonScopeCounter(libraries, itemType, personTypes)
+		ix.ForEachPersonSearchCandidate(termLower, func(person *model.Person) bool {
+			rank, ok := rankPersonSearchMatch(person, termLower)
+			if !ok {
+				return true
 			}
-			if rank, ok := rankPersonSearchMatch(person, termLower); ok {
-				matchedPeople = append(matchedPeople, rankedPerson{
-					person:     *person,
-					rank:       rank,
-					movieCount: personMovieCounts[person.ID],
-				})
+			inScope, movieCount := scopeCounter.Stats(person.ID)
+			if !inScope {
+				return true
 			}
+			matchedPeople = append(matchedPeople, rankedPerson{
+				person:     *person,
+				rank:       rank,
+				movieCount: movieCount,
+			})
 			return true
 		})
 	}

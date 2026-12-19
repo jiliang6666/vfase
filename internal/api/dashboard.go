@@ -76,6 +76,7 @@ type overviewData struct {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	markDeprecated(w, "/api/v1/home")
 	ix := s.currentIndex()
 	if ix == nil {
 		respondError(w, CodeInternal)
@@ -272,6 +273,7 @@ type movieUpdateRequest struct {
 }
 
 func (s *Server) handleMovieUpdate(w http.ResponseWriter, r *http.Request) {
+	markDeprecated(w, "/api/v1/items/{id}/user-data")
 	ix := s.currentIndex()
 	if ix == nil {
 		respondError(w, CodeInternal)
@@ -367,6 +369,7 @@ func (s *Server) handleMovieUpdate(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeInternal)
 		return
 	}
+	s.publishUserDataChanged(userID, item.ID, value)
 	respondOK(w, movieRecord(item, value))
 }
 
@@ -384,6 +387,7 @@ func (s *Server) dashboardUserExists(r *http.Request, userID string) bool {
 }
 
 func (s *Server) handleMovies(w http.ResponseWriter, r *http.Request) {
+	markDeprecated(w, "/api/v1/items?type=Movie")
 	ix := s.currentIndex()
 	if ix == nil {
 		respondError(w, CodeInternal)

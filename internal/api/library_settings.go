@@ -307,6 +307,7 @@ func (s *Server) updateLibrarySettings(library config.Library) ([]config.Library
 		delete(s.tasks.libraryProgress, library.ID)
 	}
 	s.librarySettings.Store(&librarySettings{overrides: overrides, deleted: deleted, effective: merged})
+	s.librarySettingsRev.Add(1)
 	return merged, CodeOK, ""
 }
 
@@ -348,6 +349,7 @@ func (s *Server) deleteLibrarySettings(ctx context.Context, id string) ([]config
 	}
 	effective := mergeLibraries(s.cfg.Libraries, overrides, deleted)
 	s.librarySettings.Store(&librarySettings{overrides: overrides, deleted: deleted, effective: effective})
+	s.librarySettingsRev.Add(1)
 	delete(s.tasks.libraryProgress, id)
 
 	if s.analysis != nil && len(itemIDs) > 0 {

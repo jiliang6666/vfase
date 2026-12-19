@@ -76,7 +76,7 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 	search := strings.ToLower(strings.TrimSpace(query.Get("SearchTerm")))
 	includePeople := len(includeTypes) == 0 || containsFold(includeTypes, "Person")
 	includeItems := len(includeTypes) == 0 || !onlyPeople(includeTypes)
-	itemCandidates := make([]model.Item, 0)
+	itemCandidates := make([]*model.Item, 0)
 	if includeItems {
 		itemQuery := index.Query{Genres: genres, Tags: tags, Studios: studioNames}
 		yearsUseIndex := len(years) > 0
@@ -95,7 +95,7 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		if types := jellyfinItemQueryTypes(includeTypes); len(types) > 0 {
 			itemQuery.Types = types
 		}
-		matchesIndexFilters := func(item model.Item) bool {
+		matchesIndexFilters := func(item *model.Item) bool {
 			if parent != "" && item.LibraryID != parent {
 				return false
 			}
@@ -130,7 +130,7 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 			}
 			return true
 		}
-		collectItem := func(item model.Item) {
+		collectItem := func(item *model.Item) {
 			if !matchesIndexFilters(item) {
 				return
 			}
@@ -140,33 +140,38 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 			if hasOverviewSet && (strings.TrimSpace(item.Overview) != "") != hasOverview {
 				return
 			}
-			if hasSubtitlesSet && hasLocalSubtitle(item) != hasSubtitles {
+			if hasSubtitlesSet && hasLocalSubtitle(*item) != hasSubtitles {
 				return
 			}
-			if !matchesPeople(item, personIDs, personName, personTypes) {
+			if !matchesPeople(*item, personIDs, personName, personTypes) {
 				return
 			}
-			if search != "" && !matchesSearch(item, search) {
+			if search != "" && !matchesSearch(*item, search) {
 				return
 			}
 			itemCandidates = append(itemCandidates, item)
 		}
 		if len(idsSet) > 0 {
 			for id := range idsSet {
-				if item, ok := ix.Item(id); ok {
+				if item, ok := ix.ItemPtr(id); ok {
 					collectItem(item)
 				}
 			}
+		} else if search != "" {
+			ix.ForEachSearchCandidate(itemQuery, search, func(item *model.Item) bool {
+				collectItem(item)
+				return true
+			})
 		} else {
 			ix.ForEachMatch(itemQuery, func(item *model.Item) bool {
-				collectItem(*item)
+				collectItem(item)
 				return true
 			})
 		}
 	}
-	personCandidates := make([]model.Person, 0)
+	personCandidates := make([]*model.Person, 0)
 	if tvParent.ID == "" && includePeople && (len(includeTypes) == 0 || containsFold(includeTypes, "Person")) {
-		collectPerson := func(person model.Person) {
+		collectPerson := func(person *model.Person) {
 			if search != "" && !strings.Contains(strings.ToLower(person.Name+" "+person.OriginalName), search) {
 				return
 			}
@@ -181,12 +186,18 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 		if len(idsSet) > 0 {
 			for id := range idsSet {
 				if person, ok := ix.Person(id); ok {
-					collectPerson(person)
+					p := person
+					collectPerson(&p)
 				}
 			}
+		} else if search != "" {
+			ix.ForEachPersonSearchCandidate(search, func(person *model.Person) bool {
+				collectPerson(person)
+				return true
+			})
 		} else {
 			ix.ForEachPerson(func(person *model.Person) bool {
-				collectPerson(*person)
+				collectPerson(person)
 				return true
 			})
 		}
@@ -280,6 +291,7 @@ func (s *Server) handleJellyfinItems(w http.ResponseWriter, r *http.Request) {
 type jellyfinListEntry struct {
 	id                string
 	sortName          string
+	sortKey           string
 	dateCreated       string
 	premiereDate      string
 	productionYear    int
@@ -290,7 +302,7 @@ type jellyfinListEntry struct {
 	personIndex       int
 }
 
-func jellyfinListEntryFromItem(index int, item model.Item) jellyfinListEntry {
+func jellyfinListEntryFromItem(index int, item *model.Item) jellyfinListEntry {
 	entry := jellyfinListEntry{
 		id: item.ID, sortName: item.SortName,
 		dateCreated: jellyfinTimestamp(item.DateCreated), premiereDate: item.PremiereDate,
@@ -310,7 +322,7 @@ func jellyfinListEntryFromItem(index int, item model.Item) jellyfinListEntry {
 	return entry
 }
 
-func jellyfinListEntryFromPerson(index int, person model.Person) jellyfinListEntry {
+func jellyfinListEntryFromPerson(index int, person *model.Person) jellyfinListEntry {
 	return jellyfinListEntry{
 		id: person.ID, sortName: person.Name,
 		dateCreated: dateString(person.UpdatedAt),
@@ -318,14 +330,14 @@ func jellyfinListEntryFromPerson(index int, person model.Person) jellyfinListEnt
 	}
 }
 
-func (s *Server) jellyfinListItem(entry jellyfinListEntry, items []model.Item,
-	people []model.Person, canTranscode bool,
+func (s *Server) jellyfinListItem(entry jellyfinListEntry, items []*model.Item,
+	people []*model.Person, canTranscode bool,
 ) jellyfinItem {
 	if entry.itemIndex >= 0 && entry.itemIndex < len(items) {
-		return s.jellyfinItemWithCapability(items[entry.itemIndex], "", nil, canTranscode)
+		return s.jellyfinItemWithCapability(*items[entry.itemIndex], "", nil, canTranscode)
 	}
 	if entry.personIndex >= 0 && entry.personIndex < len(people) {
-		return s.jellyfinPersonItem(people[entry.personIndex], "", nil)
+		return s.jellyfinPersonItem(*people[entry.personIndex], "", nil)
 	}
 	return jellyfinItem{}
 }
@@ -341,24 +353,34 @@ func sortJellyfinListEntries(entries []jellyfinListEntry, sortBy, order string, 
 		sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
 		return
 	}
-	value := func(entry jellyfinListEntry) string {
-		switch strings.ToLower(primary) {
-		case "datecreated":
-			return entry.dateCreated
-		case "dateplayed":
-			return userData[entry.id].LastPlayedDate
-		case "premieredate":
-			return entry.premiereDate
-		case "productionyear":
-			return fmt.Sprintf("%08d", entry.productionYear)
-		case "runtime":
-			return fmt.Sprintf("%020d", entry.runtimeTicks)
-		default:
-			return strings.ToLower(entry.sortName)
+	switch strings.ToLower(primary) {
+	case "datecreated":
+		for i := range entries {
+			entries[i].sortKey = entries[i].dateCreated
+		}
+	case "dateplayed":
+		for i := range entries {
+			entries[i].sortKey = userData[entries[i].id].LastPlayedDate
+		}
+	case "premieredate":
+		for i := range entries {
+			entries[i].sortKey = entries[i].premiereDate
+		}
+	case "productionyear":
+		for i := range entries {
+			entries[i].sortKey = fmt.Sprintf("%08d", entries[i].productionYear)
+		}
+	case "runtime":
+		for i := range entries {
+			entries[i].sortKey = fmt.Sprintf("%020d", entries[i].runtimeTicks)
+		}
+	default:
+		for i := range entries {
+			entries[i].sortKey = strings.ToLower(entries[i].sortName)
 		}
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		left, right := value(entries[i]), value(entries[j])
+		left, right := entries[i].sortKey, entries[j].sortKey
 		if left == right {
 			if entries[i].sortName != entries[j].sortName {
 				return entries[i].sortName < entries[j].sortName

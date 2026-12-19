@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,9 +21,10 @@ import (
 )
 
 const (
-	writeCacheSize  = -65536
-	readCacheSize   = -8192
-	maxReadConnsCap = 8
+	writeCacheSize              = -65536
+	readCacheSize               = -8192
+	maxReadConnsCap             = 8
+	fullRelationAttachThreshold = 400
 )
 
 var writePragmas = fmt.Sprintf("_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"+
@@ -37,6 +39,45 @@ var memoryStoreCounter atomic.Uint64
 type Store struct {
 	db     *sql.DB
 	readDB *sql.DB
+
+	syncMu         sync.Mutex
+	inFlightWrites int
+	writeSeq       uint64
+}
+
+// WriteSync 返回当前已提交写入序号以及此刻是否没有在途写事务。
+// 只有在读写前后两次调用均 clean 且序号相同时，调用方才可断言未发生并发写入提交。
+func (s *Store) WriteSync() (uint64, bool) {
+	s.syncMu.Lock()
+	seq := s.writeSeq
+	clean := s.inFlightWrites == 0
+	s.syncMu.Unlock()
+	return seq, clean
+}
+
+func (s *Store) beginWriteSync() func(committed bool) {
+	s.syncMu.Lock()
+	s.inFlightWrites++
+	s.syncMu.Unlock()
+	done := false
+	return func(committed bool) {
+		if done {
+			return
+		}
+		done = true
+		s.syncMu.Lock()
+		if committed {
+			s.writeSeq++
+		}
+		s.inFlightWrites--
+		s.syncMu.Unlock()
+	}
+}
+
+func (s *Store) bumpWriteSeq() {
+	s.syncMu.Lock()
+	s.writeSeq++
+	s.syncMu.Unlock()
 }
 
 // Open 打开（必要时创建）catalog.db。
@@ -169,6 +210,7 @@ WHERE id = 1`); err != nil {
 		time.Now().Unix()); err != nil {
 		return fmt.Errorf("record migration: %w", err)
 	}
+	s.bumpWriteSeq()
 	return nil
 }
 
@@ -285,6 +327,10 @@ func (s *Store) UpdateDateCreated(ctx context.Context, values map[string]string)
 	if len(values) == 0 {
 		return nil
 	}
+	endSync := s.beginWriteSync()
+	committed := false
+	defer func() { endSync(committed) }()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin date created update: %w", err)
@@ -300,7 +346,11 @@ func (s *Store) UpdateDateCreated(ctx context.Context, values map[string]string)
 			return fmt.Errorf("update date created for %s: %w", id, err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 var itemChildTables = []string{
@@ -412,6 +462,10 @@ func (s *Store) UpsertItems(ctx context.Context, items []model.Item) error {
 	if len(items) == 0 {
 		return nil
 	}
+	endSync := s.beginWriteSync()
+	committed := false
+	defer func() { endSync(committed) }()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin upsert: %w", err)
@@ -436,7 +490,11 @@ func (s *Store) UpsertItems(ctx context.Context, items []model.Item) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // NextChangeRevisions reserves a contiguous block of item revisions.
@@ -557,6 +615,10 @@ func (s *Store) DeleteItems(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	endSync := s.beginWriteSync()
+	committed := false
+	defer func() { endSync(committed) }()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin delete: %w", err)
@@ -565,7 +627,11 @@ func (s *Store) DeleteItems(ctx context.Context, ids []string) error {
 	if err := deleteItemsTx(ctx, tx, ids); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // UpsertPerson updates a normalized person without touching item relations.
@@ -578,6 +644,10 @@ func (s *Store) UpsertPerson(ctx context.Context, person model.Person) error {
 	if err != nil {
 		return fmt.Errorf("marshal person provider ids: %w", err)
 	}
+	endSync := s.beginWriteSync()
+	committed := false
+	defer func() { endSync(committed) }()
+
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO people(id, name, original_name, overview, birth_date, gender, folder, image_path, tags, provider_ids, updated_at)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)
@@ -591,6 +661,7 @@ ON CONFLICT(id) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("upsert person %s: %w", person.ID, err)
 	}
+	committed = true
 	return nil
 }
 
@@ -642,6 +713,10 @@ func (s *Store) DeleteLibrary(ctx context.Context, libraryID string) ([]string, 
 	if libraryID == "" {
 		return nil, errors.New("library id is empty")
 	}
+	endSync := s.beginWriteSync()
+	committed := false
+	defer func() { endSync(committed) }()
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin library delete: %w", err)
@@ -704,6 +779,7 @@ func (s *Store) DeleteLibrary(ctx context.Context, libraryID string) ([]string, 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit library delete: %w", err)
 	}
+	committed = true
 	return ids, nil
 }
 
@@ -726,27 +802,65 @@ type queryer interface {
 
 // LoadSnapshot 读取全部条目与人物，供构建内存索引。
 func (s *Store) LoadSnapshot(ctx context.Context) (Snapshot, error) {
+	snapshot, _, err := s.loadSnapshot(ctx, false)
+	return snapshot, err
+}
+
+// LoadSnapshotWithRevision 在同一只读事务内读取全量快照与 change_state 当前水位。
+func (s *Store) LoadSnapshotWithRevision(ctx context.Context) (Snapshot, int64, error) {
+	return s.loadSnapshot(ctx, true)
+}
+
+func (s *Store) loadSnapshot(ctx context.Context, withRevision bool) (Snapshot, int64, error) {
 	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("begin snapshot: %w", err)
+		return Snapshot{}, 0, fmt.Errorf("begin snapshot: %w", err)
 	}
 	defer tx.Rollback()
 
+	var revision int64
+	if withRevision {
+		revision, err = readChangeState(ctx, tx)
+		if err != nil {
+			return Snapshot{}, 0, err
+		}
+	}
 	items, err := s.loadItems(ctx, tx)
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, 0, err
 	}
 	people, err := s.loadPeople(ctx, tx)
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, 0, err
 	}
 	if err := s.attachRelations(ctx, tx, items); err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return Snapshot{}, fmt.Errorf("commit snapshot: %w", err)
+		return Snapshot{}, 0, fmt.Errorf("commit snapshot: %w", err)
 	}
-	return Snapshot{Items: items, People: people}, nil
+	return Snapshot{Items: items, People: people}, revision, nil
+}
+
+// ChangeStateRevision 返回当前 change_state 提交水位（缺失时回退 items 最大修订号）。
+func (s *Store) ChangeStateRevision(ctx context.Context) (int64, error) {
+	return readChangeState(ctx, s.reader())
+}
+
+func readChangeState(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int64, error) {
+	var nextRevision int64
+	if err := db.QueryRowContext(ctx, `SELECT value FROM change_state WHERE id = 1`).Scan(&nextRevision); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("read change state: %w", err)
+		}
+		if err := db.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(change_revision), 0) FROM items`).Scan(&nextRevision); err != nil {
+			return 0, fmt.Errorf("derive change state: %w", err)
+		}
+	}
+	return nextRevision, nil
 }
 
 // Changes 在同一个只读事务内读取增量条目与已提交的 revision 水位。
@@ -761,15 +875,15 @@ func (s *Store) Changes(ctx context.Context, afterRevision *int64, since int64) 
 	}
 	defer tx.Rollback()
 
-	var nextRevision int64
-	if err := tx.QueryRowContext(ctx, `SELECT value FROM change_state WHERE id = 1`).Scan(&nextRevision); err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return ChangePage{}, fmt.Errorf("read change state: %w", err)
+	nextRevision, err := readChangeState(ctx, tx)
+	if err != nil {
+		return ChangePage{}, err
+	}
+	if afterRevision != nil && *afterRevision >= nextRevision {
+		if err := tx.Commit(); err != nil {
+			return ChangePage{}, fmt.Errorf("commit changes snapshot: %w", err)
 		}
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(change_revision), 0) FROM items`).Scan(&nextRevision); err != nil {
-			return ChangePage{}, fmt.Errorf("derive change state: %w", err)
-		}
+		return ChangePage{Items: []model.Item{}, NextRevision: nextRevision}, nil
 	}
 
 	var items []model.Item
@@ -785,8 +899,16 @@ func (s *Store) Changes(ctx context.Context, afterRevision *int64, since int64) 
 	if err != nil {
 		return ChangePage{}, err
 	}
-	if err := s.attachRelationsForItems(ctx, tx, items); err != nil {
+	if len(items) > fullRelationAttachThreshold {
+		err = s.attachRelations(ctx, tx, items)
+	} else if len(items) > 0 {
+		err = s.attachRelationsForItems(ctx, tx, items)
+	}
+	if err != nil {
 		return ChangePage{}, err
+	}
+	if len(items) == 0 {
+		items = []model.Item{}
 	}
 	if err := tx.Commit(); err != nil {
 		return ChangePage{}, fmt.Errorf("commit changes snapshot: %w", err)

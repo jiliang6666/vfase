@@ -38,7 +38,7 @@ func TestPlaybackMetricsInOverview(t *testing.T) {
 }
 
 func TestPlaybackCacheRejectsNonDirectory(t *testing.T) {
-	for _, relative := range []string{"transcode", "cache/images", "cache/trickplay"} {
+	for _, relative := range []string{"transcode", "cache/images"} {
 		t.Run(relative, func(t *testing.T) {
 			env := newTestEnv(t)
 			path := filepath.Join(env.srv.cfg.DataDir, relative)
@@ -66,24 +66,17 @@ func TestPlaybackCacheUsageAndCleanup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, strings.Repeat("a", 40)+".jpg"), []byte("preview"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	trickDir := filepath.Join(env.srv.cfg.DataDir, "cache", "trickplay")
-	if err := os.MkdirAll(trickDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(trickDir, strings.Repeat("b", 64)+".zip"), []byte("zipdata123"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	url := env.server.URL + "/api/v1/playback/cache"
 	for _, check := range []struct {
-		method, token    string
-		code             int
-		bytes, trickplay int64
+		method, token string
+		code          int
+		bytes         int64
 	}{
-		{http.MethodGet, "read-token", CodeOK, 7, 10},
-		{http.MethodDelete, "read-token", CodeForbidden, 0, 0},
-		{http.MethodGet, "admin-token", CodeOK, 7, 10},
-		{http.MethodDelete, "admin-token", CodeOK, 0, 0},
-		{http.MethodGet, "read-token", CodeOK, 0, 0},
+		{http.MethodGet, "read-token", CodeOK, 7},
+		{http.MethodDelete, "read-token", CodeForbidden, 0},
+		{http.MethodGet, "admin-token", CodeOK, 7},
+		{http.MethodDelete, "admin-token", CodeOK, 0},
+		{http.MethodGet, "read-token", CodeOK, 0},
 	} {
 		response, envelope := doRequest(t, check.method, url, check.token, "")
 		response.Body.Close()
@@ -93,8 +86,11 @@ func TestPlaybackCacheUsageAndCleanup(t *testing.T) {
 		if check.code == CodeOK {
 			var usage map[string]int64
 			if err := json.Unmarshal(envelope.Data, &usage); err != nil ||
-				usage["thumbnail_bytes"] != check.bytes || usage["trickplay_bytes"] != check.trickplay {
+				usage["thumbnail_bytes"] != check.bytes {
 				t.Fatalf("%s cache usage = %+v, %v", check.method, usage, err)
+			}
+			if _, exists := usage["trickplay_bytes"]; exists {
+				t.Fatalf("unexpected trickplay_bytes field in cache usage: %+v", usage)
 			}
 		}
 	}

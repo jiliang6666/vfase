@@ -246,20 +246,39 @@ func (ix *Index) WithUpsertedPerson(person model.Person) *Index {
 	}
 	view := *ix
 	view.version = versionCounter.Add(1)
+	view.recommendCache = newRecommendCache()
 	view.people = append([]model.Person(nil), ix.people...)
 	view.personIndex = cloneMap(ix.personIndex)
-	view.peopleHaystack = cloneMap(ix.peopleHaystack)
 	if position, ok := view.personIndex[person.ID]; ok {
+		old := view.people[position]
 		view.people[position] = person
+		view.peopleHaystack = append([]string(nil), ix.peopleHaystack...)
+		view.peopleHaystack[position] = strings.ToLower(person.Name + " " + person.OriginalName)
+		oldText := buildPersonSearchText(&old)
+		newText := buildPersonSearchText(&person)
+		if oldText != newText {
+			view.peopleSearchNgrams = cloneMap(ix.peopleSearchNgrams)
+			updatePostingMembership(view.peopleSearchNgrams, ngramSetForText(oldText), ngramSetForText(newText), position)
+		}
 	} else {
 		view.people = append(view.people, person)
 		sort.Slice(view.people, func(i, j int) bool { return view.people[i].ID < view.people[j].ID })
 		view.personIndex = make(map[string]int, len(view.people))
+		view.peopleHaystack = make([]string, len(view.people))
+		view.peopleSearchNgrams = make(map[uint64]*postingBits)
+		ngramScratch := make(map[uint64]struct{}, 64)
 		for position := range view.people {
-			view.personIndex[view.people[position].ID] = position
+			p := &view.people[position]
+			view.personIndex[p.ID] = position
+			view.peopleHaystack[position] = strings.ToLower(p.Name + " " + p.OriginalName)
+			clear(ngramScratch)
+			extractNgrams(buildPersonSearchText(p), ngramScratch)
+			for gram := range ngramScratch {
+				addPosting(view.peopleSearchNgrams, gram, position)
+			}
 		}
+		compactPostings(view.peopleSearchNgrams, bitsetWords(len(view.people)))
 	}
-	view.peopleHaystack[person.ID] = strings.ToLower(person.Name + " " + person.OriginalName)
 	view.buildPeopleOrder()
 	view.stats.People = len(view.people)
 	return &view
@@ -272,6 +291,7 @@ func (ix *Index) WithUpdatedFeatures(features []feature.Feature) *Index {
 	}
 	view := *ix
 	view.version = versionCounter.Add(1)
+	view.recommendCache = newRecommendCache()
 	view.features = make(map[string]feature.Feature, len(features))
 	for _, value := range features {
 		if value.ItemID != "" {

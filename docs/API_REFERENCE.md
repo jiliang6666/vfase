@@ -40,6 +40,7 @@
 | `GET /health` | 无 | 健康检查 |
 | `GET /admin`、`GET /admin/` | 无 | 管理页面；页面调用 API 时仍需凭据 |
 | `GET /api/v1/status` | read | 服务和索引状态 |
+| `GET /api/v1/metrics` | read | 运行指标与 P50/P95/P99 延迟遥测 |
 | `GET /api/v1/events` | read | SSE 事件流 |
 | `GET /api/v1/libraries` | read | 媒体库列表 |
 | `GET /api/v1/libraries/{id}/stats` | read | 单库条目统计 |
@@ -47,6 +48,7 @@
 | `PUT /api/v1/library-settings/{id}` | write 或 admin Bearer | 创建或更新单个媒体库 |
 | `DELETE /api/v1/library-settings/{id}` | write 或 admin Bearer | 删除媒体库及其派生索引 |
 | `POST /api/v1/scan` | write 或 admin | 启动异步扫描 |
+| `POST /api/v1/scan/paths` | write 或 admin | 同步增量扫描指定目录或文件 |
 | `GET /api/v1/scan/{taskId}` | read | 扫描任务状态 |
 | `POST /api/v1/plans` | admin Bearer | 预览文件维护并保存计划 |
 | `GET /api/v1/plans/{id}` | admin Bearer | 计划、冲突与步骤状态 |
@@ -55,7 +57,7 @@
 | `GET /api/v1/items` | read | 条目筛选、排序及游标或偏移量分页 |
 | `GET /api/v1/items/{id}` | read | 条目详情 |
 | `DELETE /api/v1/items/{id}` | write Bearer | 删除影片或单集及其媒体文件 |
-| `GET /api/v1/items/{id}/related` | read | 条目关联人物和相似内容 |
+| `GET /api/v1/items/{id}/related` | read | **已过时**（请改用 `/items/{id}/similar`、`/items/{id}/recommendations`、`/people/{id}/related`）：条目关联人物和相似内容 |
 | `GET /api/v1/items/{id}/similar` | read | 带分数与原因的相似条目 |
 | `GET /api/v1/items/{id}/images/{type}` | read | 条目图片；支持 `maxWidth`/`maxHeight` 降采样 |
 | `PUT /api/v1/items/{id}/metadata` | write Bearer | 原生条目元数据写回 sidecar 与 catalog |
@@ -68,7 +70,7 @@
 | `POST /api/v1/playback/report` | write Bearer | 统一 start/progress/ping/stop 播放上报 |
 | `GET /api/v1/playback/cache` | read | 查看转码和缩略图占用 |
 | `DELETE /api/v1/playback/cache` | write Bearer | 清理闲置转码文件和缩略图 |
-| `GET /api/v1/playback/statistics` | read | 播放区间按影片与演员汇总的观看时长 |
+| `GET /api/v1/playback/statistics` | read | **已过时**（请改用 `/api/v1/stats/watch`）：播放区间按影片与演员汇总的观看时长 |
 | `GET /api/v1/playback/intervals` | read | 播放区间明细，可按用户和条目过滤 |
 | `GET /api/v1/movies/stale` | read | 久未观看且与最爱画像匹配度较低的影片 |
 | `GET /api/v1/people/stale` | read | 久未观看且与最爱画像匹配度较低的演员 |
@@ -76,6 +78,8 @@
 | `GET /api/v1/home` | read | 跨库首页聚合（最近新增未看、最近播放、续播与统计） |
 | `GET /api/v1/discovery` | read | 跨库去重四行发现推荐（daily/diverse/rewatch/gems） |
 | `GET /api/v1/search` | read | 跨库全局搜索（按匹配度排序的影片与人物及库内片数） |
+| `POST /api/v1/search/by-image` | read | 零模型以图搜片（视觉向量 + pHash） |
+| `POST /api/v1/items/{id}/prewarm` | read | 播放偏移与封面缩略图预热 |
 | `POST /api/v1/audit/metadata` | read | 元数据完整度与标签清洗规则单次服务端体检 |
 | `POST /api/v1/items/tags/normalize` | write Bearer | 按别名与屏蔽词规则批量预览或原子写回标签 |
 | `POST /api/v1/items/batch-delete` | write Bearer | 批量删除影片/分集及媒体文件并返回逐项明细 |
@@ -97,9 +101,9 @@
 | `PUT /api/v1/people/{id}/metadata` | write Bearer | 部分更新人物简介、生日、标签和外部编号 |
 | `GET /api/v1/people/{id}/items` | read | 人物作品 |
 | `GET /api/v1/people/{id}/related` | read | 人物合作关系 |
-| `GET /api/v1/people/{id}/images/{type}` | read | 人物图片 |
+| `GET /api/v1/people/{id}/images/{type}` | read | 人物图片（支持 `maxWidth`/`maxHeight` 降采样） |
 | `GET /api/v1/genres`、`/tags`、`/studios`、`/years` | read | 聚合值及计数；后面三个路径也以 `/api/v1` 开头 |
-| `GET /api/v1/changes` | read | 条目增量 |
+| `GET /api/v1/changes` | read | 条目增量（请使用 `after_revision`；旧参数 `since` 已过时） |
 | `GET /api/v1/incomplete` | read | 元数据不完整的条目 |
 | `GET /api/v1/api-docs` | read | 原生与 Jellyfin 接口的请求和响应详情 |
 | `GET /api/v1/openapi.json` | read | OpenAPI 3.1 路由文档 |
@@ -115,6 +119,8 @@
 展开接口后选择「测试接口」，可修改预填参数并沿用当前连接令牌发起同源请求。分页条数默认填 10，JSON 请求体取自文档示例，条目 ID 等依赖实际数据的路径参数需填写。HTTP 错误会显示服务的实际状态码，超时和连接失败有独立状态。耗时包含浏览器发起请求到收到响应头和读取预览的用时。文本预览最多读取 16 KiB，流式和二进制响应只测响应头。最近 50 次测量保存在当前浏览器，记录内容包含接口模板、状态和耗时。
 
 ## 管理台统计与影片记录
+
+> 以下 `/api/v1/overview`、`GET /api/v1/movies` 与 `PUT /api/v1/movies/{id}` 仅保留用于内置 `/admin` 管理页兼容，已附加 `Deprecation: true` 响应头；外部客户端请改用 `/api/v1/home`、`/api/v1/stats/watch`、`GET /api/v1/items?type=Movie` 与 `PUT /api/v1/items/{id}/user-data`。
 
 `GET /api/v1/overview?user_id=<id>` 返回全库规模、媒体库明细、影片年份/年代、类型、标签、厂商、演员 Top 10、评分和时长分布，以及所选用户的收藏、已看、续播、累计播放和影片累计观看时长 `watched_milliseconds`。`favorite_actors` 是所选用户收藏的演员名称列表（按名称排序），`favorite_actor_count` 为其数量；`favorite_movies` 是收藏的影片名称列表（按名称排序），`favorite_movie_count` 为其数量；两个列表最多各返回 200 个名称，计数仍是完整数量。`items` 是全部条目数，`playable_items` 是可播放的视频条目数（影片与分集，不含剧集容器），`titles` 是影片与剧集标题数（同一剧集的分集只计一次），因此 `titles` 不大于 `playable_items`。`movies` 只统计 `Movie`；`years`、`decades`、`ratings`、`runtimes` 也只统计影片；`watched_milliseconds` 只汇总所选用户 `Movie` 条目的观看时长。省略 `user_id` 时使用默认用户。
 
@@ -239,6 +245,8 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 成功返回 HTTP 200 和任务对象，包含 `id`、`status`、`phase`、`processed`、`total`、`percent`、`started_at`。全库任务的 `processed` 和 `total` 汇总各库的视频数，`percent` 是各库进度的平均值；全库任务的 `library_id` 为空，单库扫描时为该库 ID。结束后还可能包含 `finished_at`、`stats`、`warnings` 或 `error`。用 `GET /api/v1/scan/{taskId}` 查询。任务存在于当前进程内，重启后不保留。
 
+`POST /api/v1/scan/paths` 用于指定文件或子目录的同步即时增量扫描（要求 `Content-Type: application/json`，上限 1 MiB）。请求体必填 `paths` 绝对路径数组，可选 `library` / `library_id`（省略时自动按最长前缀匹配已启用媒体库根目录）。扫描器仅遍历目标子集并直接提交 `UpsertItems` / `DeleteItems` 与增量内存索引补丁，不触发全库遍历或范围外删除；若目标已从磁盘移除但位于可访问根目录内，也会清理其既有索引记录。成功返回 `library_id`、`library_ids`、`stats`、`changed_ids`、`removed_ids`、`warnings` 与 `items`。
+
 ## 条目与人物
 
 `GET /api/v1/items` 支持以下查询参数：
@@ -306,9 +314,8 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 - `GET /api/v1/items/{id}/subtitles/{index}`：将外挂或内嵌文本字幕转换为 WebVTT，内嵌提取结果按媒体版本和轨道缓存。`{index}.m3u8` 返回文本字幕的 HLS 列表。内嵌 PGS 以 `{index}.sup` 提取供支持位图字幕的客户端使用。Jellyfin 路径相应使用 `Stream.vtt`、`subtitles.m3u8` 和 `Stream.sup`。
 - HLS 可通过 `audio_stream_index`（Jellyfin 为 `AudioStreamIndex`）指定媒体源的绝对音频流编号。切换音轨后，从返回的主列表重新加载变体流。旧变体 URL 不会读到新音轨的分片。
 - `GET /api/v1/playback/status` 与 `DELETE /api/v1/playback/transcodes/{sessionId}`：查看本机硬件转码能力、当前活动会话与空闲回收配额，并支持立即停止指定转码会话。
-- `GET /api/v1/playback/cache` 返回 `transcode_bytes`、`thumbnail_bytes` 和 `trickplay_bytes`。同路径的 `DELETE` 清理闲置转码/字幕/预览缓存目录与条目图片缩略图，保留活动转码会话，返回清理后的占用。
+- `GET /api/v1/playback/cache` 返回 `transcode_bytes` 和 `thumbnail_bytes`。同路径的 `DELETE` 清理闲置转码/字幕缓存目录与条目图片缩略图，保留活动转码会话，返回清理后的占用。
 - `GET /api/v1/overview` 中的 `playback_metrics` 按 `direct`、`remux`、`transcode` 返回 `count` 与 `average_ms`。统计范围是服务本次启动后的成功播放协商，耗时为服务端协商时长。
-- `GET /api/v1/items/{id}/trickplay` 返回进度条预览的 WebVTT。每个 cue 含相对于响应 URL 的 `trickplay/{file}#xywh=x,y,w,h`，播放器可请求对应 JPEG 图集并按坐标裁切。视频分析时复用已抽取的画面，既有条目可按需生成。VTT 与 JPEG 都需要只读权限，媒体变化后应重新获取时间轴。
 
 ### 播放区间统计与明细
 
@@ -339,11 +346,11 @@ curl -X POST 'http://127.0.0.1:8090/api/v1/scan' \
 
 条目图片接口的 `type` 对应图片类型，不区分大小写；可选非负整数 `index` 指定同类型图片序号。可选 `maxWidth`/`maxHeight` 指定目标边界（1–8192）；服务保持宽高比、只缩不放，并在 `data_dir/cache/images` 生成带内存 LRU 的磁盘缩略图缓存。源图本身不超过目标尺寸时直接返回原图，不触发解码；损坏或无法解码的图片、超过源图/目标像素预算的请求同样回退原图。缩放响应的 `ETag` 会包含目标尺寸，`If-None-Match` 命中仍返回 304。
 
-人物图片当前只保存一张主图，路由中的 `type` 不用于筛选；本次只对条目图片启用降采样。找不到资源或文件时返回 404 / 1200；尺寸格式非法返回 400 / 1001，负数或超过 8192 返回 400 / 1002。
+人物图片当前只保存一张主图，路由中的 `type` 不用于筛选；同样支持 `maxWidth`/`maxHeight` 降采样与基于 `ETag` 的 `304` 协商。找不到资源或文件时返回 404 / 1200；尺寸格式非法返回 400 / 1001，负数或超过 8192 返回 400 / 1002。
 
 图片成功响应为二进制内容，提供 `ETag`、缓存头和 Range 支持；`If-None-Match` 命中返回 304。错误响应仍是 JSON。
 
-`GET /api/v1/events` 使用 `text/event-stream`。事件包含 `id`、`event`、JSON `data`；服务保留最近 1000 条，可用 `Last-Event-ID` 请求重放，并约每 15 秒发送心跳。当前事件包括 `scan.progress`、`scan.finished`、`scan.failed`、`analysis.finished`、`analysis.failed`。
+`GET /api/v1/events` 使用 `text/event-stream`。事件包含 `id`、`event`、JSON `data`；服务保留最近 1000 条，可用 `Last-Event-ID` 请求重放，并约每 15 秒发送心跳。当前事件包括 `scan.progress`、`scan.finished`、`scan.paths.finished`、`scan.failed`、`item.changed`、`user_data.changed`、`analysis.finished`、`analysis.failed`。
 
 ## 原生写入、续播与批量定位
 

@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -67,16 +68,13 @@ type Server struct {
 	analysisWorkMu      sync.Mutex
 	analysisWorked      bool
 	analysisWorkerCount int
-	trickplayMu         sync.Mutex
-	trickplayQueued     map[string]struct{}
-	trickplayActive     int
-	trickplayWG         sync.WaitGroup
 	backupMu            sync.Mutex
 	settingsWriteMu     sync.Mutex
 	historySyncMu       sync.Mutex
 	settingsMu          sync.RWMutex
 	runtimeSettings     settings.Settings
 	librarySettings     atomic.Pointer[librarySettings]
+	librarySettingsRev  atomic.Uint64
 	workspaceWriteMu    sync.Mutex
 	workspaceRoots      atomic.Pointer[workspaceRootSettings]
 	fsTasks             *fsTaskRegistry
@@ -90,6 +88,7 @@ type Server struct {
 	transcoder          *transcode.Manager
 	thumbnails          *thumbnail.Cache
 	playbackMetrics     playbackMetrics
+	metrics             *apiMetrics
 	log                 *slog.Logger
 	started             time.Time
 	startupProblems     []string
@@ -100,6 +99,11 @@ type Server struct {
 	scanWG         sync.WaitGroup
 	analysisCtx    context.Context
 	analysisCancel context.CancelFunc
+
+	changesMirror  atomic.Pointer[changesIndexMirror]
+	changesBuildMu sync.Mutex
+	changesCacheMu sync.RWMutex
+	changesCache   *changesZeroCache
 }
 
 // New 创建一个 API 服务。
@@ -171,7 +175,6 @@ func NewContext(ctx context.Context, cfg config.Config, store *catalog.Store, lo
 	sc := scanner.New(store, cfg.Sidecar.Primary, cfg.Scan.Workers, log)
 	sc.SetEmit(cfg.Sidecar.Emit)
 	sc.SetFFprobe(cfg.Analysis.FFprobe)
-	feature.MigrateLegacyTrickplayRaw(filepath.Join(cfg.DataDir, "cache", "trickplay"))
 	transcodeMgr := transcode.NewManager(cfg.Analysis.FFmpeg, cfg.ResolvedTranscodeDir(), runtimeSettings.Playback)
 	transcodeMgr.SetFFprobe(cfg.Analysis.FFprobe)
 	server := &Server{
@@ -188,6 +191,7 @@ func NewContext(ctx context.Context, cfg config.Config, store *catalog.Store, lo
 		fsTasks:             newFSTaskRegistry(),
 		transcoder:          transcodeMgr,
 		thumbnails:          thumbnail.New(filepath.Join(cfg.DataDir, "cache", "images"), 2048),
+		metrics:             newAPIMetrics(),
 		log:                 log,
 		started:             time.Now(),
 		startupProblems:     startupProblems,
@@ -264,9 +268,6 @@ func (s *Server) CloseContext(ctx context.Context) error {
 	if err := waitGroupContext(ctx, &s.analysisWG); err != nil {
 		return fmt.Errorf("wait analysis: %w", err)
 	}
-	if err := waitGroupContext(ctx, &s.trickplayWG); err != nil {
-		return fmt.Errorf("wait trickplay: %w", err)
-	}
 	var errs []error
 	if s.analysis != nil {
 		errs = append(errs, s.analysis.Close())
@@ -315,7 +316,8 @@ func (s *Server) ReloadIndex(ctx context.Context) error {
 	}
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
-	snapshot, err := s.store.LoadSnapshot(ctx)
+	beforeSeq, beforeClean := s.store.WriteSync()
+	snapshot, nextRevision, err := s.store.LoadSnapshotWithRevision(ctx)
 	if err != nil {
 		return fmt.Errorf("load snapshot: %w", err)
 	}
@@ -337,6 +339,16 @@ func (s *Server) ReloadIndex(ctx context.Context) error {
 		return err
 	}
 	s.index.Store(built)
+	afterSeq, afterClean := s.store.WriteSync()
+	if beforeClean && afterClean && beforeSeq == afterSeq {
+		s.changesMirror.Store(&changesIndexMirror{
+			ix:       built,
+			writeSeq: beforeSeq,
+			revision: nextRevision,
+		})
+	} else {
+		s.changesMirror.Store(nil)
+	}
 	s.log.Info("index reloaded",
 		"items", len(snapshot.Items),
 		"people", len(snapshot.People),
@@ -479,10 +491,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/{page}", s.handleAdminPage)
 	// 服务运行状态与 SSE 事件流。
 	s.route(mux, "GET /api/v1/status", s.require(accessRead, s.handleStatus))
+	s.route(mux, "GET /api/v1/metrics", s.require(accessRead, s.handleMetrics))
 	s.route(mux, "GET /api/v1/overview", s.require(accessRead, s.handleOverview))
 	s.route(mux, "GET /api/v1/home", s.require(accessRead, s.handleHome))
 	s.route(mux, "GET /api/v1/discovery", s.require(accessRead, s.handleDiscovery))
 	s.route(mux, "GET /api/v1/search", s.require(accessRead, s.handleSearch))
+	s.route(mux, "POST /api/v1/search/by-image", s.require(accessRead, s.handleSearchByImage))
 	s.route(mux, "GET /api/v1/users", s.require(accessRead, s.handleUsers))
 	s.route(mux, "GET /api/v1/movies", s.require(accessRead, s.handleMovies))
 	// 字面路径与 PUT /api/v1/movies/{id} 共用前缀；避免注册无方法兜底与后者冲突。
@@ -544,7 +558,9 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "POST /api/v1/fs/cleanup", s.requireBearer(accessWrite, s.handleFSCleanup))
 
 	// 扫描需要写权限；状态查询只读。
+	// /api/v1/scan/paths 与 /api/v1/scan/{taskId} 共用前缀，使用 mux.HandleFunc 避免兜底冲突。
 	s.route(mux, "POST /api/v1/scan", s.require(accessWrite, s.handleScanStart))
+	mux.HandleFunc("POST /api/v1/scan/paths", s.require(accessWrite, s.handleScanPaths))
 	s.route(mux, "GET /api/v1/scan/{taskId}", s.require(accessRead, s.handleScanStatus))
 
 	// 条目查询、详情、关联、相似检索与图片。
@@ -583,17 +599,13 @@ func (s *Server) Handler() http.Handler {
 	s.route(mux, "DELETE /api/v1/recommendations/dislikes/{id}", s.requireBearer(accessWrite, s.handleNativeRecommendationDislikeDelete))
 	// 原生播放协商、直放流、HLS Remux/转码、字幕与转码管理。
 	s.route(mux, "POST /api/v1/items/{id}/playback", s.require(accessRead, s.handleNativePlayback))
+	s.route(mux, "POST /api/v1/items/{id}/prewarm", s.require(accessRead, s.handleItemPrewarm))
 	s.route(mux, "GET /api/v1/items/{id}/stream", s.require(accessRead, s.handleNativeStream))
 	s.route(mux, "GET /api/v1/items/{id}/master.m3u8", s.require(accessRead, s.handleNativeMasterPlaylist))
 	s.route(mux, "GET /api/v1/items/{id}/hls/{sessionId}/{file}", s.require(accessRead, s.handleNativeHLSFile))
 	s.route(mux, "GET /api/v1/items/{id}/subtitles", s.require(accessRead, s.handleNativeSubtitles))
 	mux.HandleFunc("POST /api/v1/items/{id}/subtitles", s.requireBearer(accessWrite, s.handleNativeSubtitleUpload))
 	s.route(mux, "GET /api/v1/items/{id}/subtitles/{index}", s.require(accessRead, s.handleNativeSubtitle))
-	s.route(mux, "GET /api/v1/items/{id}/trickplay", s.require(accessRead, s.handleItemTrickplay))
-	mux.HandleFunc("DELETE /api/v1/items/{id}/trickplay", s.requireBearer(accessWrite, s.handleItemTrickplayDelete))
-	s.route(mux, "GET /api/v1/items/{id}/trickplay/{file}", s.require(accessRead, s.handleItemTrickplaySprite))
-	s.route(mux, "GET /api/v1/trickplay/status", s.require(accessRead, s.handleTrickplayStatus))
-	s.route(mux, "POST /api/v1/trickplay/backfill", s.requireBearer(accessWrite, s.handleTrickplayBackfill))
 	s.route(mux, "GET /api/v1/playback/status", s.require(accessRead, s.handlePlaybackStatus))
 	s.route(mux, "GET /api/v1/playback/cache", s.require(accessRead, s.handlePlaybackCache))
 	s.route(mux, "GET /api/v1/playback/statistics", s.require(accessRead, s.handleWatchStatistics))
@@ -635,7 +647,7 @@ func (s *Server) Handler() http.Handler {
 		respondError(w, CodeNotFound)
 	})
 
-	return s.withMiddleware(withRequestBodyDeadline(mux))
+	return s.withMiddleware(withRequestBodyDeadline(withGzipCompression(mux)))
 }
 
 // route 注册一个带方法的处理器，并为同一路径注册"方法不允许"兜底。
@@ -665,18 +677,34 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			requestID = randomID()[:16]
 		}
 		w.Header().Set("X-Request-ID", requestID)
+		if s.metrics != nil {
+			s.metrics.inFlight.Add(1)
+			defer s.metrics.inFlight.Add(-1)
+		}
+		recorder := &metricsResponseWriter{ResponseWriter: w, status: http.StatusOK}
 
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				s.log.Error("panic recovered", "error", recovered, "path", r.URL.Path, "request_id", requestID)
-				respondError(w, CodeInternal)
+				respondError(recorder, CodeInternal)
 			}
-			s.log.Info("request",
-				"method", r.Method, "path", r.URL.Path,
-				"status_elapsed_ms", time.Since(start).Milliseconds(),
-				"request_id", requestID)
+			elapsed := time.Since(start)
+			if s.metrics != nil {
+				pattern := r.Pattern
+				if pattern == "" || pattern == "/" {
+					pattern = r.Method + " <other>"
+				}
+				s.metrics.record(pattern, recorder.status, elapsed)
+			}
+			if s.log != nil {
+				s.log.Info("request",
+					"method", r.Method, "path", r.URL.Path,
+					"status", recorder.status,
+					"status_elapsed_ms", elapsed.Milliseconds(),
+					"request_id", requestID)
+			}
 		}()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(recorder, r)
 	})
 }
 
@@ -837,14 +865,11 @@ func (s *Server) handleLibraries(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	for _, library := range s.currentLibraries() {
-		count := 0
-		if ix != nil {
-			page, err := ix.Items(index.Query{LibraryIDs: []string{library.ID}, Limit: 1, WithTotal: true})
-			if err == nil {
-				count = page.Total
-			}
-		}
 		types := typeCounts[library.ID]
+		count := 0
+		for _, n := range types {
+			count += n
+		}
 		if types == nil {
 			types = map[string]int{}
 		}
@@ -888,19 +913,22 @@ func (s *Server) handleLibraryStats(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeInternal)
 		return
 	}
-	total, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Limit: 1, WithTotal: true})
+	if s.checkReadETag(w, r, ix, false, id) {
+		return
+	}
+	total := ix.CountMatch(index.Query{LibraryIDs: []string{id}})
 	content := ix.ContentSummaryForLibrary(id)
-	movies, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Type: model.TypeMovie, Limit: 1, WithTotal: true})
-	series, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Type: model.TypeSeries, Limit: 1, WithTotal: true})
-	episodes, _ := ix.Items(index.Query{LibraryIDs: []string{id}, Type: model.TypeEpisode, Limit: 1, WithTotal: true})
+	movies := ix.CountMatch(index.Query{LibraryIDs: []string{id}, Type: model.TypeMovie})
+	series := ix.CountMatch(index.Query{LibraryIDs: []string{id}, Type: model.TypeSeries})
+	episodes := ix.CountMatch(index.Query{LibraryIDs: []string{id}, Type: model.TypeEpisode})
 	respondOK(w, map[string]interface{}{
 		"library_id":     id,
-		"items":          total.Total,
+		"items":          total,
 		"playable_items": content.PlayableItems,
 		"titles":         content.Titles,
-		"movies":         movies.Total,
-		"series":         series.Total,
-		"episodes":       episodes.Total,
+		"movies":         movies,
+		"series":         series,
+		"episodes":       episodes,
 	})
 }
 
@@ -979,60 +1007,107 @@ func parseImageDimension(raw string) (int, int) {
 	return value, 0
 }
 
+func personThumbnailCacheKey(personID string) string {
+	return "person:" + personID
+}
+
+func (s *Server) publishUserDataChanged(userID, itemID string, data model.UserData) {
+	if s == nil || s.events == nil || itemID == "" {
+		return
+	}
+	var userRevision uint64
+	if s.users != nil {
+		userRevision = s.users.DataRevision()
+	}
+	s.events.Publish("user_data.changed", map[string]any{
+		"user_id":                 userID,
+		"item_id":                 itemID,
+		"is_favorite":             data.IsFavorite,
+		"played":                  data.Played,
+		"playback_position_ticks": data.PlaybackPositionTicks,
+		"play_count":              data.PlayCount,
+		"rating":                  data.Rating,
+		"user_revision":           userRevision,
+	})
+}
+
 func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, itemID string, image model.Image, maxWidth, maxHeight int) {
+	s.serveResizedImage(
+		w, r,
+		itemID, strings.ToLower(image.Type), image.Index,
+		image.Path, image.ETag, image.MtimeNS, image.SizeBytes, image.Width, image.Height,
+		maxWidth, maxHeight,
+	)
+}
+
+func (s *Server) serveResizedImage(
+	w http.ResponseWriter,
+	r *http.Request,
+	cacheItemID, imageType string,
+	index int,
+	sourcePath, sourceETag string,
+	mtimeNS, sizeBytes int64,
+	sourceWidth, sourceHeight int,
+	maxWidth, maxHeight int,
+) {
 	if maxWidth == 0 && maxHeight == 0 {
-		s.serveImage(w, r, image.Path, image.ETag, image.MtimeNS)
+		s.serveImage(w, r, sourcePath, sourceETag, mtimeNS)
 		return
 	}
 
-	etag := thumbnail.DimensionETag(image.ETag, maxWidth, maxHeight)
+	etag := thumbnail.DimensionETag(sourceETag, maxWidth, maxHeight)
 	// 尺寸化 ETag 在生成缩略图之前即可确定。条件请求只需要确认源文件仍
 	// 存在，不能为了返回 304 再解码整张原图。
 	if imageETagMatches(r, etag) {
-		if info, err := os.Stat(image.Path); err == nil && !info.IsDir() {
+		if info, err := os.Stat(sourcePath); err == nil && !info.IsDir() {
 			writeImageCacheHeaders(w, etag)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 	}
 	if s.thumbnails == nil {
-		s.serveImage(w, r, image.Path, etag, image.MtimeNS)
+		s.serveImage(w, r, sourcePath, etag, mtimeNS)
 		return
 	}
 	result, err := s.thumbnails.Get(thumbnail.Request{
-		ItemID:          itemID,
-		Type:            strings.ToLower(image.Type),
-		Index:           image.Index,
-		SourcePath:      image.Path,
-		SourceETag:      image.ETag,
-		SourceMTimeNS:   image.MtimeNS,
-		SourceSizeBytes: image.SizeBytes,
-		SourceWidth:     image.Width,
-		SourceHeight:    image.Height,
+		ItemID:          cacheItemID,
+		Type:            imageType,
+		Index:           index,
+		SourcePath:      sourcePath,
+		SourceETag:      sourceETag,
+		SourceMTimeNS:   mtimeNS,
+		SourceSizeBytes: sizeBytes,
+		SourceWidth:     sourceWidth,
+		SourceHeight:    sourceHeight,
 		MaxWidth:        maxWidth,
 		MaxHeight:       maxHeight,
 	})
 	if err != nil {
 		if s.log != nil {
-			s.log.Warn("thumbnail generation failed; serving original", "item_id", itemID,
-				"type", image.Type, "index", image.Index, "error", err)
+			s.log.Warn("thumbnail generation failed; serving original", "item_id", cacheItemID,
+				"type", imageType, "index", index, "error", err)
 		}
-		s.serveImage(w, r, image.Path, etag, image.MtimeNS)
+		s.serveImage(w, r, sourcePath, etag, mtimeNS)
 		return
 	}
-	if result.Path != image.Path {
+	if result.Path != sourcePath {
+		if len(result.Data) > 0 {
+			serveImageBytes(w, r, filepath.Base(result.Path), result.Data, etag, result.MTimeNS)
+			return
+		}
 		if file, err := os.Open(result.Path); err == nil {
 			defer file.Close()
 			serveOpenedImage(w, r, file, etag, result.MTimeNS)
 			return
 		}
 	}
-	s.serveImage(w, r, image.Path, image.ETag, image.MtimeNS)
+	s.serveImage(w, r, sourcePath, sourceETag, mtimeNS)
 }
 
 // handlePersonImage 处理 GET /api/v1/people/{id}/images/{type}。
 //
-// 权限：read。当前人物模型只有一张主图，type 仅用于路由兼容，不参与筛选。
+// 权限：read。支持 maxWidth/maxHeight 服务端降采样与 ETag/304 协商；
+// 当前人物模型只有一张主图，type 仅用于路由兼容，不参与筛选。
 // 人物不存在、未配置图片或磁盘文件丢失都返回 1200。
 func (s *Server) handlePersonImage(w http.ResponseWriter, r *http.Request) {
 	ix := s.currentIndex()
@@ -1045,13 +1120,29 @@ func (s *Server) handlePersonImage(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeNotFound)
 		return
 	}
+	maxWidth, code := parseImageDimension(r.URL.Query().Get("maxWidth"))
+	if code != 0 {
+		respondError(w, code)
+		return
+	}
+	maxHeight, code := parseImageDimension(r.URL.Query().Get("maxHeight"))
+	if code != 0 {
+		respondError(w, code)
+		return
+	}
 	info, err := os.Stat(person.ImagePath)
 	if err != nil {
 		respondError(w, CodeNotFound)
 		return
 	}
-	etag := shortETag(person.ImagePath, info.Size(), info.ModTime().UnixNano())
-	s.serveImage(w, r, person.ImagePath, etag, info.ModTime().UnixNano())
+	mtimeNS := info.ModTime().UnixNano()
+	etag := shortETag(person.ImagePath, info.Size(), mtimeNS)
+	s.serveResizedImage(
+		w, r,
+		personThumbnailCacheKey(person.ID), "primary", 0,
+		person.ImagePath, etag, mtimeNS, info.Size(), 0, 0,
+		maxWidth, maxHeight,
+	)
 }
 
 // serveImage 输出图片文件并实现条件请求与 Range 语义。
@@ -1066,6 +1157,18 @@ func (s *Server) serveImage(w http.ResponseWriter, r *http.Request, path, etag s
 	}
 	defer file.Close()
 	serveOpenedImage(w, r, file, etag, mtimeNS)
+}
+
+func serveImageBytes(w http.ResponseWriter, r *http.Request, name string, data []byte, etag string, mtimeNS int64) {
+	writeImageCacheHeaders(w, etag)
+	if imageETagMatches(r, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if contentType := mime.TypeByExtension(filepath.Ext(name)); contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	http.ServeContent(w, r, name, time.Unix(0, mtimeNS), bytes.NewReader(data))
 }
 
 func serveOpenedImage(w http.ResponseWriter, r *http.Request, file *os.File, etag string, mtimeNS int64) {
@@ -1122,6 +1225,9 @@ func (s *Server) handleValue(kind string) http.HandlerFunc {
 		}
 		if !validItemType(query.Type) {
 			respondError(w, CodeInvalidParam)
+			return
+		}
+		if s.checkReadETag(w, r, ix, false, kind) {
 			return
 		}
 		respondOK(w, map[string]interface{}{"items": ix.ValuesFiltered(kind, query)})

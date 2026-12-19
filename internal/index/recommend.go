@@ -111,11 +111,20 @@ func (ix *Index) Recommend(seeds []RecommendSeed, options RecommendOptions) (Rec
 	if limit > 200 {
 		limit = 200
 	}
-	profile, seedOrdinals := ix.buildTasteProfile(seeds)
-	if profile == nil {
-		return RecommendPage{Items: []RecommendResult{}}, nil
+	now := options.Now
+	if now.IsZero() {
+		now = time.Now()
 	}
-	ranked := ix.rankRecommendationCandidates(profile, seedOrdinals, options)
+	cacheKey := recommendCacheKey(seeds, options, now)
+	profile, seedOrdinals, ranked, hit := ix.recommendCache.get(cacheKey)
+	if !hit {
+		profile, seedOrdinals = ix.buildTasteProfile(seeds)
+		if profile == nil {
+			return RecommendPage{Items: []RecommendResult{}}, nil
+		}
+		ranked = ix.rankRecommendationCandidates(profile, seedOrdinals, options, now)
+		ix.recommendCache.put(cacheKey, profile, seedOrdinals, ranked)
+	}
 
 	start := 0
 	if options.Cursor != "" {
@@ -212,12 +221,13 @@ func actorCapAllows(ix *Index, item model.Item, counts map[string]int, limit int
 }
 
 // rankRecommendationCandidates 给全部候选打分并按推荐顺序排序。
-func (ix *Index) rankRecommendationCandidates(profile *tasteProfile, seedOrdinals []int, options RecommendOptions) []similarityCandidate {
-	candidates := ix.recommendCandidateOrdinals(seedOrdinals, options)
+func (ix *Index) rankRecommendationCandidates(profile *tasteProfile, seedOrdinals []int, options RecommendOptions, now time.Time) []similarityCandidate {
+	cf := ix.compileFeedback(options.Feedback)
+	candidates := ix.recommendCandidateOrdinals(seedOrdinals, options, &cf)
 	if len(candidates) == 0 {
 		return nil
 	}
-	matches := ix.seedMatchCounts(profile, seedOrdinals, candidates)
+	matches := ix.seedMatchCounts(seedOrdinals)
 	scored := make([]similarityCandidate, 0, len(candidates))
 	seenActors := make(map[string]struct{})
 	for _, ordinal := range candidates {
@@ -233,10 +243,10 @@ func (ix *Index) rankRecommendationCandidates(profile *tasteProfile, seedOrdinal
 				similarityVisual:       -2,
 				similarityRhythm:       -2,
 				similarityAudio:        -2,
-				similarityTag:          profileKeyCosine(normalizedKeys(item.Tags), profile.tags, ix.tagIDF, ix.tagNorm2[ordinal], profile.tagNorm),
-				similarityGenre:        profileKeyCosine(normalizedKeys(item.Genres), profile.genres, ix.genreIDF, ix.genreNorm2[ordinal], profile.genreNorm),
-				similarityCast:         ix.profileCastSimilarity(item, profile.actors, seenActors),
-				similaritySeriesStudio: profileSeriesStudio(item, profile.series, profile.studios),
+				similarityTag:          profileKeyCosine(ix.tagsOfOrdinal(ordinal), profile.tags, ix.tagIDF, ix.tagNorm2[ordinal], profile.tagNorm),
+				similarityGenre:        profileKeyCosine(ix.genresOfOrdinal(ordinal), profile.genres, ix.genreIDF, ix.genreNorm2[ordinal], profile.genreNorm),
+				similarityCast:         ix.profileCastSimilarityOrdinal(ordinal, item, profile.actors, seenActors),
+				similaritySeriesStudio: ix.profileSeriesStudioOrdinal(ordinal, item, profile.series, profile.studios),
 				similarityQuality:      qualityScore(item),
 				similarityRating:       ratingValue,
 				similarityFeedback:     feedbackChannelValue(acceptance, acceptanceSet),
@@ -253,11 +263,13 @@ func (ix *Index) rankRecommendationCandidates(profile *tasteProfile, seedOrdinal
 				candidate.values[similarityAudio] = cosineProfile(ix.audioVectors, profile.audio, int(slot))
 			}
 		}
-		candidate.seedMatches = matches[ordinal]
+		if ordinal < len(matches) {
+			candidate.seedMatches = int(matches[ordinal])
+		}
 		scored = append(scored, candidate)
 	}
 	ix.scoreCandidates(scored)
-	ix.applyRecommendationAdjustments(scored, options)
+	ix.applyRecommendationAdjustments(scored, options, &cf, now)
 	sort.SliceStable(scored, func(i, j int) bool {
 		left, right := round4(scored[i].score), round4(scored[j].score)
 		if left != right {
@@ -276,11 +288,10 @@ func (ix *Index) rankRecommendationCandidates(profile *tasteProfile, seedOrdinal
 // 同口味模式在综合得分上叠加社区评分与新鲜度；换换口味模式改为按与画像的
 // 距离排序，再用口碑与新鲜度决定同分时的先后。权重按总和归一，得分始终在
 // 0–1 之间。
-func (ix *Index) applyRecommendationAdjustments(candidates []similarityCandidate, options RecommendOptions) {
+func (ix *Index) applyRecommendationAdjustments(candidates []similarityCandidate, options RecommendOptions, cf *compiledFeedback, now time.Time) {
 	qualityWeight := clamp01(options.QualityWeight)
 	freshnessWeight := clamp01(options.FreshnessWeight)
 	total := 1 + qualityWeight + freshnessWeight
-	now := options.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -288,51 +299,47 @@ func (ix *Index) applyRecommendationAdjustments(candidates []similarityCandidate
 	if halfLife <= 0 {
 		halfLife = defaultFreshnessHalfLifeDays
 	}
+	nowUnix := now.Unix()
 	for index := range candidates {
 		candidate := &candidates[index]
 		base := candidate.score
 		if options.Diverse {
 			base = 1 - base
 		}
-		item := ix.items[candidate.ordinal]
+		ordinal := candidate.ordinal
+		item := ix.items[ordinal]
 		quality := qualityScore(item)
-		freshness := freshnessScore(item, now, halfLife)
+		freshness := ix.freshnessScoreOrdinal(ordinal, item, nowUnix, halfLife)
 		score := (base + qualityWeight*quality + freshnessWeight*freshness) / total
-		if penalty := options.Feedback.PenaltyMultiplier(item); penalty < 1 {
+		if penalty := cf.penaltyMultiplier(ordinal, &item, ix); penalty < 1 {
 			score *= penalty
 		}
 		candidate.score = score
 	}
 }
 
-// defaultFreshnessHalfLifeDays 是新鲜度的默认半衰期天数。
-const defaultFreshnessHalfLifeDays = 30
-
-// freshnessScore 按上架时间计算新鲜度。
-//
-// 半衰期减半代表新鲜度减半；没有上架时间的条目按 0 计。
-func freshnessScore(item model.Item, now time.Time, halfLifeDays int) float64 {
+func (ix *Index) freshnessScoreOrdinal(ordinal int, item model.Item, nowUnix int64, halfLifeDays int) float64 {
 	if halfLifeDays <= 0 {
 		halfLifeDays = defaultFreshnessHalfLifeDays
 	}
-	created := time.Time{}
-	if value := strings.TrimSpace(item.DateCreated); value != "" {
-		if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-			created = parsed
-		}
+	var createdUnix int64
+	if ordinal >= 0 && ordinal < len(ix.itemCreatedUnix) {
+		createdUnix = ix.itemCreatedUnix[ordinal]
+	} else {
+		createdUnix = itemCreatedUnixSeconds(&item)
 	}
-	if created.IsZero() && item.UpdatedAt > 0 {
-		created = time.Unix(item.UpdatedAt, 0)
-	}
-	if created.IsZero() {
+	if createdUnix <= 0 {
 		return 0
 	}
-	days := now.Sub(created).Hours() / 24
+	days := float64(nowUnix-createdUnix) / 86400.0
 	if days <= 0 {
 		return 1
 	}
 	return math.Pow(0.5, days/float64(halfLifeDays))
 }
+
+// defaultFreshnessHalfLifeDays 是新鲜度的默认半衰期天数。
+const defaultFreshnessHalfLifeDays = 30
 
 // buildTasteProfile 把种子条目聚合成口味画像，并返回有效种子的 ordinal。
 func (ix *Index) buildTasteProfile(seeds []RecommendSeed) (*tasteProfile, []int) {
@@ -465,7 +472,7 @@ func (ix *Index) buildProfileVector(block featureBlock, ordinals []int, weights 
 }
 
 // recommendCandidateOrdinals 返回参与推荐的候选条目 ordinal。
-func (ix *Index) recommendCandidateOrdinals(seedOrdinals []int, options RecommendOptions) []int {
+func (ix *Index) recommendCandidateOrdinals(seedOrdinals []int, options RecommendOptions, cf *compiledFeedback) []int {
 	seeds := make(map[int]struct{}, len(seedOrdinals))
 	for _, ordinal := range seedOrdinals {
 		seeds[ordinal] = struct{}{}
@@ -497,11 +504,14 @@ func (ix *Index) recommendCandidateOrdinals(seedOrdinals []int, options Recommen
 		if ix.removed.contains(ordinal) {
 			continue
 		}
-		item := ix.items[ordinal]
-		if item.IsTVContainer() {
+		if _, ok := seeds[ordinal]; ok {
 			continue
 		}
-		if _, ok := seeds[ordinal]; ok {
+		if library != nil && !library.contains(ordinal) {
+			continue
+		}
+		item := ix.items[ordinal]
+		if item.IsTVContainer() {
 			continue
 		}
 		if options.Exclude != nil {
@@ -509,10 +519,7 @@ func (ix *Index) recommendCandidateOrdinals(seedOrdinals []int, options Recommen
 				continue
 			}
 		}
-		if options.Feedback.IsHiddenItem(item) {
-			continue
-		}
-		if library != nil && !library.contains(ordinal) {
+		if cf != nil && cf.isHidden(ordinal, item) {
 			continue
 		}
 		ordinals = append(ordinals, ordinal)
@@ -520,83 +527,46 @@ func (ix *Index) recommendCandidateOrdinals(seedOrdinals []int, options Recommen
 	return ordinals
 }
 
-// seedMatchCounts 统计每个候选与多少个种子共享题材、标签、演员、系列或工作室。
-func (ix *Index) seedMatchCounts(profile *tasteProfile, seedOrdinals []int, candidates []int) map[int]int {
-	counts := make(map[int]int, len(candidates))
-	if len(seedOrdinals) == 0 {
+// seedMatchCounts 利用倒排位图统计每个候选与多少个种子共享题材、标签、演员、系列或工作室。
+func (ix *Index) seedMatchCounts(seedOrdinals []int) []int32 {
+	counts := make([]int32, len(ix.items))
+	if len(seedOrdinals) == 0 || ix.bitWords == 0 {
 		return counts
 	}
-	tagSeeds := map[string]bitset{}
-	genreSeeds := map[string]bitset{}
-	actorSeeds := map[string]bitset{}
-	seriesSeeds := map[string]bitset{}
-	studioSeeds := map[string]bitset{}
-	add := func(index map[string]bitset, key string, position int) {
-		if key == "" {
-			return
-		}
-		set, ok := index[key]
-		if !ok {
-			set = makeBitset(len(seedOrdinals))
-			index[key] = set
-		}
-		set.set(position)
-	}
-	for position, ordinal := range seedOrdinals {
-		item := ix.items[ordinal]
-		for _, key := range normalizedKeys(item.Tags) {
-			add(tagSeeds, key, position)
-		}
-		for _, key := range normalizedKeys(item.Genres) {
-			add(genreSeeds, key, position)
-		}
-		for _, actor := range ix.actorsOf(item) {
-			add(actorSeeds, actor, position)
-		}
-		add(seriesSeeds, normalizeValue(item.Series), position)
-		for _, studio := range item.Studios {
-			add(studioSeeds, normalizeValue(studio), position)
-		}
-	}
-
-	buffer := makeBitset(len(seedOrdinals))
-	for _, ordinal := range candidates {
-		item := ix.items[ordinal]
-		for key := range buffer {
-			buffer[key] = 0
-		}
-		found := false
-		for _, key := range normalizedKeys(item.Tags) {
-			if set, ok := tagSeeds[key]; ok {
-				buffer.union(set)
-				found = true
+	union := make(bitset, ix.bitWords)
+	for _, seedOrdinal := range seedOrdinals {
+		clear(union)
+		seed := ix.items[seedOrdinal]
+		for _, key := range ix.tagsOfOrdinal(seedOrdinal) {
+			if posting := ix.tagBits[key]; posting != nil {
+				posting.unionInto(union)
 			}
 		}
-		for _, key := range normalizedKeys(item.Genres) {
-			if set, ok := genreSeeds[key]; ok {
-				buffer.union(set)
-				found = true
+		for _, key := range ix.genresOfOrdinal(seedOrdinal) {
+			if set := ix.genreBits[key]; set != nil {
+				union.union(set)
 			}
 		}
-		for _, actor := range ix.actorsOf(item) {
-			if set, ok := actorSeeds[actor]; ok {
-				buffer.union(set)
-				found = true
+		for _, actor := range ix.itemActorsNorm[seedOrdinal] {
+			if posting := ix.actorBits[actor]; posting != nil {
+				posting.unionInto(union)
 			}
 		}
-		if set, ok := seriesSeeds[normalizeValue(item.Series)]; ok {
-			buffer.union(set)
-			found = true
-		}
-		for _, studio := range item.Studios {
-			if set, ok := studioSeeds[normalizeValue(studio)]; ok {
-				buffer.union(set)
-				found = true
+		if series := normalizeValue(seed.Series); series != "" {
+			if set := ix.seriesBits[series]; set != nil {
+				union.union(set)
 			}
 		}
-		if found {
-			counts[ordinal] = buffer.count()
+		for _, studio := range seed.Studios {
+			if posting := ix.studioBits[normalizeValue(studio)]; posting != nil {
+				posting.unionInto(union)
+			}
 		}
+		union.forEach(func(ordinal int) {
+			if ordinal < len(counts) {
+				counts[ordinal]++
+			}
+		})
 	}
 	return counts
 }
@@ -752,6 +722,35 @@ func (ix *Index) duplicateOfSeeds(ordinal int, seedHashes [][]uint64) bool {
 	return false
 }
 
+func (ix *Index) profileCastSimilarityOrdinal(ordinal int, item model.Item, weights map[string]float64, seen map[string]struct{}) float64 {
+	if len(weights) == 0 {
+		return 0
+	}
+	if ordinal >= 0 && ordinal < len(ix.itemActorsNorm) {
+		actors := ix.itemActorsNorm[ordinal]
+		if len(actors) == 0 {
+			return 0
+		}
+		score := 0.0
+		for _, pid := range actors {
+			weight, ok := weights[pid]
+			if !ok {
+				continue
+			}
+			frequency := len(ix.actorItems[pid])
+			if frequency <= 0 {
+				frequency = 1
+			}
+			score += weight / float64(frequency)
+		}
+		if score <= 0 {
+			return 0
+		}
+		return 1 - math.Exp(-score)
+	}
+	return ix.profileCastSimilarity(item, weights, seen)
+}
+
 // profileCastSimilarity 计算候选与画像的共同演员得分。
 //
 // 演员稀有度与画像覆盖度共同决定贡献：只出现在少数种子里的演员影响更小。
@@ -783,6 +782,45 @@ func (ix *Index) profileCastSimilarity(item model.Item, weights map[string]float
 		return 0
 	}
 	return 1 - math.Exp(-score)
+}
+
+func (ix *Index) profileSeriesStudioOrdinal(ordinal int, item model.Item, series map[string]float64, studios map[string]float64) float64 {
+	score := 0.0
+	if len(series) > 0 {
+		key := ""
+		if ordinal >= 0 && ordinal < len(ix.itemSeriesNorm) {
+			key = ix.itemSeriesNorm[ordinal]
+		} else {
+			key = normalizeValue(item.Series)
+		}
+		if key != "" {
+			if weight, ok := series[key]; ok {
+				score += 0.5 * weight
+			}
+		}
+	}
+	if len(studios) > 0 {
+		if ordinal >= 0 && ordinal < len(ix.itemStudiosNorm) {
+			for _, key := range ix.itemStudiosNorm[ordinal] {
+				if weight, ok := studios[key]; ok {
+					score += 0.5 * weight
+					break
+				}
+			}
+		} else {
+			for _, studio := range item.Studios {
+				key := normalizeValue(studio)
+				if key == "" {
+					continue
+				}
+				if weight, ok := studios[key]; ok {
+					score += 0.5 * weight
+					break
+				}
+			}
+		}
+	}
+	return score
 }
 
 // profileSeriesStudio 计算候选与画像的同系列、同工作室得分。
@@ -843,10 +881,17 @@ func profileKeyCosine(candidateKeys []string, weights map[string]float64, idf ma
 //
 // 调用方保证画像向量非空且槽位有效；特征槽本身可能没有向量。
 func cosineProfile(block featureBlock, profile []float32, slot int) float64 {
-	vector := block.at(slot)
-	if len(vector) == 0 {
+	if slot < 0 || slot >= len(block.lengths) {
 		return 0
 	}
+	length := int(block.lengths[slot])
+	if length <= 0 {
+		return 0
+	}
+	if len(profile) == length && block.norms[slot] > 0 && len(block.unitValues) > 0 {
+		return dotUnit32(profile, block.unitAt(slot))
+	}
+	vector := block.at(slot)
 	size := min(len(profile), len(vector))
 	dot, profileNorm, candidateNorm := 0.0, 0.0, 0.0
 	for index := 0; index < size; index++ {

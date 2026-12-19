@@ -2,11 +2,9 @@ package api
 
 import (
 	"net/http"
-	"path/filepath"
 	"sync"
 	"time"
 
-	"vfast/internal/feature"
 	"vfast/internal/transcode"
 )
 
@@ -66,15 +64,8 @@ func (s *Server) handlePlaybackCache(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeInternal)
 		return
 	}
-	trickplayBytes, err := feature.TrickplayDiskCacheUsage(filepath.Join(s.cfg.DataDir, "cache", "trickplay"), ctx, clean)
-	if err != nil {
-		s.log.Warn("trickplay cache operation failed", "error", err)
-		respondError(w, CodeInternal)
-		return
-	}
 	respondOK(w, map[string]int64{
 		"transcode_bytes": transcodeBytes,
 		"thumbnail_bytes": thumbnailBytes,
-		"trickplay_bytes": trickplayBytes,
 	})
 }

@@ -1,19 +1,28 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"vfast/internal/catalog"
 	"vfast/internal/index"
 	"vfast/internal/model"
 	"vfast/internal/userstore"
 )
 
-const relatedLimitMaximum = 200
+const (
+	relatedLimitMaximum     = 200
+	changesRawCacheMaxBytes = 4 << 20
+)
 
 // itemView 在条目上附加元数据完整度信息。
 type itemView struct {
@@ -90,6 +99,10 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		respondError(w, code)
 		return
 	}
+	cursorParam := query.Get("cursor")
+	if cursorParam == "" && s.checkReadETag(w, r, ix, filters.userID != "", filters.userID) {
+		return
+	}
 	withTotal := query.Has("offset") || query.Get("with_total") == "true"
 	page, err := ix.Items(index.Query{
 		IDs:        splitCSV(query.Get("ids")),
@@ -104,7 +117,7 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		Sort:       query.Get("sort"),
 		Order:      query.Get("order"),
 		Limit:      limit,
-		Cursor:     query.Get("cursor"),
+		Cursor:     cursorParam,
 		Offset:     offset,
 		Match:      filters.match,
 		OrderKey:   filters.orderKey,
@@ -116,6 +129,9 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		respondError(w, CodeInternal)
+		return
+	}
+	if cursorParam != "" && s.checkReadETag(w, r, ix, filters.userID != "", filters.userID) {
 		return
 	}
 	items := viewItems(page.Items)
@@ -204,6 +220,7 @@ func (s *Server) handleItem(w http.ResponseWriter, r *http.Request) {
 // 权限：read。返回条目、演职人员、相似条目与相似人物；limit 默认 20。
 // 条目不存在返回 1200，limit 非法返回 1001。
 func (s *Server) handleItemRelated(w http.ResponseWriter, r *http.Request) {
+	markDeprecated(w, "/api/v1/items/{id}/similar")
 	ix := s.currentIndex()
 	if ix == nil {
 		respondError(w, CodeInternal)
@@ -309,6 +326,9 @@ func (s *Server) handlePeople(w http.ResponseWriter, r *http.Request) {
 			respondError(w, CodeInternal)
 			return
 		}
+	}
+	if query.Get("cursor") == "" && s.checkReadETag(w, r, ix, userID != "", userID) {
+		return
 	}
 	var allowedByItems map[string]struct{}
 	var movieCounts map[string]int
@@ -843,11 +863,203 @@ func parseRelatedLimit(raw string, fallback int) (int, int) {
 	return value, CodeOK
 }
 
+type changesIndexMirror struct {
+	ix       *index.Index
+	writeSeq uint64
+	revision int64
+}
+
+type changesZeroCache struct {
+	writeSeq     uint64
+	nextRevision int64
+	rawJSON      []byte
+	gzipJSON     []byte
+}
+
+func (s *Server) cachedChangesZero(writeSeq uint64, nextRevision int64) *changesZeroCache {
+	s.changesCacheMu.RLock()
+	cached := s.changesCache
+	s.changesCacheMu.RUnlock()
+	if cached != nil && cached.writeSeq == writeSeq && cached.nextRevision == nextRevision {
+		return cached
+	}
+	return nil
+}
+
+func (s *Server) setCachedChangesZero(entry *changesZeroCache) {
+	s.changesCacheMu.Lock()
+	s.changesCache = entry
+	s.changesCacheMu.Unlock()
+}
+
+func encodeChangesZeroCache(writeSeq uint64, page catalog.ChangePage) (*changesZeroCache, error) {
+	var rawBuf bytes.Buffer
+	if err := json.NewEncoder(&rawBuf).Encode(envelope{
+		Code: CodeOK,
+		Data: map[string]interface{}{
+			"items":         viewItems(page.Items),
+			"next_revision": page.NextRevision,
+		},
+		Message: "ok",
+	}); err != nil {
+		return nil, err
+	}
+	raw := rawBuf.Bytes()
+	var gzBuf bytes.Buffer
+	gzw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gzw.Write(raw); err != nil {
+		_ = gzw.Close()
+		return nil, err
+	}
+	if err := gzw.Close(); err != nil {
+		return nil, err
+	}
+	entry := &changesZeroCache{
+		writeSeq:     writeSeq,
+		nextRevision: page.NextRevision,
+		gzipJSON:     gzBuf.Bytes(),
+	}
+	// 大体积全量变更只在内存保留约 5:1 压缩后的 gzip 负载，避免常驻几十 MB 原始 JSON。
+	if len(raw) <= changesRawCacheMaxBytes {
+		entry.rawJSON = raw
+	}
+	return entry, nil
+}
+
+func writeCachedChangesZero(w http.ResponseWriter, r *http.Request, entry *changesZeroCache) bool {
+	if acceptsGzip(r.Header.Get("Accept-Encoding")) && len(entry.gzipJSON) > 0 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		addVaryHeader(w.Header(), "Accept-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(entry.gzipJSON)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(entry.gzipJSON)
+		}
+		return true
+	}
+	if len(entry.rawJSON) > 0 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		addVaryHeader(w.Header(), "Accept-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(entry.rawJSON)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(entry.rawJSON)
+		}
+		return true
+	}
+	if len(entry.gzipJSON) > 0 {
+		gzr, err := gzip.NewReader(bytes.NewReader(entry.gzipJSON))
+		if err != nil {
+			return false
+		}
+		defer gzr.Close()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		addVaryHeader(w.Header(), "Accept-Encoding")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, gzr)
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Server) lookupChangesZero(ctx context.Context) (*changesZeroCache, error) {
+	writeSeq, clean := s.store.WriteSync()
+	nextRevision, err := s.store.ChangeStateRevision(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !clean {
+		return nil, nil
+	}
+	cached := s.cachedChangesZero(writeSeq, nextRevision)
+	if cached == nil {
+		return nil, nil
+	}
+	seqAfter, cleanAfter := s.store.WriteSync()
+	if !cleanAfter || seqAfter != writeSeq {
+		return nil, nil
+	}
+	return cached, nil
+}
+
+func (s *Server) loadOrBuildChangesZero(ctx context.Context, ix *index.Index) (*changesZeroCache, catalog.ChangePage, error) {
+	if cached, err := s.lookupChangesZero(ctx); err != nil {
+		return nil, catalog.ChangePage{}, err
+	} else if cached != nil {
+		return cached, catalog.ChangePage{}, nil
+	}
+	s.changesBuildMu.Lock()
+	defer s.changesBuildMu.Unlock()
+	if cached, err := s.lookupChangesZero(ctx); err != nil {
+		return nil, catalog.ChangePage{}, err
+	} else if cached != nil {
+		return cached, catalog.ChangePage{}, nil
+	}
+	zero := int64(0)
+	page, seqBefore, cacheable, err := s.changesPage(ctx, ix, &zero, 0)
+	if err != nil {
+		return nil, catalog.ChangePage{}, err
+	}
+	entry, encErr := encodeChangesZeroCache(seqBefore, page)
+	if encErr != nil {
+		return nil, page, nil
+	}
+	if cacheable {
+		seqAfter, cleanAfter := s.store.WriteSync()
+		if cleanAfter && seqAfter == seqBefore {
+			s.setCachedChangesZero(entry)
+		}
+	}
+	return entry, page, nil
+}
+
+func (s *Server) changesPage(ctx context.Context, ix *index.Index, afterRevision *int64, since int64) (catalog.ChangePage, uint64, bool, error) {
+	seqBefore, cleanBefore := s.store.WriteSync()
+	nextRevision, err := s.store.ChangeStateRevision(ctx)
+	if err != nil {
+		return catalog.ChangePage{}, 0, false, err
+	}
+	if afterRevision != nil && *afterRevision >= nextRevision {
+		seqAfter, cleanAfter := s.store.WriteSync()
+		cacheable := cleanBefore && cleanAfter && seqBefore == seqAfter
+		return catalog.ChangePage{Items: []model.Item{}, NextRevision: nextRevision}, seqBefore, cacheable, nil
+	}
+	mirror := s.changesMirror.Load()
+	if cleanBefore && mirror != nil && mirror.ix == ix && mirror.writeSeq == seqBefore && mirror.revision == nextRevision {
+		seqNow, cleanNow := s.store.WriteSync()
+		if cleanNow && seqNow == seqBefore {
+			var items []model.Item
+			if afterRevision != nil {
+				items = ix.ChangesAfterRevision(*afterRevision)
+			} else {
+				items = ix.ChangesInclusive(since)
+			}
+			return catalog.ChangePage{Items: items, NextRevision: nextRevision}, seqBefore, true, nil
+		}
+	}
+	page, err := s.store.Changes(ctx, afterRevision, since)
+	if err != nil {
+		return catalog.ChangePage{}, 0, false, err
+	}
+	seqAfter, cleanAfter := s.store.WriteSync()
+	cacheable := cleanBefore && cleanAfter && seqBefore == seqAfter
+	return page, seqBefore, cacheable, nil
+}
+
 // handleChanges 处理 GET /api/v1/changes。
 //
 // 权限：read。after_revision 是精确的无重复游标；旧 since 参数按 Unix
 // 秒包含式返回，宁可重复也不漏掉同秒更新。响应始终包含 next_revision。
 func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("since") != "" && r.URL.Query().Get("after_revision") == "" {
+		markDeprecated(w, "/api/v1/changes?after_revision=0")
+	}
 	ix := s.currentIndex()
 	if ix == nil {
 		respondError(w, CodeInternal)
@@ -871,7 +1083,22 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		}
 		afterRevision = &revision
 	}
-	page, err := s.store.Changes(r.Context(), afterRevision, since)
+	if afterRevision != nil && *afterRevision == 0 {
+		entry, fallbackPage, err := s.loadOrBuildChangesZero(r.Context(), ix)
+		if err != nil {
+			respondError(w, CodeInternal)
+			return
+		}
+		if entry != nil && writeCachedChangesZero(w, r, entry) {
+			return
+		}
+		respondOK(w, map[string]interface{}{
+			"items":         viewItems(fallbackPage.Items),
+			"next_revision": fallbackPage.NextRevision,
+		})
+		return
+	}
+	page, _, _, err := s.changesPage(r.Context(), ix, afterRevision, since)
 	if err != nil {
 		respondError(w, CodeInternal)
 		return

@@ -49,6 +49,7 @@ func (s *Server) handleNativePersonMetadata(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.applyItemMutation(index.Mutation{Person: &updated})
+	s.thumbnails.EvictItem(personThumbnailCacheKey(updated.ID))
 	respondOK(w, updated)
 }
 

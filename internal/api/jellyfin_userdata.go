@@ -40,6 +40,7 @@ func (s *Server) handleJellyfinUserDataGet(w http.ResponseWriter, r *http.Reques
 		jellyfinError(w, http.StatusInternalServerError, "failed to read user data")
 		return
 	}
+	s.publishUserDataChanged(user.ID, itemID, value)
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinUserDataFromModel(value))
 }
 
@@ -100,6 +101,7 @@ func (s *Server) handleJellyfinUserDataPost(w http.ResponseWriter, r *http.Reque
 		jellyfinError(w, http.StatusInternalServerError, "failed to save user data")
 		return
 	}
+	s.publishUserDataChanged(user.ID, itemID, value)
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinUserDataFromModel(value))
 }
 
@@ -128,6 +130,7 @@ func (s *Server) handleJellyfinFavorite(w http.ResponseWriter, r *http.Request) 
 		jellyfinError(w, http.StatusInternalServerError, "failed to read user data")
 		return
 	}
+	s.publishUserDataChanged(user.ID, itemID, value)
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinUserDataFromModel(value))
 }
 
@@ -152,5 +155,6 @@ func (s *Server) handleJellyfinPlayed(w http.ResponseWriter, r *http.Request) {
 		jellyfinError(w, http.StatusInternalServerError, "failed to update played state")
 		return
 	}
+	s.publishUserDataChanged(user.ID, itemID, value)
 	jellyfinWriteJSON(w, http.StatusOK, jellyfinUserDataFromModel(value))
 }

@@ -53,6 +53,37 @@ type apiDocDetail struct {
 type apiRouteDoc struct {
 	apiRouteSummary
 	apiDocDetail
+	Deprecated      bool   `json:"deprecated,omitempty"`
+	Successor       string `json:"successor,omitempty"`
+	DeprecationNote string `json:"deprecation_note,omitempty"`
+}
+
+type routeDeprecation struct {
+	Successor string
+	Note      string
+}
+
+var deprecatedNativeRoutes = map[string]routeDeprecation{
+	"GET /api/v1/items/{id}/related": {
+		Successor: "/api/v1/items/{id}/similar",
+		Note:      "早期打包接口，不支持库过滤、个人评分与特征权重；请改用 /api/v1/items/{id}/similar、/api/v1/items/{id}/recommendations 与 /api/v1/people/{id}/related。",
+	},
+	"GET /api/v1/playback/statistics": {
+		Successor: "/api/v1/stats/watch",
+		Note:      "早期观看时长子集接口；请改用更完整且支持按库与时区聚合的 /api/v1/stats/watch。",
+	},
+	"GET /api/v1/movies": {
+		Successor: "/api/v1/items?type=Movie",
+		Note:      "仅保留用于内置管理页兼容；客户端列表查询请改用原生游标分页接口 GET /api/v1/items?type=Movie。",
+	},
+	"PUT /api/v1/movies/{id}": {
+		Successor: "/api/v1/items/{id}/user-data",
+		Note:      "仅保留用于内置管理页兼容；客户端请改用 PUT /api/v1/items/{id}/user-data 或 PUT /api/v1/items/{id}/metadata。",
+	},
+	"GET /api/v1/overview": {
+		Successor: "/api/v1/home",
+		Note:      "全库遍历聚合，仅限内置管理台仪表盘偶发加载，勿用于客户端高频轮询；客户端请改用 /api/v1/home 与 /api/v1/stats/watch。",
+	},
 }
 
 func apiDocumentation() []apiRouteDoc {
@@ -60,10 +91,12 @@ func apiDocumentation() []apiRouteDoc {
 		{"GET", "/health", "原生", "健康检查", "无", "", "", "status、条目数、分析数、最近扫描时间", "已实现"},
 		{"GET", "/admin", "原生", "管理页面", "页面内令牌", "", "", "HTML", "已实现"},
 		{"GET", "/api/v1/status", "原生", "服务与索引状态", "read", "", "", "版本、运行时长、类型分布、索引版本", "已实现"},
+		{"GET", "/api/v1/metrics", "原生", "服务运行指标与 P50/P95/P99 延迟遥测", "read", "", "", "请求量、状态码分布、延迟分位、Top 路由、缓存命中与 Go 运行时内存", "已实现"},
 		{"GET", "/api/v1/overview", "原生", "管理台概览统计", "read", "user_id", "", "类型、人物、标签、厂商、年份、评分、时长、媒体库与行为统计", "已实现"},
 		{"GET", "/api/v1/home", "原生", "首页跨库聚合", "read", "user_id、library、type、limit、resume_limit", "", "最近新增未看、最近播放、续播与观看统计", "已实现"},
 		{"GET", "/api/v1/discovery", "原生", "跨库四行发现推荐", "read", "user_id、library、library_id、limit、min_rating、shuffle_seed、seed_limit、max_per_actor、quality_weight、freshness_weight、freshness_half_life_days、rating_weight、feedback_weight、track", "", "已跨行去重的 daily、diverse、rewatch 与 gems 推荐", "已实现"},
 		{"GET", "/api/v1/search", "原生", "跨库全局搜索", "read", "q、library、type、person_type、user_id、item_limit、movie_limit、person_limit、actor_limit", "", "按匹配度排序的影片与人物（含库内片数）", "已实现"},
+		{"POST", "/api/v1/search/by-image", "原生", "以图搜片（零模型视觉+pHash）", "read", "library、user_id、limit", `{"image":"<base64>","library":"movies","limit":20}`, "按视觉与帧感知哈希匹配的影片、相似分与匹配帧位置", "已实现"},
 		{"GET", "/api/v1/users", "原生", "可记录观看数据的用户", "read", "", "", "本地与 Jellyfin 历史同步用户", "已实现"},
 		{"GET", "/api/v1/movies", "原生", "影片观看记录", "read", "user_id、library、q、year、genre、studio、tag、watched、favorite、resume、rating、min_rating、max_rating、sort、order、limit、offset", "", "影片条目、用户数据、进度与汇总", "已实现"},
 		{"GET", "/api/v1/movies/stale", "原生", "久未观看且低最爱画像匹配影片", "read", "user_id、library、inactive_days、include_never_played、exclude_favorites、exclude_favorite_actors、max_affinity、profile_source、q、sort、order、limit、offset", "", "长时间未观看且与最爱画像亲和度较低的影片、可回收空间与原因", "已实现"},
@@ -104,6 +137,7 @@ func apiDocumentation() []apiRouteDoc {
 		{"PUT", "/api/v1/library-settings/{id}", "原生", "保存媒体库设置", "write Bearer", "id", "name、enabled、roots、cover_mode", "{code,data,message}", "已实现"},
 		{"DELETE", "/api/v1/library-settings/{id}", "原生", "删除媒体库及派生数据", "write Bearer", "id", "", "不删除媒体文件", "已实现"},
 		{"POST", "/api/v1/scan", "原生", "启动扫描", "write", "", "library 或 library_id", "扫描任务", "已实现"},
+		{"POST", "/api/v1/scan/paths", "原生", "同步增量扫描指定路径", "write", "", `{"library":"movies","paths":["/media/Movies/ABC-123"]}`, "仅扫描指定目录或文件并同步更新内存索引，返回 stats、changed_ids、removed_ids 与 items", "已实现"},
 		{"GET", "/api/v1/scan/{taskId}", "原生", "扫描任务状态", "read", "taskId", "", "阶段、进度、统计与错误", "已实现"},
 		{"GET", "/api/v1/items", "原生", "条目查询", "read", "library、type、year、genre、tag、studio、person、person_ids、person_name、person_type、favorite_actors_only、q、user_id、favorite、played、sort、order、limit、cursor、offset", "", "条目列表与游标", "已实现"},
 		{"GET", "/api/v1/items/{id}", "原生", "条目详情", "read", "id", "", "条目、缺失字段与完整度", "已实现"},
@@ -136,19 +170,15 @@ func apiDocumentation() []apiRouteDoc {
 		{"GET", "/api/v1/smart-playlists/{id}/items", "原生", "求值智能片单影片", "read", "id、user_id、sort、order、limit、offset", "", "实时求值后的影片列表与总数", "已实现"},
 		{"POST", "/api/v1/playback/report", "原生", "统一播放上报", "write Bearer", "", "event=start|progress|ping|stop、play_session_id、item_id、position_ticks、is_paused、play_method、playlist_item_id、device_id、client、user_id、recommendation", "事件与会话 ID", "已实现"},
 		{"POST", "/api/v1/items/{id}/playback", "原生", "播放协商", "read", "id", "media_source_id、direct_play_containers、allow_transcode、video_codecs、audio_codecs、max_width、max_height、max_bitrate", "播放方式、HLS 地址、媒体源与外挂字幕", "已实现"},
+		{"POST", "/api/v1/items/{id}/prewarm", "原生", "播放与封面预热", "read", "id", "media_source_id、warm_thumbnail", "缓存 MP4 moov hvc1 偏移与 480px 主图缩略图", "已实现"},
 		{"GET", "/api/v1/items/{id}/stream", "原生", "直放视频流", "read", "id、media_source_id", "", "200/206 视频字节，Range/If-Modified-Since", "已实现"},
 		{"GET", "/api/v1/items/{id}/master.m3u8", "原生", "HLS 主播放列表", "read", "id、media_source_id、play_session_id、video_codec、audio_codec、audio_stream_index、subtitle_stream_index、max_width、max_height、segment_length、allow_video_stream_copy", "", "HLS Master M3U8 与媒体流", "已实现"},
 		{"GET", "/api/v1/items/{id}/hls/{sessionId}/{file}", "原生", "HLS 切片与列表", "read", "id、sessionId、file", "", "main.m3u8 或 TS 切片", "已实现"},
 		{"GET", "/api/v1/items/{id}/subtitles", "原生", "字幕轨列表", "read", "id、media_source_id", "", "外挂与内嵌字幕轨清单及提取地址", "已实现"},
 		{"POST", "/api/v1/items/{id}/subtitles", "原生", "上传外挂字幕", "write Bearer", "id", "media_source_id、language、format、content、overwrite", "写入影片目录的字幕路径与索引信息", "已实现"},
 		{"GET", "/api/v1/items/{id}/subtitles/{index}", "原生", "外挂及内嵌字幕", "read", "id、index、media_source_id", "", "文本字幕 WebVTT、字幕列表或 PGS SUP", "已实现"},
-		{"GET", "/api/v1/items/{id}/trickplay", "原生", "进度条预览时间轴", "read", "id", "", "含 JPEG 雪碧图坐标的 WebVTT", "已实现"},
-		{"DELETE", "/api/v1/items/{id}/trickplay", "原生", "清除条目预览图缓存", "write Bearer", "id", "", "evicted", "已实现"},
-		{"GET", "/api/v1/items/{id}/trickplay/{file}", "原生", "进度条预览雪碧图", "read", "id、file", "", "JPEG 图集", "已实现"},
-		{"GET", "/api/v1/trickplay/status", "原生", "雪碧图缓存与任务状态", "read", "", "", "已缓存数、缺失数、占用字节与队列状态", "已实现"},
-		{"POST", "/api/v1/trickplay/backfill", "原生", "批量预生成进度条雪碧图", "write Bearer", "", `{"library":"movies","limit":100}`, "入队数量、已缓存数与候选总数", "已实现"},
 		{"GET", "/api/v1/playback/status", "原生", "转码能力与活动会话", "read", "", "", "硬件后端、编码器与活动转码列表", "已实现"},
-		{"GET", "/api/v1/playback/cache", "原生", "读取播放缓存占用", "read", "", "", "转码、条目图片与预览图缓存字节数", "已实现"},
+		{"GET", "/api/v1/playback/cache", "原生", "读取播放缓存占用", "read", "", "", "转码与条目图片缩略图缓存字节数", "已实现"},
 		{"DELETE", "/api/v1/playback/cache", "原生", "清理闲置播放缓存", "write Bearer", "", "", "清理后剩余字节数，保留活动转码会话", "已实现"},
 		{"DELETE", "/api/v1/playback/transcodes/{sessionId}", "原生", "停止指定转码会话", "write Bearer", "sessionId", "", "stopped", "已实现"},
 		{"GET", "/api/v1/analysis/status", "原生", "特征分析状态", "read", "", "", "队列、特征与最近分析", "已实现"},
@@ -159,12 +189,12 @@ func apiDocumentation() []apiRouteDoc {
 		{"GET", "/api/v1/people/{id}", "原生", "人物详情与统计", "read", "id、library、user_id", "", "人物资料、可选用户数据与范围统计", "已实现"},
 		{"GET", "/api/v1/people/{id}/items", "原生", "人物作品", "read", "id、library、user_id、limit", "", "人物、作品与匹配总数", "已实现"},
 		{"GET", "/api/v1/people/{id}/related", "原生", "人物关系", "read", "id、library、user_id、include_shared_items、limit", "", "合作演员（支持共同作品与用户互动）及相似人物", "已实现"},
-		{"GET", "/api/v1/people/{id}/images/{type}", "原生", "人物图片", "read", "id、type", "", "图片二进制", "已实现"},
+		{"GET", "/api/v1/people/{id}/images/{type}", "原生", "人物图片", "read", "id、type、maxWidth、maxHeight", "", "图片二进制，支持降采样与 ETag/304", "已实现"},
 		{"GET", "/api/v1/genres", "原生", "类型标签聚合", "read", "", "", "取值与计数", "已实现"},
 		{"GET", "/api/v1/tags", "原生", "用户标签聚合", "read", "", "", "取值与计数", "已实现"},
 		{"GET", "/api/v1/studios", "原生", "工作室聚合", "read", "", "", "取值与计数", "已实现"},
 		{"GET", "/api/v1/years", "原生", "年份聚合", "read", "", "", "年份与计数", "已实现"},
-		{"GET", "/api/v1/changes", "原生", "增量变更", "read", "since", "", "变更条目", "已实现"},
+		{"GET", "/api/v1/changes", "原生", "增量变更", "read", "after_revision、since（过时）", "", "变更条目与 next_revision", "已实现"},
 		{"GET", "/api/v1/incomplete", "原生", "待补刮与元数据体检清单", "read", "library、type、issue、missing、offset、limit", "", "缺字段条目、总数与缺失维度汇总", "已实现"},
 		{"GET", "/api/v1/openapi.json", "原生", "OpenAPI 文档", "read", "", "", "OpenAPI 3 JSON", "已实现"},
 		{"GET", "/api/v1/api-docs", "原生", "管理页接口文档", "read", "", "", "接口清单", "已实现"},
@@ -197,7 +227,7 @@ func apiDocumentation() []apiRouteDoc {
 		{"DELETE", "/Items/{id}", "Jellyfin", "删除条目与媒体文件", "write", "id", "", "204", "已实现"},
 		{"GET", "/Persons", "Jellyfin", "人物目录", "read", "SearchTerm、PersonTypes、IsFavorite、EnableUserData", "", "Items、TotalRecordCount", "已实现"},
 		{"GET", "/Persons/{name}", "Jellyfin", "人物详情", "read", "name", "", "Person DTO", "已实现"},
-		{"GET", "/Persons/{name}/Images/{type}", "Jellyfin", "人物图片", "read", "name、type", "", "图片二进制", "已实现"},
+		{"GET", "/Persons/{name}/Images/{type}", "Jellyfin", "人物图片", "read", "name、type、maxWidth、maxHeight", "", "图片二进制，支持降采样", "已实现"},
 		{"GET", "/Studios", "Jellyfin", "工作室目录", "read", "StartIndex、Limit、ParentId", "", "Items、TotalRecordCount", "已实现"},
 		{"GET", "/UserItems/{itemId}/UserData", "Jellyfin", "用户数据", "read", "itemId、UserId", "", "IsFavorite、PlaybackPositionTicks、Played、PlayCount", "已实现"},
 		{"POST", "/UserItems/{itemId}/UserData", "Jellyfin", "保存播放进度", "write", "itemId、UserId", "PlaybackPositionTicks、Played、LastPlayedDate、PlayCount", "完整 UserData", "已实现"},
@@ -243,7 +273,13 @@ func apiDocumentation() []apiRouteDoc {
 		if detail.Parameters == nil {
 			detail.Parameters = []apiDocParameter{}
 		}
-		routes = append(routes, apiRouteDoc{summary, detail})
+		doc := apiRouteDoc{apiRouteSummary: summary, apiDocDetail: detail}
+		if dep, ok := deprecatedNativeRoutes[key]; ok {
+			doc.Deprecated = true
+			doc.Successor = dep.Successor
+			doc.DeprecationNote = dep.Note
+		}
+		routes = append(routes, doc)
 	}
 	return routes
 }
@@ -325,11 +361,19 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 			item = make(map[string]any)
 			paths[route.Path] = item
 		}
-		item[strings.ToLower(route.Method)] = map[string]any{
+		op := map[string]any{
 			"summary":     route.Summary,
 			"tags":        []string{route.Group},
 			"description": route.Response,
 		}
+		if route.Deprecated {
+			op["deprecated"] = true
+			op["x-vfast-successor"] = route.Successor
+			if route.DeprecationNote != "" {
+				op["x-vfast-deprecation-note"] = route.DeprecationNote
+			}
+		}
+		item[strings.ToLower(route.Method)] = op
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

@@ -218,6 +218,9 @@ func itemImageToLibraryCover(item *model.Item, img model.Image) *resolvedLibrary
 func itemAddedTimestamp(item *model.Item) int64 {
 	raw := strings.TrimSpace(item.DateCreated)
 	if raw != "" {
+		if ts, ok := parseRFC3339Fast(raw); ok {
+			return ts
+		}
 		for _, layout := range libraryCoverTimeLayouts {
 			if parsed, err := time.Parse(layout, raw); err == nil {
 				return parsed.Unix()
@@ -228,6 +231,74 @@ func itemAddedTimestamp(item *model.Item) int64 {
 		return item.UpdatedAt
 	}
 	return 0
+}
+
+func parseRFC3339Fast(s string) (int64, bool) {
+	if len(s) < 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' {
+		return 0, false
+	}
+	d2 := func(i int) (int, bool) {
+		a, b := s[i]-'0', s[i+1]-'0'
+		if a > 9 || b > 9 {
+			return 0, false
+		}
+		return int(a)*10 + int(b), true
+	}
+	y1, ok1 := d2(0)
+	y2, ok2 := d2(2)
+	mon, ok3 := d2(5)
+	day, ok4 := d2(8)
+	hr, ok5 := d2(11)
+	minVal, ok6 := d2(14)
+	sec, ok7 := d2(17)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 {
+		return 0, false
+	}
+	year := y1*100 + y2
+	if mon < 1 || mon > 12 || day < 1 || day > 31 || hr > 23 || minVal > 59 || sec > 59 {
+		return 0, false
+	}
+	pos := 19
+	if pos < len(s) && s[pos] == '.' {
+		pos++
+		digits := 0
+		for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+			pos++
+			digits++
+		}
+		if digits == 0 {
+			return 0, false
+		}
+	}
+	if pos >= len(s) {
+		return 0, false
+	}
+	tzOffset := 0
+	if s[pos] == 'Z' {
+		if pos+1 != len(s) {
+			return 0, false
+		}
+	} else if s[pos] == '+' || s[pos] == '-' {
+		if pos+6 != len(s) || s[pos+3] != ':' {
+			return 0, false
+		}
+		offH, okH := d2(pos + 1)
+		offM, okM := d2(pos + 4)
+		if !okH || !okM || offH > 23 || offM > 59 {
+			return 0, false
+		}
+		tzOffset = offH*3600 + offM*60
+		if s[pos] == '-' {
+			tzOffset = -tzOffset
+		}
+	} else {
+		return 0, false
+	}
+	t := time.Date(year, time.Month(mon), day, hr, minVal, sec, 0, time.UTC)
+	if int(t.Month()) != mon || t.Day() != day {
+		return 0, false
+	}
+	return t.Unix() - int64(tzOffset), true
 }
 
 func itemNormalizedRating(item *model.Item) float64 {
@@ -307,7 +378,12 @@ func orderLibraryCoverCandidates(libraryID string, items []*model.Item, mode str
 			break
 		}
 	}
-	filtered := make([]*model.Item, 0, len(items))
+	type coverSortable struct {
+		item   *model.Item
+		rating float64
+		added  int64
+	}
+	entries := make([]coverSortable, 0, len(items))
 	for _, item := range items {
 		if hasPrimaryType && item.Type != model.TypeMovie && item.Type != model.TypeSeries {
 			continue
@@ -317,33 +393,39 @@ func orderLibraryCoverCandidates(libraryID string, items []*model.Item, mode str
 		if !hasPoster && !hasThumb {
 			continue
 		}
-		filtered = append(filtered, item)
+		entries = append(entries, coverSortable{
+			item:   item,
+			rating: itemNormalizedRating(item),
+			added:  itemAddedTimestamp(item),
+		})
 	}
-	if len(filtered) == 0 {
+	if len(entries) == 0 {
 		return nil
 	}
 
 	switch mode {
 	case config.CoverModeTopRated:
-		sort.Slice(filtered, func(i, j int) bool {
-			ri, rj := itemNormalizedRating(filtered[i]), itemNormalizedRating(filtered[j])
-			if ri != rj {
-				return ri > rj
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].rating != entries[j].rating {
+				return entries[i].rating > entries[j].rating
 			}
-			ai, aj := itemAddedTimestamp(filtered[i]), itemAddedTimestamp(filtered[j])
-			if ai != aj {
-				return ai > aj
+			if entries[i].added != entries[j].added {
+				return entries[i].added > entries[j].added
 			}
-			return filtered[i].ID < filtered[j].ID
+			return entries[i].item.ID < entries[j].item.ID
 		})
 	default:
-		sort.Slice(filtered, func(i, j int) bool {
-			ai, aj := itemAddedTimestamp(filtered[i]), itemAddedTimestamp(filtered[j])
-			if ai != aj {
-				return ai > aj
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].added != entries[j].added {
+				return entries[i].added > entries[j].added
 			}
-			return filtered[i].ID < filtered[j].ID
+			return entries[i].item.ID < entries[j].item.ID
 		})
+	}
+
+	filtered := make([]*model.Item, len(entries))
+	for i, e := range entries {
+		filtered[i] = e.item
 	}
 
 	if mode == config.CoverModeDaily && len(filtered) > 1 {

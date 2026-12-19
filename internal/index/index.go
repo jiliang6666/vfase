@@ -86,25 +86,31 @@ type Index struct {
 	people      []model.Person
 	personIndex map[string]int
 
-	bitWords      int
-	libraryBits   map[string]bitset
-	typeBits      map[string]bitset
-	yearBits      map[int]bitset
-	genreBits     map[string]bitset
-	tagBits       map[string]*postingBits
-	studioBits    map[string]*postingBits
-	personBits    map[string]*postingBits
-	actorBits     map[string]*postingBits
-	seriesBits    map[string]bitset
-	featureBits   bitset
-	removed       bitset
-	tagNorm2      []float64
-	genreNorm2    []float64
-	featureSlots  []int32
-	visualVectors featureBlock
-	rhythmVectors featureBlock
-	audioVectors  featureBlock
-	frameHashes   phashBlock
+	bitWords        int
+	libraryBits     map[string]bitset
+	typeBits        map[string]bitset
+	yearBits        map[int]bitset
+	genreBits       map[string]bitset
+	tagBits         map[string]*postingBits
+	studioBits      map[string]*postingBits
+	personBits      map[string]*postingBits
+	actorBits       map[string]*postingBits
+	seriesBits      map[string]bitset
+	featureBits     bitset
+	removed         bitset
+	tagNorm2        []float64
+	genreNorm2      []float64
+	itemTagsNorm    [][]string
+	itemGenresNorm  [][]string
+	itemActorsNorm  [][]string
+	itemStudiosNorm [][]string
+	itemSeriesNorm  []string
+	itemCreatedUnix []int64
+	featureSlots    []int32
+	visualVectors   featureBlock
+	rhythmVectors   featureBlock
+	audioVectors    featureBlock
+	frameHashes     phashBlock
 
 	// personItems 是人物参与的全部条目；actorItems 只收录演员。
 	personItems map[string][]string
@@ -120,8 +126,10 @@ type Index struct {
 	features map[string]feature.Feature
 	weights  SimilarityWeights
 
-	haystack       map[string]string
-	peopleHaystack map[string]string
+	haystack           []string
+	peopleHaystack     []string
+	searchNgrams       map[uint64]*postingBits
+	peopleSearchNgrams map[uint64]*postingBits
 
 	orders          map[string][]sortEntry
 	ranks           map[string][]int
@@ -133,6 +141,11 @@ type Index struct {
 	lookupProvider  map[string][]int
 	updatedOrder    []int
 	incompleteOrder []int
+
+	contentTitleKeys []string
+	contentSummary   ContentStats
+	contentByLibrary map[string]ContentStats
+	recommendCache   *recommendCache
 
 	stats Stats
 }
@@ -162,32 +175,33 @@ func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []
 	}
 	buildCounter.Add(1)
 	ix := &Index{
-		version:        versionCounter.Add(1),
-		itemIndex:      make(map[string]int, len(items)),
-		personIndex:    make(map[string]int, len(people)),
-		libraryBits:    make(map[string]bitset),
-		typeBits:       make(map[string]bitset),
-		yearBits:       make(map[int]bitset),
-		genreBits:      make(map[string]bitset),
-		tagBits:        make(map[string]*postingBits),
-		studioBits:     make(map[string]*postingBits),
-		personBits:     make(map[string]*postingBits),
-		actorBits:      make(map[string]*postingBits),
-		seriesBits:     make(map[string]bitset),
-		personItems:    make(map[string][]string),
-		actorItems:     make(map[string][]string),
-		personLibs:     make(map[string]map[string]struct{}),
-		genreLabels:    make(map[string]string),
-		tagLabels:      make(map[string]string),
-		studioLabels:   make(map[string]string),
-		tagIDF:         make(map[string]float64),
-		genreIDF:       make(map[string]float64),
-		features:       make(map[string]feature.Feature),
-		weights:        DefaultSimilarityWeights().Normalized(),
-		haystack:       make(map[string]string, len(items)),
-		peopleHaystack: make(map[string]string, len(people)),
-		orders:         make(map[string][]sortEntry, 3),
-		ranks:          make(map[string][]int, 3),
+		version:            versionCounter.Add(1),
+		itemIndex:          make(map[string]int, len(items)),
+		personIndex:        make(map[string]int, len(people)),
+		libraryBits:        make(map[string]bitset),
+		typeBits:           make(map[string]bitset),
+		yearBits:           make(map[int]bitset),
+		genreBits:          make(map[string]bitset),
+		tagBits:            make(map[string]*postingBits),
+		studioBits:         make(map[string]*postingBits),
+		personBits:         make(map[string]*postingBits),
+		actorBits:          make(map[string]*postingBits),
+		seriesBits:         make(map[string]bitset),
+		personItems:        make(map[string][]string),
+		actorItems:         make(map[string][]string),
+		personLibs:         make(map[string]map[string]struct{}),
+		genreLabels:        make(map[string]string),
+		tagLabels:          make(map[string]string),
+		studioLabels:       make(map[string]string),
+		tagIDF:             make(map[string]float64),
+		genreIDF:           make(map[string]float64),
+		features:           make(map[string]feature.Feature),
+		weights:            DefaultSimilarityWeights().Normalized(),
+		searchNgrams:       make(map[uint64]*postingBits),
+		peopleSearchNgrams: make(map[uint64]*postingBits),
+		orders:             make(map[string][]sortEntry, 3),
+		ranks:              make(map[string][]int, 3),
+		recommendCache:     newRecommendCache(),
 	}
 
 	for _, value := range features {
@@ -211,6 +225,13 @@ func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []
 	sort.Slice(ix.items, func(i, j int) bool { return ix.items[i].ID < ix.items[j].ID })
 	ix.bitWords = bitsetWords(len(ix.items))
 	ix.removed = makeBitset(len(ix.items))
+	ix.haystack = make([]string, len(ix.items))
+	ix.itemTagsNorm = make([][]string, len(ix.items))
+	ix.itemGenresNorm = make([][]string, len(ix.items))
+	ix.itemActorsNorm = make([][]string, len(ix.items))
+	ix.itemStudiosNorm = make([][]string, len(ix.items))
+	ix.itemSeriesNorm = make([]string, len(ix.items))
+	ix.itemCreatedUnix = make([]int64, len(ix.items))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -224,12 +245,14 @@ func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []
 		ix.people = append(ix.people, person)
 	}
 	sort.Slice(ix.people, func(i, j int) bool { return ix.people[i].ID < ix.people[j].ID })
+	ix.peopleHaystack = make([]string, len(ix.people))
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	libraries := make(map[string]struct{})
 	types := make(map[string]int)
+	ngramScratch := make(map[uint64]struct{}, 128)
 
 	for position := range ix.items {
 		if position%256 == 0 {
@@ -333,13 +356,24 @@ func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []
 				libs[item.LibraryID] = struct{}{}
 			}
 		}
-		ix.haystack[id] = buildHaystack(item)
+		ix.haystack[position] = buildHaystack(item)
+		ix.itemTagsNorm[position], ix.itemGenresNorm[position], ix.itemActorsNorm[position], ix.itemStudiosNorm[position], ix.itemSeriesNorm[position], ix.itemCreatedUnix[position] = precomputeItemNormalizedSlices(item, ix)
+		clear(ngramScratch)
+		extractNgrams(buildItemSearchText(item), ngramScratch)
+		for gram := range ngramScratch {
+			addPosting(ix.searchNgrams, gram, position)
+		}
 	}
 
 	for position := range ix.people {
 		person := &ix.people[position]
 		ix.personIndex[person.ID] = position
-		ix.peopleHaystack[person.ID] = strings.ToLower(person.Name + " " + person.OriginalName)
+		ix.peopleHaystack[position] = strings.ToLower(person.Name + " " + person.OriginalName)
+		clear(ngramScratch)
+		extractNgrams(buildPersonSearchText(person), ngramScratch)
+		for gram := range ngramScratch {
+			addPosting(ix.peopleSearchNgrams, gram, position)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -352,6 +386,7 @@ func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []
 	ix.buildPeopleOrder()
 	ix.buildLookupTables()
 	ix.buildAggregateOrders()
+	ix.buildContentSummaries()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -359,6 +394,8 @@ func BuildWithFeaturesContext(ctx context.Context, items []model.Item, people []
 	compactPostings(ix.studioBits, ix.bitWords)
 	compactPostings(ix.personBits, ix.bitWords)
 	compactPostings(ix.actorBits, ix.bitWords)
+	compactPostings(ix.searchNgrams, ix.bitWords)
+	compactPostings(ix.peopleSearchNgrams, bitsetWords(len(ix.people)))
 	ix.buildFeatureIDF()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -491,6 +528,18 @@ func (ix *Index) Item(id string) (model.Item, bool) {
 		return model.Item{}, false
 	}
 	return ix.items[position], true
+}
+
+// ItemPtr 按 ID 返回只读条目指针，避免热路径上的整结构体拷贝。调用方不得修改返回对象。
+func (ix *Index) ItemPtr(id string) (*model.Item, bool) {
+	if ix == nil {
+		return nil, false
+	}
+	position, ok := ix.itemIndex[id]
+	if !ok {
+		return nil, false
+	}
+	return &ix.items[position], true
 }
 
 // Feature 按条目 ID 返回特征。

@@ -33,6 +33,7 @@ type watchStatisticsResponse struct {
 // actors 只统计 Actor，使用 person ID 去重，缺失时回退到姓名。每部影片的
 // 完整观看时长会分别计入该片全部演员，limit 同时限制两个列表的返回条数。
 func (s *Server) handleWatchStatistics(w http.ResponseWriter, r *http.Request) {
+	markDeprecated(w, "/api/v1/stats/watch")
 	ix := s.currentIndex()
 	if ix == nil || s.users == nil {
 		respondError(w, CodeInternal)

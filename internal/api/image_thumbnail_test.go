@@ -44,7 +44,7 @@ func TestThumbnailNativeAndJellyfinResize(t *testing.T) {
 	if err != nil || decoded.Bounds().Dx() != 2 || decoded.Bounds().Dy() != 3 {
 		t.Fatalf("width-only thumbnail = %v, %v; want 2x3", decoded, err)
 	}
-	cached, err := filepath.Glob(filepath.Join(env.srv.cfg.DataDir, "cache", "images", "*.jpg"))
+	cached, err := filepath.Glob(filepath.Join(env.srv.cfg.DataDir, "cache", "images", "*", "*.jpg"))
 	if err != nil || len(cached) == 0 {
 		t.Fatalf("thumbnail cache files = %v, %v", cached, err)
 	}
@@ -145,7 +145,7 @@ func TestThumbnailConditionalSkipsGeneration(t *testing.T) {
 	if resp.StatusCode != http.StatusNotModified {
 		t.Fatalf("conditional status = %d; want 304", resp.StatusCode)
 	}
-	cached, err := filepath.Glob(filepath.Join(env.srv.cfg.DataDir, "cache", "images", "*.jpg"))
+	cached, err := filepath.Glob(filepath.Join(env.srv.cfg.DataDir, "cache", "images", "*", "*.jpg"))
 	if err != nil {
 		t.Fatal(err)
 	}

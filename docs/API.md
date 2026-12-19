@@ -646,3 +646,18 @@ PUT /api/v1/items/{id}/user-data
 两个接口都返回 `next_cursor`，没有更多结果时该字段省略。把游标原样回传即可取下一页；游标绑定用户、种子、排除集合与权重，一旦这些变化或索引重建，游标立即失效并返回 `1006`，此时应从第一页重新开始。
 
 候选同样带 `recommendation` 对象，可直接放进 `POST /api/v1/playback/report` 的 `start` 上报，走与 `/similar` 相同的归因链路；`source_item_id` 是推荐来源条目（按条目推荐时是当前条目，按画像推荐时是与该候选最接近的已看影片）。
+
+---
+
+## 17. 已过时接口与替代方案
+
+以下接口或查询参数已存在更高性能或能力更完整的替代方案，响应会附带 RFC 9745 `Deprecation: true` 与 RFC 8288 `Link: <successor>; rel="successor-version"` 响应头，并在 `/api/v1/api-docs` 与 `/api/v1/openapi.json` 中标明 `deprecated: true`。兼容期间不会删除既有路由，但新客户端应直接接入替代接口：
+
+| 过时接口 / 参数 | 推荐替代 | 说明 |
+|---|---|---|
+| `GET /api/v1/items/{id}/related` | `GET /api/v1/items/{id}/similar`、`GET /api/v1/items/{id}/recommendations`、`GET /api/v1/people/{id}/related` | 早期静态打包接口，不支持库过滤、个人评分与零模型特征权重 |
+| `GET /api/v1/playback/statistics` | `GET /api/v1/stats/watch` | 早期观看时长子集接口；`/stats/watch` 一次返回完整分布与榜单并支持按库与时区聚合 |
+| `GET /api/v1/changes?since=<unix>` | `GET /api/v1/changes?after_revision=<rev>` | `since` 仅精确到秒且可能重复返回同秒条目；`after_revision` 为精确无重复游标 |
+| `GET /api/v1/movies` | `GET /api/v1/items?type=Movie` | 仅保留用于内置 `/admin` 页面兼容；客户端请使用原生游标分页接口 |
+| `PUT /api/v1/movies/{id}` | `PUT /api/v1/items/{id}/user-data`、`PUT /api/v1/items/{id}/metadata` | 仅保留用于内置 `/admin` 页面兼容；客户端请使用原生用户数据/元数据写入接口 |
+| `GET /api/v1/overview` | `GET /api/v1/home`、`GET /api/v1/stats/watch` | 全库遍历聚合，仅限内置 `/admin` 仪表盘偶发加载，勿用于客户端高频轮询 |

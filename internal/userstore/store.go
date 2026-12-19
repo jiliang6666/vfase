@@ -312,6 +312,7 @@ type Store struct {
 	writeMu     sync.Mutex
 	eventSeq    atomic.Uint64
 	playbackNow func() time.Time
+	dataCache   *userDataCache
 }
 
 // Open opens or creates users.db.
@@ -330,7 +331,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping users: %w", err)
 	}
-	store := &Store{db: db, readDB: db, playbackNow: time.Now}
+	store := &Store{db: db, readDB: db, playbackNow: time.Now, dataCache: newUserDataCache()}
 	trimmed := strings.TrimSpace(path)
 	if trimmed == ":memory:" || strings.HasPrefix(trimmed, "file::memory:") || strings.Contains(trimmed, "mode=memory") {
 		return store, nil
@@ -364,6 +365,7 @@ func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.dataCache.invalidateAll(true)
 	var readErr error
 	if s.readDB != nil && s.readDB != s.db {
 		readErr = s.readDB.Close()
@@ -390,6 +392,7 @@ ON CONFLICT(id) DO UPDATE SET name = excluded.name`,
 	if err != nil {
 		return fmt.Errorf("ensure default user: %w", err)
 	}
+	s.dataCache.invalidateAll(false)
 	return nil
 }
 
@@ -527,7 +530,14 @@ WHERE t.token_hash = ?`, hashToken(token)).Scan(&userID)
 
 // UserData returns a specific row, or zero-valued defaults when none exists.
 func (s *Store) UserData(ctx context.Context, userID, itemID string) (model.UserData, error) {
-	return readUserData(ctx, s.reader(), userID, itemID)
+	snap, err := s.loadUserDataSnapshot(ctx, userID)
+	if err != nil {
+		return model.UserData{}, err
+	}
+	if value, ok := snap.all[itemID]; ok {
+		return value, nil
+	}
+	return model.UserData{UserID: userID, ItemID: itemID}, nil
 }
 
 func readUserData(ctx context.Context, db interface {
@@ -558,129 +568,43 @@ WHERE user_id = ? AND item_id = ?`, userID, itemID).
 }
 
 // AllUserData returns every row for a user keyed by item ID.
+// The returned map is a shared immutable snapshot; callers must not mutate it.
 func (s *Store) AllUserData(ctx context.Context, userID string) (map[string]model.UserData, error) {
-	rows, err := s.reader().QueryContext(ctx, `
-SELECT item_id, playback_position_ticks, play_count, played, is_favorite,
-       last_played_date, updated_at,
-       COALESCE((SELECT SUM(watched_milliseconds) FROM playback_watch_intervals
-                 WHERE user_id = jellyfin_user_data.user_id AND item_id = jellyfin_user_data.item_id), 0),
-       rating_half_steps
-FROM jellyfin_user_data
-WHERE user_id = ?`, userID)
-	if err != nil {
-		return nil, fmt.Errorf("list user data: %w", err)
-	}
-	defer rows.Close()
-	result := make(map[string]model.UserData)
-	for rows.Next() {
-		var value model.UserData
-		var played, favorite int
-		var rating sql.NullInt64
-		value.UserID = userID
-		if err := rows.Scan(&value.ItemID, &value.PlaybackPositionTicks, &value.PlayCount,
-			&played, &favorite, &value.LastPlayedDate, &value.UpdatedAt, &value.WatchedMilliseconds,
-			&rating); err != nil {
-			return nil, fmt.Errorf("scan user data: %w", err)
-		}
-		value.Played = played != 0
-		value.IsFavorite = favorite != 0
-		value.Rating = ratingFromHalfSteps(rating)
-		result[value.ItemID] = value
-	}
-	return result, rows.Err()
-}
-
-func (s *Store) UserFlags(ctx context.Context, userID string) (map[string]model.UserData, error) {
-	rows, err := s.reader().QueryContext(ctx, `
-SELECT item_id, played, is_favorite, last_played_date
-FROM jellyfin_user_data
-WHERE user_id = ? AND (played != 0 OR is_favorite != 0 OR last_played_date != '')`, userID)
+	snap, err := s.loadUserDataSnapshot(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	flags := make(map[string]model.UserData)
-	for rows.Next() {
-		var value model.UserData
-		if err := rows.Scan(&value.ItemID, &value.Played, &value.IsFavorite, &value.LastPlayedDate); err != nil {
-			return nil, err
-		}
-		flags[value.ItemID] = value
-	}
-	return flags, rows.Err()
+	return snap.all, nil
 }
 
-// userDataQueryChunk 限制单条 IN 查询的条目数，避免触及 SQLite 参数上限。
+func (s *Store) UserFlags(ctx context.Context, userID string) (map[string]model.UserData, error) {
+	snap, err := s.loadUserDataSnapshot(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return snap.flags, nil
+}
+
+// userDataQueryChunk 限制单条 IN 查询的条目数，保留给测试与批量回退使用。
 const userDataQueryChunk = 400
 
-// UserDataByItemIDs 只读取指定条目在某个用户下的用户数据，避免整表加载。
-//
-// 条目按固定大小分块查询后合并；重复 ID 会被忽略，不存在的条目不会出现在结果中。
-// 即使 itemIDs 为空也会执行一次轻量查询，保持存储不可用时返回错误的既有语义。
+// UserDataByItemIDs 只读取指定条目在某个用户下的用户数据。
+// 命中内存快照时直接按需投影返回，不访问 SQLite。
 func (s *Store) UserDataByItemIDs(ctx context.Context, userID string, itemIDs []string) (map[string]model.UserData, error) {
-	unique := make([]string, 0, len(itemIDs))
-	seen := make(map[string]struct{}, len(itemIDs))
+	snap, err := s.loadUserDataSnapshot(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if len(itemIDs) == 0 || len(snap.all) == 0 {
+		return map[string]model.UserData{}, nil
+	}
+	result := make(map[string]model.UserData, min(len(itemIDs), len(snap.all)))
 	for _, itemID := range itemIDs {
 		if itemID == "" {
 			continue
 		}
-		if _, ok := seen[itemID]; ok {
-			continue
-		}
-		seen[itemID] = struct{}{}
-		unique = append(unique, itemID)
-	}
-	if len(unique) == 0 {
-		var empty int
-		if err := s.reader().QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM jellyfin_user_data WHERE user_id = ? AND 0`, userID).Scan(&empty); err != nil {
-			return nil, fmt.Errorf("list user data by ids: %w", err)
-		}
-		return map[string]model.UserData{}, nil
-	}
-
-	result := make(map[string]model.UserData, len(unique))
-	for start := 0; start < len(unique); start += userDataQueryChunk {
-		end := min(start+userDataQueryChunk, len(unique))
-		chunk := unique[start:end]
-		placeholders := strings.Repeat("?,", len(chunk))
-		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, 0, len(chunk)+1)
-		args = append(args, userID)
-		for _, itemID := range chunk {
-			args = append(args, itemID)
-		}
-		rows, err := s.reader().QueryContext(ctx, `
-SELECT item_id, playback_position_ticks, play_count, played, is_favorite,
-       last_played_date, updated_at,
-       COALESCE((SELECT SUM(watched_milliseconds) FROM playback_watch_intervals
-                 WHERE user_id = jellyfin_user_data.user_id AND item_id = jellyfin_user_data.item_id), 0),
-       rating_half_steps
-FROM jellyfin_user_data
-WHERE user_id = ? AND item_id IN (`+placeholders+`)`, args...)
-		if err != nil {
-			return nil, fmt.Errorf("list user data by ids: %w", err)
-		}
-		for rows.Next() {
-			var value model.UserData
-			var played, favorite int
-			var rating sql.NullInt64
-			value.UserID = userID
-			if err := rows.Scan(&value.ItemID, &value.PlaybackPositionTicks, &value.PlayCount,
-				&played, &favorite, &value.LastPlayedDate, &value.UpdatedAt, &value.WatchedMilliseconds,
-				&rating); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("scan user data by ids: %w", err)
-			}
-			value.Played = played != 0
-			value.IsFavorite = favorite != 0
-			value.Rating = ratingFromHalfSteps(rating)
-			result[value.ItemID] = value
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, fmt.Errorf("scan user data by ids: %w", err)
+		if value, ok := snap.all[itemID]; ok {
+			result[itemID] = value
 		}
 	}
 	return result, nil
@@ -690,7 +614,11 @@ WHERE user_id = ? AND item_id IN (`+placeholders+`)`, args...)
 func (s *Store) PutUserData(ctx context.Context, value model.UserData) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return putUserData(ctx, s.db, value)
+	if err := putUserData(ctx, s.db, value); err != nil {
+		return err
+	}
+	s.dataCache.invalidateUser(value.UserID)
+	return nil
 }
 
 func putUserData(ctx context.Context, db interface {
@@ -731,12 +659,16 @@ ON CONFLICT(user_id, item_id) DO UPDATE SET
 func (s *Store) SetFavorite(ctx context.Context, userID, itemID string, favorite bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	value, err := s.UserData(ctx, userID, itemID)
+	value, err := readUserData(ctx, s.db, userID, itemID)
 	if err != nil {
 		return err
 	}
 	value.IsFavorite = favorite
-	return putUserData(ctx, s.db, value)
+	if err := putUserData(ctx, s.db, value); err != nil {
+		return err
+	}
+	s.dataCache.invalidateUser(userID)
+	return nil
 }
 
 // PutUserDataPatch applies fields present in a playback report without erasing
@@ -810,6 +742,7 @@ func (s *Store) ApplyUserDataPatch(ctx context.Context, userID, itemID string, c
 	if err := tx.Commit(); err != nil {
 		return model.UserData{}, fmt.Errorf("commit user data patch: %w", err)
 	}
+	s.dataCache.invalidateUser(userID)
 	return value, nil
 }
 
@@ -817,7 +750,7 @@ func (s *Store) ApplyUserDataPatch(ctx context.Context, userID, itemID string, c
 func (s *Store) SetPlayed(ctx context.Context, userID, itemID string, played bool) (model.UserData, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	value, err := s.UserData(ctx, userID, itemID)
+	value, err := readUserData(ctx, s.db, userID, itemID)
 	if err != nil {
 		return model.UserData{}, err
 	}
@@ -826,6 +759,7 @@ func (s *Store) SetPlayed(ctx context.Context, userID, itemID string, played boo
 	if err := putUserData(ctx, s.db, value); err != nil {
 		return model.UserData{}, err
 	}
+	s.dataCache.invalidateUser(userID)
 	return value, nil
 }
 
@@ -1020,6 +954,9 @@ ON CONFLICT(user_id, item_id) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit playback start: %w", err)
 	}
+	if inserted > 0 {
+		s.dataCache.invalidateUser(session.UserID)
+	}
 	return nil
 }
 
@@ -1095,12 +1032,31 @@ ON CONFLICT(user_id, item_id) DO UPDATE SET
 		session.UserID, session.ItemID, max(0, session.PositionTicks), now); err != nil {
 		return fmt.Errorf("save playback progress: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.dataCache.invalidateUser(session.UserID)
+	return nil
 }
 
 // StopSession removes the active session and records its final position.
 func (s *Store) StopSession(ctx context.Context, playSessionID string, positionTicks *int64) error {
 	return s.StopUserSession(ctx, "", playSessionID, positionTicks)
+}
+
+// SessionTarget returns the (userID, itemID) associated with an active playback session.
+func (s *Store) SessionTarget(ctx context.Context, userID, playSessionID string) (string, string, bool) {
+	if s == nil || playSessionID == "" {
+		return "", "", false
+	}
+	var uid, itemID string
+	err := s.db.QueryRowContext(ctx, `
+SELECT user_id, item_id FROM jellyfin_playback_sessions
+WHERE play_session_id = ? AND (? = '' OR user_id = ?)`, playSessionID, userID, userID).Scan(&uid, &itemID)
+	if err != nil {
+		return "", "", false
+	}
+	return uid, itemID, true
 }
 
 // StopUserSession stops playback only if an existing session belongs to the supplied account.
@@ -1155,7 +1111,11 @@ ON CONFLICT(user_id, item_id) DO UPDATE SET
 		session.UserID, session.ItemID, position, now); err != nil {
 		return fmt.Errorf("save stopped position: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.dataCache.invalidateUser(session.UserID)
+	return nil
 }
 
 // PingSession refreshes an active session, returning ErrNotFound when it expired.

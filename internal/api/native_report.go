@@ -87,6 +87,9 @@ func (s *Server) handleNativePlaybackReport(w http.ResponseWriter, r *http.Reque
 			respondError(w, CodeInternal)
 			return
 		}
+		if data, dataErr := s.users.UserData(r.Context(), input.UserID, input.ItemID); dataErr == nil {
+			s.publishUserDataChanged(input.UserID, input.ItemID, data)
+		}
 	case "progress":
 		if input.PlaySessionID == "" {
 			respondError(w, CodeInvalidParam)
@@ -127,12 +130,18 @@ func (s *Server) handleNativePlaybackReport(w http.ResponseWriter, r *http.Reque
 			respondError(w, CodeInvalidParam)
 			return
 		}
+		targetUID, targetItemID, hadSession := s.users.SessionTarget(r.Context(), "", input.PlaySessionID)
 		if s.transcoder != nil {
 			s.transcoder.Stop(input.PlaySessionID)
 		}
 		if err := s.users.StopSession(r.Context(), input.PlaySessionID, input.PositionTicks); err != nil {
 			respondError(w, CodeInternal)
 			return
+		}
+		if hadSession {
+			if data, dataErr := s.users.UserData(r.Context(), targetUID, targetItemID); dataErr == nil {
+				s.publishUserDataChanged(targetUID, targetItemID, data)
+			}
 		}
 	default:
 		respondError(w, CodeInvalidParam)

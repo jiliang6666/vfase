@@ -548,14 +548,7 @@ func (s *Server) analyzeItem(ctx context.Context, itemID string) {
 	media := feature.MediaFingerprintOf(item)
 	started := time.Now().Unix()
 	extractor := s.currentExtractor()
-	entry, entryErr := s.itemTrickplayEntry(extractor, item)
-	var value feature.Feature
-	var preview feature.Trickplay
-	if entryErr == nil {
-		value, preview, err = extractor.ExtractWithTrickplay(ctx, item.Path)
-	} else {
-		value, err = extractor.Extract(ctx, item.Path)
-	}
+	value, err := extractor.Extract(ctx, item.Path)
 	if err != nil {
 		if ctx.Err() == nil {
 			if saveErr := s.analysis.SaveFailed(ctx, itemID, item.Fingerprint, started, err); saveErr != nil {
@@ -586,11 +579,6 @@ func (s *Server) analyzeItem(ctx context.Context, itemID string) {
 	if err := s.analysis.Save(ctx, value); err != nil {
 		s.log.Warn("save video feature failed", "item_id", itemID, "error", err)
 		return
-	}
-	if entryErr == nil {
-		if err := entry.Save(ctx, preview); err != nil && ctx.Err() == nil {
-			s.log.Warn("cache trickplay failed", "item_id", itemID, "error", err)
-		}
 	}
 	if err := s.analysis.DeleteJob(ctx, itemID); err != nil {
 		s.log.Warn("delete completed analysis job failed", "item_id", itemID, "error", err)

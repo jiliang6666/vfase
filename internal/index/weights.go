@@ -61,5 +61,6 @@ func (w SimilarityWeights) Normalized() SimilarityWeights {
 func (ix *Index) WithSimilarityWeights(weights SimilarityWeights) *Index {
 	view := *ix
 	view.weights = weights.Normalized()
+	view.recommendCache = newRecommendCache()
 	return &view
 }

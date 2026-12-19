@@ -241,7 +241,7 @@ func TestDiagnosticsStorageAndHealth(t *testing.T) {
 	}
 }
 
-func TestNativeSubtitlesListAndTrickplayManagement(t *testing.T) {
+func TestNativeSubtitlesListManagement(t *testing.T) {
 	env := newTestEnv(t)
 	env.scan(t)
 
@@ -386,33 +386,6 @@ func TestNativeSubtitlesListAndTrickplayManagement(t *testing.T) {
 	// Unknown source returns 0 from registerExternalSubtitleStream.
 	if got := registerExternalSubtitleStream(&item, "nonexistent-source", "/tmp/a.srt", "zh", "subrip"); got != 0 {
 		t.Fatalf("registerExternalSubtitleStream unknown source = %d, want 0", got)
-	}
-
-	// Trickplay status, backfill, delete.
-	resp, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/trickplay/status", "read-token", "")
-	if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
-		t.Fatalf("GET /api/v1/trickplay/status = %d/%d", resp.StatusCode, body.Code)
-	}
-	_, errBody = doRequest(t, http.MethodPost, env.server.URL+"/api/v1/trickplay/backfill", "admin-token", `{"library":"missing"}`)
-	if errBody.Code != CodeLibraryNotFound {
-		t.Fatalf("backfill unknown library code = %d", errBody.Code)
-	}
-	_, errBody = doRequest(t, http.MethodPost, env.server.URL+"/api/v1/trickplay/backfill", "admin-token", `{"limit":5000}`)
-	if errBody.Code != CodeOutOfRange {
-		t.Fatalf("backfill out of range code = %d", errBody.Code)
-	}
-	resp, body = doRequest(t, http.MethodPost, env.server.URL+"/api/v1/trickplay/backfill", "admin-token", `{"limit":1}`)
-	if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
-		t.Fatalf("POST /api/v1/trickplay/backfill = %d/%d", resp.StatusCode, body.Code)
-	}
-
-	resp, body = doRequest(t, http.MethodDelete, env.server.URL+"/api/v1/items/"+item.ID+"/trickplay", "admin-token", "")
-	if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
-		t.Fatalf("DELETE trickplay = %d/%d", resp.StatusCode, body.Code)
-	}
-	_, errBody = doRequest(t, http.MethodDelete, env.server.URL+"/api/v1/items/missing/trickplay", "admin-token", "")
-	if errBody.Code != CodeNotFound {
-		t.Fatalf("DELETE missing trickplay code = %d", errBody.Code)
 	}
 }
 
@@ -661,28 +634,6 @@ func TestSharedFolderDuplicateCleanupAndDiagnosticsEdgeCases(t *testing.T) {
 	if errBody.Code != CodeInvalidBody {
 		t.Fatalf("cleanup-plan trailing json = %d", errBody.Code)
 	}
-
-	// Trickplay backfill error branches & cached file detection.
-	status, errBody := doRawRequest(t, http.MethodPost, env.server.URL+"/api/v1/trickplay/backfill", "admin-token", "text/plain", strings.NewReader(`{}`))
-	if status != http.StatusUnsupportedMediaType || errBody.Code != CodeUnsupportedMedia {
-		t.Fatalf("trickplay backfill text/plain = %d/%d", status, errBody.Code)
-	}
-	_, errBody = doRequest(t, http.MethodPost, env.server.URL+"/api/v1/trickplay/backfill", "admin-token", `{"unknown":1}`)
-	if errBody.Code != CodeInvalidBody {
-		t.Fatalf("trickplay backfill unknown field = %d", errBody.Code)
-	}
-	cacheDir := filepath.Join(env.srv.cfg.DataDir, "cache", "trickplay")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cacheDir, "dummy.jpg"), []byte("jpeg"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	resp, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/trickplay/status", "read-token", "")
-	if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
-		t.Fatalf("trickplay status with cache file = %d/%d", resp.StatusCode, body.Code)
-	}
-	env.srv.clearTrickplayQueued("nonexistent")
 
 	// Backup error mapping branches.
 	if mapBackupError(nil) != CodeOK {

@@ -437,16 +437,31 @@ func (ix *Index) matchItems(q Query) bitset {
 		})
 	}
 	if terms := searchTerms(q.Query); len(terms) > 0 {
-		applyUnion(func(set bitset) {
-			for position := range ix.items {
-				if ix.removed.contains(position) {
-					continue
+		if gramSet, used := matchNgrams(ix.searchNgrams, len(ix.items), strings.ToLower(strings.TrimSpace(q.Query))); used {
+			applySet(gramSet)
+			result.forEach(func(position int) {
+				if ix.removed.contains(position) || !containsAll(ix.haystack[position], terms) {
+					result.clear(position)
 				}
-				if containsAll(ix.haystack[ix.items[position].ID], terms) {
-					set.set(position)
+			})
+		} else if result != nil {
+			result.forEach(func(position int) {
+				if ix.removed.contains(position) || !containsAll(ix.haystack[position], terms) {
+					result.clear(position)
 				}
-			}
-		})
+			})
+		} else {
+			applyUnion(func(set bitset) {
+				for position := range ix.items {
+					if ix.removed.contains(position) {
+						continue
+					}
+					if containsAll(ix.haystack[position], terms) {
+						set.set(position)
+					}
+				}
+			})
+		}
 	}
 	if q.Match != nil {
 		if result == nil {
@@ -590,10 +605,17 @@ func (ix *Index) matchPeople(q PeopleQuery) map[string]struct{} {
 	}
 	if terms := searchTerms(q.Query); len(terms) > 0 {
 		ids := make([]string, 0)
-		for position := range ix.people {
-			person := &ix.people[position]
-			if containsAll(ix.peopleHaystack[person.ID], terms) {
-				ids = append(ids, person.ID)
+		if gramSet, used := matchNgrams(ix.peopleSearchNgrams, len(ix.people), strings.ToLower(strings.TrimSpace(q.Query))); used {
+			gramSet.forEach(func(position int) {
+				if position >= 0 && position < len(ix.people) && containsAll(ix.peopleHaystack[position], terms) {
+					ids = append(ids, ix.people[position].ID)
+				}
+			})
+		} else {
+			for position := range ix.people {
+				if containsAll(ix.peopleHaystack[position], terms) {
+					ids = append(ids, ix.people[position].ID)
+				}
 			}
 		}
 		apply(ids)

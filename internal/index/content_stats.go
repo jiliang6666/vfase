@@ -22,33 +22,90 @@ var (
 	chineseEpisodePattern  = regexp.MustCompile(`第\s*\d{1,3}\s*[集话話]`)
 )
 
-// ContentSummary 返回全索引的可播放条目与标题数。
+// ContentSummary 返回全索引的可播放条目与标题数（O(1) 读取预计算结果）。
 func (ix *Index) ContentSummary() ContentStats {
-	return ix.contentSummary("")
+	if ix == nil {
+		return ContentStats{}
+	}
+	return ix.contentSummary
 }
 
-// ContentSummaryForLibrary 返回单个媒体库的可播放条目与标题数。
+// ContentSummaryForLibrary 返回单个媒体库的可播放条目与标题数（O(1) 读取预计算结果）。
 func (ix *Index) ContentSummaryForLibrary(libraryID string) ContentStats {
-	return ix.contentSummary(strings.TrimSpace(libraryID))
+	if ix == nil {
+		return ContentStats{}
+	}
+	return ix.contentByLibrary[strings.TrimSpace(libraryID)]
 }
 
-func (ix *Index) contentSummary(libraryID string) ContentStats {
-	summary := ContentStats{}
-	titleKeys := make(map[string]struct{})
-	ix.ForEachItem(func(item *model.Item) bool {
-		if libraryID != "" && item.LibraryID != libraryID {
-			return true
+func (ix *Index) buildContentSummaries() {
+	ix.contentTitleKeys = make([]string, len(ix.items))
+	for position := range ix.items {
+		if ix.removed.contains(position) {
+			continue
 		}
-		if playableType(item.Type) {
-			summary.PlayableItems++
+		if key, ok := contentTitleKey(&ix.items[position]); ok {
+			ix.contentTitleKeys[position] = key
 		}
-		if key, ok := contentTitleKey(item); ok {
-			titleKeys[key] = struct{}{}
+	}
+	ix.recomputeContentSummariesFromKeys()
+}
+
+func (ix *Index) recomputeContentSummariesFromKeys() {
+	global := ContentStats{}
+	globalSeries := make(map[string]struct{})
+	byLib := make(map[string]ContentStats, len(ix.libraryBits))
+	libSeries := make(map[string]map[string]struct{}, len(ix.libraryBits))
+
+	for position := range ix.items {
+		if ix.removed.contains(position) {
+			continue
 		}
-		return true
-	})
-	summary.Titles = len(titleKeys)
-	return summary
+		item := &ix.items[position]
+		playable := playableType(item.Type)
+		key := ""
+		if position < len(ix.contentTitleKeys) {
+			key = ix.contentTitleKeys[position]
+		}
+		if playable {
+			global.PlayableItems++
+		}
+		isMovieKey := strings.HasPrefix(key, "movie:")
+		if key != "" {
+			if isMovieKey {
+				global.Titles++
+			} else if _, seen := globalSeries[key]; !seen {
+				globalSeries[key] = struct{}{}
+				global.Titles++
+			}
+		}
+		libID := item.LibraryID
+		if libID == "" {
+			continue
+		}
+		libStats := byLib[libID]
+		if playable {
+			libStats.PlayableItems++
+		}
+		if key != "" {
+			if isMovieKey {
+				libStats.Titles++
+			} else {
+				seenMap := libSeries[libID]
+				if seenMap == nil {
+					seenMap = make(map[string]struct{})
+					libSeries[libID] = seenMap
+				}
+				if _, seen := seenMap[key]; !seen {
+					seenMap[key] = struct{}{}
+					libStats.Titles++
+				}
+			}
+		}
+		byLib[libID] = libStats
+	}
+	ix.contentSummary = global
+	ix.contentByLibrary = byLib
 }
 
 func playableType(itemType string) bool {

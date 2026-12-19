@@ -79,38 +79,53 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		respondError(w, CodeInternal)
 		return
 	}
+	if s.checkReadETag(w, r, ix, true, userID) {
+		return
+	}
 
 	type playedEntry struct {
-		item     model.Item
+		item     *model.Item
 		playedAt time.Time
 		rawDate  string
 	}
 	type latestEntry struct {
-		item      model.Item
+		item      *model.Item
 		createdAt time.Time
 		rawDate   string
 	}
+	type resumeEntry struct {
+		item *model.Item
+		ud   model.UserData
+	}
 
-	var stats homeStats
-	latestEntries := make([]latestEntry, 0, min(limit*2, 128))
-	playedEntries := make([]playedEntry, 0, min(limit*2, 128))
-
-	ix.ForEachMatch(index.Query{
+	scopeQuery := index.Query{
 		LibraryIDs: libraries,
 		Type:       itemType,
-	}, func(item *model.Item) bool {
-		stats.TotalItems++
-		ud := flags[item.ID]
+	}
+	stats := homeStats{
+		TotalItems: ix.CountMatch(scopeQuery),
+	}
+
+	playedEntries := make([]playedEntry, 0, min(limit*2, 128))
+	resumeEntries := make([]resumeEntry, 0, min(resumeLimit*2, 64))
+	for itemID, ud := range flags {
+		item, exists := ix.ItemPtr(itemID)
+		if !exists {
+			continue
+		}
+		if libSet != nil {
+			if _, ok := libSet[item.LibraryID]; !ok {
+				continue
+			}
+		}
+		if !strings.EqualFold(item.Type, itemType) {
+			continue
+		}
 		if ud.Played {
 			stats.WatchedItems++
-		} else {
-			stats.UnwatchedItems++
-			ts, rawDate := resolveItemAddedTime(*item)
-			latestEntries = append(latestEntries, latestEntry{
-				item:      *item,
-				createdAt: ts,
-				rawDate:   rawDate,
-			})
+		} else if ud.PlaybackPositionTicks > 0 {
+			stats.ResumeCount++
+			resumeEntries = append(resumeEntries, resumeEntry{item: item, ud: ud})
 		}
 		if ud.IsFavorite {
 			stats.FavoriteItems++
@@ -118,10 +133,31 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		if raw := strings.TrimSpace(ud.LastPlayedDate); raw != "" {
 			ts, _ := parseStaleTime(raw)
 			playedEntries = append(playedEntries, playedEntry{
-				item:     *item,
+				item:     item,
 				playedAt: ts,
 				rawDate:  raw,
 			})
+		}
+	}
+	stats.UnwatchedItems = max(0, stats.TotalItems-stats.WatchedItems)
+
+	latestEntries := make([]latestEntry, 0, limit+8)
+	boundaryKey := ""
+	ix.ForEachOrderedEntry(index.SortAdded, true, scopeQuery, func(item *model.Item, sortKey string) bool {
+		if flags[item.ID].Played {
+			return true
+		}
+		if len(latestEntries) >= limit && sortKey != boundaryKey {
+			return false
+		}
+		ts, rawDate := resolveItemAddedTime(*item)
+		latestEntries = append(latestEntries, latestEntry{
+			item:      item,
+			createdAt: ts,
+			rawDate:   rawDate,
+		})
+		if len(latestEntries) == limit {
+			boundaryKey = sortKey
 		}
 		return true
 	})
@@ -152,6 +188,16 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		playedEntries = playedEntries[:limit]
 	}
 
+	sort.Slice(resumeEntries, func(i, j int) bool {
+		if resumeEntries[i].ud.UpdatedAt != resumeEntries[j].ud.UpdatedAt {
+			return resumeEntries[i].ud.UpdatedAt > resumeEntries[j].ud.UpdatedAt
+		}
+		return resumeEntries[i].item.ID < resumeEntries[j].item.ID
+	})
+	if len(resumeEntries) > resumeLimit {
+		resumeEntries = resumeEntries[:resumeLimit]
+	}
+
 	buildViews := func(items []model.Item) []itemView {
 		views := viewItems(items)
 		for idx := range views {
@@ -164,46 +210,26 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 
 	latestRaw := make([]model.Item, 0, len(latestEntries))
 	for _, entry := range latestEntries {
-		latestRaw = append(latestRaw, entry.item)
+		latestRaw = append(latestRaw, *entry.item)
 	}
 	playedRaw := make([]model.Item, 0, len(playedEntries))
 	for _, entry := range playedEntries {
-		playedRaw = append(playedRaw, entry.item)
+		playedRaw = append(playedRaw, *entry.item)
 	}
 
-	resume := make([]nativeResumeItem, 0, resumeLimit)
-	err = s.users.VisitResume(r.Context(), userID, func(data model.UserData) (bool, error) {
-		item, exists := ix.Item(data.ItemID)
-		if !exists {
-			return true, nil
-		}
-		if libSet != nil {
-			if _, ok := libSet[item.LibraryID]; !ok {
-				return true, nil
-			}
-		}
-		if !strings.EqualFold(item.Type, itemType) {
-			return true, nil
-		}
-		stats.ResumeCount++
-		if len(resume) < resumeLimit {
-			view := viewItem(item)
-			canDelete := s.nativeCanDelete(r, item)
-			view.CanDelete = &canDelete
-			udCopy := data
-			view.UserData = &udCopy
-			resume = append(resume, nativeResumeItem{
-				Item:        view,
-				UserData:    data,
-				ProgressPct: nativeProgressPercent(item, data),
-			})
-		}
-		return true, nil
-	})
-	if err != nil {
-		s.log.Warn("read home resume items failed", "user_id", userID, "error", err)
-		respondError(w, CodeInternal)
-		return
+	resume := make([]nativeResumeItem, 0, len(resumeEntries))
+	for _, entry := range resumeEntries {
+		item := *entry.item
+		view := viewItem(item)
+		canDelete := s.nativeCanDelete(r, item)
+		view.CanDelete = &canDelete
+		udCopy := entry.ud
+		view.UserData = &udCopy
+		resume = append(resume, nativeResumeItem{
+			Item:        view,
+			UserData:    entry.ud,
+			ProgressPct: nativeProgressPercent(item, entry.ud),
+		})
 	}
 
 	respondOK(w, nativeHomeResponse{

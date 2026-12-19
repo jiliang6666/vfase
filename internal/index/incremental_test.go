@@ -468,7 +468,7 @@ func TestIncrementalImageOnlyUpdateSharesUnrelatedContainers(t *testing.T) {
 	}
 	if !sameMapPointer(base.itemIndex, next.itemIndex) ||
 		!sameMapPointer(base.features, next.features) ||
-		!sameMapPointer(base.haystack, next.haystack) ||
+		!sameMapPointer(base.searchNgrams, next.searchNgrams) ||
 		!sameMapPointer(base.personItems, next.personItems) ||
 		!sameMapPointer(base.lookupPaths, next.lookupPaths) ||
 		!sameMapPointer(base.orders, next.orders) ||
@@ -478,6 +478,7 @@ func TestIncrementalImageOnlyUpdateSharesUnrelatedContainers(t *testing.T) {
 		t.Fatal("image-only update copied an unrelated index map")
 	}
 	if !sameSlicePointer(base.orders[SortYear], next.orders[SortYear]) ||
+		!sameSlicePointer(base.haystack, next.haystack) ||
 		!sameSlicePointer(base.people, next.people) ||
 		sameSlicePointer(base.items, next.items) {
 		t.Fatal("image-only update copied the wrong sequence containers")

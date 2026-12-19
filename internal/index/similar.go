@@ -1,9 +1,11 @@
 package index
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 
@@ -198,11 +200,13 @@ type similarityCandidate struct {
 }
 
 // featureBlock 把一个特征通道按固定 stride 连续存放，供 ordinal 直接索引。
+// 同时预存 L2 单位化 float32 向量，使常见定长余弦直接退化为纯点积。
 type featureBlock struct {
-	stride  int
-	lengths []int32
-	norms   []float64
-	values  []float32
+	stride     int
+	lengths    []int32
+	norms      []float64
+	values     []float32
+	unitValues []float32
 }
 
 // at 返回指定特征槽的向量。
@@ -215,6 +219,18 @@ func (block featureBlock) at(slot int) []float32 {
 		return nil
 	}
 	return block.values[slot*block.stride : slot*block.stride+length]
+}
+
+// unitAt 返回指定特征槽的 L2 单位化向量。
+func (block featureBlock) unitAt(slot int) []float32 {
+	if slot < 0 || slot >= len(block.lengths) {
+		return nil
+	}
+	length := int(block.lengths[slot])
+	if length <= 0 || len(block.unitValues) == 0 {
+		return nil
+	}
+	return block.unitValues[slot*block.stride : slot*block.stride+length]
 }
 
 // phashBlock 把采样帧 pHash 连续存放，offsets 为每个特征槽的区间边界。
@@ -255,18 +271,25 @@ func (ix *Index) SimilarInLibraryFiltered(itemID string, limit int, libraryID st
 	ordinals = ix.filterSimilarOrdinals(ordinals, allowed)
 	querySlot := ix.featureSlots[queryOrdinal]
 	queryHasFeature := querySlot >= 0
-	queryTags := normalizedKeys(item.Tags)
-	queryGenres := normalizedKeys(item.Genres)
-	queryTagNorm := weightedKeysNorm2(queryTags, ix.tagIDF)
-	queryGenreNorm := weightedKeysNorm2(queryGenres, ix.genreIDF)
+	queryTags := ix.tagsOfOrdinal(queryOrdinal)
+	queryGenres := ix.genresOfOrdinal(queryOrdinal)
+	queryTagNorm := ix.tagNorm2[queryOrdinal]
+	queryGenreNorm := ix.genreNorm2[queryOrdinal]
 	queryActors := ix.actorSet(item)
 	queryStudios := studioSet(item)
+	cf := ix.compileFeedback(feedback)
 
 	candidates := make([]similarityCandidate, 0, len(ordinals))
 	seenActors := make(map[string]struct{})
+	querySeries := ""
+	if queryOrdinal >= 0 && queryOrdinal < len(ix.itemSeriesNorm) {
+		querySeries = ix.itemSeriesNorm[queryOrdinal]
+	} else {
+		querySeries = normalizeValue(item.Series)
+	}
 	for _, ordinal := range ordinals {
-		other := ix.items[ordinal]
-		if feedback.IsHiddenItem(other) {
+		other := &ix.items[ordinal]
+		if cf.isHidden(ordinal, *other) {
 			continue
 		}
 		rawRating := feedback.Ratings[other.ID]
@@ -283,9 +306,9 @@ func (ix *Index) SimilarInLibraryFiltered(itemID string, limit int, libraryID st
 				similarityAudio:        -2,
 				similarityTag:          idfCosineForKey(queryTags, ix.tagBits, ix.tagIDF, ordinal, ix.tagNorm2[ordinal], queryTagNorm),
 				similarityGenre:        idfCosineForKey(queryGenres, ix.genreBits, ix.genreIDF, ordinal, ix.genreNorm2[ordinal], queryGenreNorm),
-				similarityCast:         ix.castSimilarityWithSet(other, queryActors, seenActors),
-				similaritySeriesStudio: seriesStudioSimilarityWithSet(item, other, queryStudios),
-				similarityQuality:      qualityScore(other),
+				similarityCast:         ix.castSimilarityWithSet(ordinal, *other, queryActors, seenActors),
+				similaritySeriesStudio: ix.seriesStudioSimilarityOrdinal(ordinal, querySeries, queryStudios, other),
+				similarityQuality:      qualityScore(*other),
 				similarityRating:       ratingValue,
 				similarityFeedback:     feedbackValue,
 			},
@@ -309,28 +332,12 @@ func (ix *Index) SimilarInLibraryFiltered(itemID string, limit int, libraryID st
 			candidates[index].score = 1
 			continue
 		}
-		if penalty := feedback.PenaltyMultiplier(ix.items[candidates[index].ordinal]); penalty < 1 {
+		ordinal := candidates[index].ordinal
+		if penalty := cf.penaltyMultiplier(ordinal, &ix.items[ordinal], ix); penalty < 1 {
 			candidates[index].score *= penalty
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].duplicate != candidates[j].duplicate {
-			return candidates[i].duplicate
-		}
-		left, right := round4(candidates[i].score), round4(candidates[j].score)
-		if left != right {
-			return left > right
-		}
-		leftVisual := round4(candidates[i].values[similarityVisual])
-		rightVisual := round4(candidates[j].values[similarityVisual])
-		if leftVisual != rightVisual {
-			return leftVisual > rightVisual
-		}
-		return ix.items[candidates[i].ordinal].ID < ix.items[candidates[j].ordinal].ID
-	})
-	if len(candidates) > limit {
-		candidates = candidates[:limit]
-	}
+	candidates = ix.topKSimilarCandidates(candidates, limit)
 
 	results := make([]SimilarResult, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -420,7 +427,7 @@ func (ix *Index) buildSimilarityVectors() {
 	ix.frameHashes = buildPhashBlock(usable)
 }
 
-// buildFeatureBlock 按固定 stride 复制一个特征通道并预计算完整范数。
+// buildFeatureBlock 按固定 stride 复制一个特征通道并预计算完整范数与 L2 单位向量。
 func buildFeatureBlock(features []feature.Feature, channel int) featureBlock {
 	block := featureBlock{
 		lengths: make([]int32, len(features)),
@@ -432,15 +439,24 @@ func buildFeatureBlock(features []feature.Feature, channel int) featureBlock {
 		}
 	}
 	block.values = make([]float32, len(features)*block.stride)
+	block.unitValues = make([]float32, len(features)*block.stride)
 	for slot, value := range features {
 		vector := featureChannel(value, channel)
 		block.lengths[slot] = int32(len(vector))
-		copy(block.values[slot*block.stride:], vector)
+		base := slot * block.stride
+		copy(block.values[base:], vector)
 		norm := 0.0
 		for _, entry := range vector {
 			norm += float64(entry) * float64(entry)
 		}
 		block.norms[slot] = norm
+		if norm > 0 {
+			invNorm := float32(1 / math.Sqrt(norm))
+			dst := block.unitValues[base : base+len(vector)]
+			for i, entry := range vector {
+				dst[i] = entry * invNorm
+			}
+		}
 	}
 	return block
 }
@@ -471,6 +487,17 @@ func (block featureBlock) cosineAt(left, right int) float64 {
 	rightLength := int(block.lengths[right])
 	if leftLength == 0 || rightLength == 0 || block.stride == 0 {
 		return 0
+	}
+	if leftLength == rightLength {
+		if block.norms[left] <= 0 || block.norms[right] <= 0 {
+			return 0
+		}
+		if len(block.unitValues) > 0 {
+			return dotUnit32(
+				block.unitValues[left*block.stride:left*block.stride+leftLength],
+				block.unitValues[right*block.stride:right*block.stride+leftLength],
+			)
+		}
 	}
 	size := min(leftLength, rightLength)
 	leftData := block.values[left*block.stride : left*block.stride+size]
@@ -604,12 +631,13 @@ func (ix *Index) similarOrdinals(queryOrdinal int, selected bitset) []int {
 	return ordinals
 }
 
-// percentileCandidates 按通道把原始分转换为候选集内百分位。
+// percentileCandidates 按通道把原始分转换为候选集内百分位（单遍排序+线性扫描，消除二分查找）。
 func (ix *Index) percentileCandidates(candidates []similarityCandidate) {
-	if len(candidates) == 0 {
+	n := len(candidates)
+	if n == 0 {
 		return
 	}
-	if len(candidates) == 1 {
+	if n == 1 {
 		for channel := 0; channel < similarityChannelCount; channel++ {
 			value := candidates[0].values[channel]
 			switch channel {
@@ -623,18 +651,42 @@ func (ix *Index) percentileCandidates(candidates []similarityCandidate) {
 		}
 		return
 	}
-	sorted := make([]float64, len(candidates))
+	type scoreSlot struct {
+		val float64
+		idx int
+	}
+	pairs := make([]scoreSlot, n)
+	denom := float64(n - 1)
 	for channel := 0; channel < similarityChannelCount; channel++ {
 		if channel == similarityRating || channel == similarityFeedback {
 			continue
 		}
-		for index := range candidates {
-			sorted[index] = candidates[index].values[channel]
+		minV := candidates[0].values[channel]
+		maxV := minV
+		for i := 0; i < n; i++ {
+			v := candidates[i].values[channel]
+			pairs[i] = scoreSlot{val: v, idx: i}
+			if v < minV {
+				minV = v
+			} else if v > maxV {
+				maxV = v
+			}
 		}
-		sort.Float64s(sorted)
-		for index := range candidates {
-			position := sort.SearchFloat64s(sorted, candidates[index].values[channel])
-			candidates[index].values[channel] = float64(position) / float64(len(sorted)-1)
+		if minV == maxV {
+			for i := 0; i < n; i++ {
+				candidates[i].values[channel] = 0
+			}
+			continue
+		}
+		slices.SortFunc(pairs, func(a, b scoreSlot) int {
+			return cmp.Compare(a.val, b.val)
+		})
+		firstPos := 0
+		for i := 0; i < n; i++ {
+			if i > 0 && pairs[i].val != pairs[i-1].val {
+				firstPos = i
+			}
+			candidates[pairs[i].idx].values[channel] = float64(firstPos) / denom
 		}
 	}
 }
@@ -696,7 +748,21 @@ func (ix *Index) similarityReasons(query, other model.Item, candidate similarity
 
 // castSimilarity 按共同演员的稀有度累加得分，再做饱和映射。
 func (ix *Index) castSimilarity(query, other model.Item) float64 {
-	return ix.castSimilarityWithSet(other, ix.actorSet(query), make(map[string]struct{}))
+	return ix.castSimilarityWithSet(-1, other, ix.actorSet(query), make(map[string]struct{}))
+}
+
+func (ix *Index) tagsOfOrdinal(ordinal int) []string {
+	if ordinal >= 0 && ordinal < len(ix.itemTagsNorm) {
+		return ix.itemTagsNorm[ordinal]
+	}
+	return nil
+}
+
+func (ix *Index) genresOfOrdinal(ordinal int) []string {
+	if ordinal >= 0 && ordinal < len(ix.itemGenresNorm) {
+		return ix.itemGenresNorm[ordinal]
+	}
+	return nil
 }
 
 // actorSet 返回条目演员的集合。
@@ -709,9 +775,30 @@ func (ix *Index) actorSet(item model.Item) map[string]struct{} {
 }
 
 // castSimilarityWithSet 使用查询演员集合计算候选的演员得分。
-func (ix *Index) castSimilarityWithSet(other model.Item, target, seen map[string]struct{}) float64 {
+func (ix *Index) castSimilarityWithSet(ordinal int, other model.Item, target, seen map[string]struct{}) float64 {
 	if len(target) == 0 {
 		return 0
+	}
+	if ordinal >= 0 && ordinal < len(ix.itemActorsNorm) {
+		actors := ix.itemActorsNorm[ordinal]
+		if len(actors) == 0 {
+			return 0
+		}
+		score := 0.0
+		for _, pid := range actors {
+			if _, ok := target[pid]; !ok {
+				continue
+			}
+			frequency := len(ix.actorItems[pid])
+			if frequency <= 0 {
+				frequency = 1
+			}
+			score += 1 / float64(frequency)
+		}
+		if score <= 0 {
+			return 0
+		}
+		return 1 - math.Exp(-score)
 	}
 	clear(seen)
 	score := 0.0
@@ -736,6 +823,106 @@ func (ix *Index) castSimilarityWithSet(other model.Item, target, seen map[string
 		return 0
 	}
 	return 1 - math.Exp(-score)
+}
+
+func (ix *Index) seriesStudioSimilarityOrdinal(ordinal int, querySeries string, queryStudios map[string]struct{}, other *model.Item) float64 {
+	score := 0.0
+	if querySeries != "" {
+		otherSeries := ""
+		if ordinal >= 0 && ordinal < len(ix.itemSeriesNorm) {
+			otherSeries = ix.itemSeriesNorm[ordinal]
+		} else {
+			otherSeries = normalizeValue(other.Series)
+		}
+		if querySeries == otherSeries {
+			score += 0.5
+		}
+	}
+	if len(queryStudios) > 0 {
+		if ordinal >= 0 && ordinal < len(ix.itemStudiosNorm) {
+			for _, studio := range ix.itemStudiosNorm[ordinal] {
+				if _, ok := queryStudios[studio]; ok {
+					score += 0.5
+					break
+				}
+			}
+		} else if hasStudioOverlap(other.Studios, queryStudios) {
+			score += 0.5
+		}
+	}
+	return score
+}
+
+// topKSimilarCandidates 用有界最小堆在 O(N log K) 内选出前 limit 条，避免对全库排序。
+func (ix *Index) topKSimilarCandidates(candidates []similarityCandidate, limit int) []similarityCandidate {
+	better := func(a, b similarityCandidate) bool {
+		if a.duplicate != b.duplicate {
+			return a.duplicate
+		}
+		la, rb := round4(a.score), round4(b.score)
+		if la != rb {
+			return la > rb
+		}
+		va, vb := round4(a.values[similarityVisual]), round4(b.values[similarityVisual])
+		if va != vb {
+			return va > vb
+		}
+		return ix.items[a.ordinal].ID < ix.items[b.ordinal].ID
+	}
+	if len(candidates) <= limit*2 {
+		slices.SortFunc(candidates, func(a, b similarityCandidate) int {
+			if better(a, b) {
+				return -1
+			}
+			if better(b, a) {
+				return 1
+			}
+			return 0
+		})
+		if len(candidates) > limit {
+			return candidates[:limit]
+		}
+		return candidates
+	}
+	// Maintain a min-heap of size limit where heap[0] is the worst element in top-K.
+	heap := make([]similarityCandidate, limit)
+	copy(heap, candidates[:limit])
+	siftDown := func(i int) {
+		for {
+			left := 2*i + 1
+			if left >= limit {
+				return
+			}
+			worst := left
+			if right := left + 1; right < limit && better(heap[left], heap[right]) {
+				worst = right
+			}
+			if !better(heap[i], heap[worst]) {
+				return
+			}
+			heap[i], heap[worst] = heap[worst], heap[i]
+			i = worst
+		}
+	}
+	for i := limit/2 - 1; i >= 0; i-- {
+		siftDown(i)
+	}
+	for i := limit; i < len(candidates); i++ {
+		if better(candidates[i], heap[0]) {
+			heap[0] = candidates[i]
+			siftDown(0)
+		}
+	}
+	slices.SortFunc(heap, func(a, b similarityCandidate) int {
+		if better(a, b) {
+			return -1
+		}
+		if better(b, a) {
+			return 1
+		}
+		return 0
+	})
+	return heap
 }
 
 // seriesStudioSimilarity 对同系列与同工作室各加 0.5 分。

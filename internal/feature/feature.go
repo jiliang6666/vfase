@@ -14,12 +14,14 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"vfast/internal/model"
+	"vfast/internal/mp4fix"
 )
 
 // Version 是当前特征算法版本。算法变化时必须递增。
@@ -255,16 +257,94 @@ func (e *Extractor) extract(ctx context.Context, path string, onFrames func(int6
 	}, nil
 }
 
+const maxFFmpegBatchInputs = 16
+
+// supportsBatchedSeek 仅对具备快速随机索引表的容器启用多输入并发抽帧，
+// 避免 wmv/asf/avi 等旧容器同时打开 8 路 demux 拖垮 NAS 磁盘与超时。
+func supportsBatchedSeek(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp4", ".m4v", ".mov", ".mkv", ".webm":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Extractor) frameScaleFilter() string {
+	return fmt.Sprintf(
+		"scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black",
+		e.opts.Width, e.opts.Height, e.opts.Width, e.opts.Height,
+	)
+}
+
 func (e *Extractor) readFrames(ctx context.Context, path string, times []int64) ([]rgbFrame, error) {
+	if len(times) == 0 {
+		return nil, nil
+	}
 	frames := make([]rgbFrame, 0, len(times))
-	for _, timestamp := range times {
-		frame, err := e.frameAt(ctx, path, timestamp)
-		if err != nil {
-			return nil, fmt.Errorf("抽帧 %.3fs 失败: %w", float64(timestamp)/1000, err)
+	for start := 0; start < len(times); start += maxFFmpegBatchInputs {
+		end := min(start+maxFFmpegBatchInputs, len(times))
+		chunk := times[start:end]
+		if len(chunk) > 1 && supportsBatchedSeek(path) {
+			if batched, ok := e.readFramesBatched(ctx, path, chunk); ok {
+				frames = append(frames, batched...)
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
-		frames = append(frames, frame)
+		for _, timestamp := range chunk {
+			frame, err := e.frameAt(ctx, path, timestamp)
+			if err != nil {
+				return nil, fmt.Errorf("抽帧 %.3fs 失败: %w", float64(timestamp)/1000, err)
+			}
+			frames = append(frames, frame)
+		}
 	}
 	return frames, nil
+}
+
+func (e *Extractor) readFramesBatched(ctx context.Context, path string, times []int64) ([]rgbFrame, bool) {
+	need := e.opts.Width * e.opts.Height * 3
+	if need <= 0 || len(times) <= 1 {
+		return nil, false
+	}
+	args := make([]string, 0, 10+len(times)*4)
+	args = append(args, "-v", "error")
+	var filter strings.Builder
+	scaleFilter := e.frameScaleFilter()
+	for i, timestamp := range times {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", float64(timestamp)/1000), "-i", path)
+		fmt.Fprintf(&filter, "[%d:v]trim=end_frame=1,%s,setsar=1,setpts=PTS-STARTPTS[v%d];", i, scaleFilter, i)
+	}
+	for i := range times {
+		fmt.Fprintf(&filter, "[v%d]", i)
+	}
+	fmt.Fprintf(&filter, "concat=n=%d:v=1:a=0,format=rgb24[out]", len(times))
+	args = append(args,
+		"-filter_complex", filter.String(),
+		"-map", "[out]",
+		"-an", "-sn",
+		"-frames:v", strconv.Itoa(len(times)),
+		"-f", "rawvideo",
+		"-pix_fmt", "rgb24",
+		"-",
+	)
+	output, err := e.run(ctx, e.opts.FFmpeg, args...)
+	if err != nil || len(output) < need*len(times) {
+		return nil, false
+	}
+	frames := make([]rgbFrame, len(times))
+	for i := range times {
+		off := i * need
+		frames[i] = rgbFrame{
+			Width:  e.opts.Width,
+			Height: e.opts.Height,
+			Pixels: append([]byte(nil), output[off:off+need]...),
+		}
+	}
+	return frames, true
 }
 
 type mediaInfo struct {
@@ -279,6 +359,12 @@ func (e *Extractor) probe(ctx context.Context, path string) (mediaInfo, error) {
 		return mediaInfo{}, err
 	}
 	info := mediaInfo{DurationMS: duration}
+	if mp4fix.IsPatchablePath(path) {
+		if keyframes, kfErr := mp4fix.KeyframeTimesMS(path); kfErr == nil && len(keyframes) > 0 {
+			info.KeyframeMS = keyframes
+			return info, nil
+		}
+	}
 	keyframeOutput, err := e.run(ctx, e.opts.FFprobe,
 		"-v", "error",
 		"-select_streams", "v:0",
@@ -386,10 +472,7 @@ func sampleTimes(durationMS int64, count int) []int64 {
 // frameAt 用 ffmpeg 抽取指定时间点的一帧，并缩放到配置尺寸的 RGB24。
 func (e *Extractor) frameAt(ctx context.Context, path string, timestampMS int64) (rgbFrame, error) {
 	seconds := float64(timestampMS) / 1000
-	filter := fmt.Sprintf(
-		"scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=rgb24",
-		e.opts.Width, e.opts.Height, e.opts.Width, e.opts.Height,
-	)
+	filter := e.frameScaleFilter() + ",format=rgb24"
 	output, err := e.run(ctx, e.opts.FFmpeg,
 		"-v", "error",
 		"-ss", fmt.Sprintf("%.3f", seconds),
@@ -423,6 +506,14 @@ func (e *Extractor) audioSamples(ctx context.Context, path string, timestamps []
 	if len(timestamps) == 0 {
 		return nil, nil
 	}
+	if len(timestamps) > 1 && len(timestamps) <= maxFFmpegBatchInputs && supportsBatchedSeek(path) {
+		if samples, ok := e.audioSamplesBatched(ctx, path, timestamps); ok {
+			return samples, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	var samples []float32
 	seconds := fmt.Sprintf("%.1f", e.opts.AudioSeconds)
 	var lastErr error
@@ -448,6 +539,32 @@ func (e *Extractor) audioSamples(ctx context.Context, path string, timestamps []
 		return nil, lastErr
 	}
 	return samples, nil
+}
+
+func (e *Extractor) audioSamplesBatched(ctx context.Context, path string, timestamps []int64) ([]float32, bool) {
+	seconds := fmt.Sprintf("%.1f", e.opts.AudioSeconds)
+	args := make([]string, 0, 12+len(timestamps)*6)
+	args = append(args, "-v", "error")
+	var filter strings.Builder
+	for i, timestamp := range timestamps {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", float64(timestamp)/1000), "-t", seconds, "-i", path)
+		fmt.Fprintf(&filter, "[%d:a]", i)
+	}
+	fmt.Fprintf(&filter, "concat=n=%d:v=0:a=1[aout]", len(timestamps))
+	args = append(args,
+		"-filter_complex", filter.String(),
+		"-map", "[aout]",
+		"-vn", "-sn",
+		"-ac", "1",
+		"-ar", "8000",
+		"-f", "s16le",
+		"-",
+	)
+	output, err := e.run(ctx, e.opts.FFmpeg, args...)
+	if err != nil || len(output) < 2 {
+		return nil, false
+	}
+	return pcm16ToFloat(output), true
 }
 
 // run 执行外部命令并应用单条命令超时；超时错误会保留上下文原因。

@@ -12,6 +12,7 @@ import (
 var (
 	cacheImageFile       = regexp.MustCompile(`^(?:[a-f0-9]{40}-[a-f0-9]{40}\.jpg|[a-f0-9]{40}\.jpg|\.thumb-[0-9]+\.tmp)$`)
 	legacyCacheImageFile = regexp.MustCompile(`^(?:[a-f0-9]{40}\.jpg|\.thumb-[0-9]+\.tmp)$`)
+	shardDirName         = regexp.MustCompile(`^[a-f0-9]{2}$`)
 )
 
 func (c *Cache) removeLegacyFiles() {
@@ -36,6 +37,8 @@ func (c *Cache) DiskCacheUsage(ctx context.Context, clean bool) (int64, error) {
 		clear(c.entries)
 		clear(c.itemKeys)
 		c.order.Init()
+		c.memOrder.Init()
+		c.memBytes = 0
 		c.mu.Unlock()
 	}
 	info, err := os.Lstat(c.root)
@@ -53,7 +56,11 @@ func (c *Cache) DiskCacheUsage(ctx context.Context, clean bool) (int64, error) {
 		return 0, err
 	}
 	defer root.Close()
-	entries, err := fs.ReadDir(root.FS(), ".")
+	return scanThumbnailRoot(ctx, root, ".", clean, true)
+}
+
+func scanThumbnailRoot(ctx context.Context, root *os.Root, relDir string, clean, allowShards bool) (int64, error) {
+	entries, err := fs.ReadDir(root.FS(), relDir)
 	if err != nil {
 		return 0, err
 	}
@@ -62,11 +69,24 @@ func (c *Cache) DiskCacheUsage(ctx context.Context, clean bool) (int64, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		if !entry.Type().IsRegular() || !cacheImageFile.MatchString(entry.Name()) {
+		name := entry.Name()
+		relPath := name
+		if relDir != "." {
+			relPath = relDir + "/" + name
+		}
+		if allowShards && entry.IsDir() && shardDirName.MatchString(name) {
+			subTotal, err := scanThumbnailRoot(ctx, root, relPath, clean, false)
+			if err != nil {
+				return 0, err
+			}
+			total += subTotal
+			continue
+		}
+		if !entry.Type().IsRegular() || !cacheImageFile.MatchString(name) {
 			continue
 		}
 		if clean {
-			err = root.Remove(entry.Name())
+			err = root.Remove(relPath)
 		} else {
 			info, statErr := entry.Info()
 			err = statErr

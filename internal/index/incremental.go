@@ -45,6 +45,7 @@ type mutationPlan struct {
 	featureIDF      bool
 	features        bool
 	haystack        bool
+	searchNgrams    bool
 	lookupPaths     bool
 	lookupValues    bool
 	lookupCodes     bool
@@ -52,6 +53,13 @@ type mutationPlan struct {
 	orders          map[string]struct{}
 	updatedOrder    bool
 	incompleteOrder bool
+	contentStats    bool
+	itemTagsNorm    bool
+	itemGenresNorm  bool
+	itemActorsNorm  bool
+	itemStudiosNorm bool
+	itemSeriesNorm  bool
+	itemCreatedUnix bool
 	statsTypes      bool
 
 	personItemsKeys    map[string]struct{}
@@ -246,6 +254,7 @@ func buildIndexFromMutations(base *Index, mutations []Mutation) *Index {
 func (ix *Index) cloneForIncremental(plan mutationPlan) *Index {
 	view := *ix
 	view.version = versionCounter.Add(1)
+	view.recommendCache = newRecommendCache()
 	if plan.items {
 		view.items = append([]model.Item(nil), ix.items...)
 	}
@@ -308,7 +317,10 @@ func (ix *Index) cloneForIncremental(plan mutationPlan) *Index {
 		view.features = cloneMap(ix.features)
 	}
 	if plan.haystack {
-		view.haystack = cloneMap(ix.haystack)
+		view.haystack = append([]string(nil), ix.haystack...)
+	}
+	if plan.searchNgrams {
+		view.searchNgrams = cloneMap(ix.searchNgrams)
 	}
 	if len(plan.orders) > 0 {
 		view.orders = cloneOrderMapKeys(ix.orders, plan.orders)
@@ -331,6 +343,27 @@ func (ix *Index) cloneForIncremental(plan mutationPlan) *Index {
 	}
 	if plan.incompleteOrder {
 		view.incompleteOrder = append([]int(nil), ix.incompleteOrder...)
+	}
+	if plan.contentStats {
+		view.contentTitleKeys = append([]string(nil), ix.contentTitleKeys...)
+	}
+	if plan.itemTagsNorm {
+		view.itemTagsNorm = append([][]string(nil), ix.itemTagsNorm...)
+	}
+	if plan.itemGenresNorm {
+		view.itemGenresNorm = append([][]string(nil), ix.itemGenresNorm...)
+	}
+	if plan.itemActorsNorm {
+		view.itemActorsNorm = append([][]string(nil), ix.itemActorsNorm...)
+	}
+	if plan.itemStudiosNorm {
+		view.itemStudiosNorm = append([][]string(nil), ix.itemStudiosNorm...)
+	}
+	if plan.itemSeriesNorm {
+		view.itemSeriesNorm = append([]string(nil), ix.itemSeriesNorm...)
+	}
+	if plan.itemCreatedUnix {
+		view.itemCreatedUnix = append([]int64(nil), ix.itemCreatedUnix...)
 	}
 	if plan.statsTypes {
 		view.stats.Types = cloneMap(ix.stats.Types)
@@ -419,6 +452,7 @@ func planItemDelete(plan *mutationPlan, item model.Item) {
 	plan.removed = true
 	plan.features = true
 	plan.haystack = true
+	plan.searchNgrams = true
 	plan.libraryBits = true
 	plan.typeBits = true
 	plan.yearBits = true
@@ -437,6 +471,13 @@ func planItemDelete(plan *mutationPlan, item model.Item) {
 	plan.featureIDF = true
 	plan.updatedOrder = true
 	plan.incompleteOrder = true
+	plan.contentStats = true
+	plan.itemTagsNorm = true
+	plan.itemGenresNorm = true
+	plan.itemActorsNorm = true
+	plan.itemStudiosNorm = true
+	plan.itemSeriesNorm = true
+	plan.itemCreatedUnix = true
 	plan.statsTypes = true
 	for _, kind := range itemSortKinds {
 		plan.orders[kind] = struct{}{}
@@ -477,6 +518,7 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 		newGenres := normalizedSetKeys(item.Genres)
 		if !equalKeySets(oldGenres, newGenres) {
 			plan.genreBits = true
+			plan.itemGenresNorm = true
 			plan.featureIDF = true
 			plan.genreLabels = true
 		}
@@ -489,6 +531,7 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 		newTags := normalizedSetKeys(item.Tags)
 		if !equalKeySets(oldTags, newTags) {
 			plan.tagBits = true
+			plan.itemTagsNorm = true
 			plan.featureIDF = true
 			plan.tagLabels = true
 		}
@@ -501,6 +544,7 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 		newStudios := normalizedSetKeys(item.Studios)
 		if !equalKeySets(oldStudios, newStudios) {
 			plan.studioBits = true
+			plan.itemStudiosNorm = true
 			plan.studioLabels = true
 		}
 		if !equalLabels(itemLabels(old.Studios), itemLabels(item.Studios)) {
@@ -509,6 +553,7 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 	}
 	if normalizeValue(old.Series) != normalizeValue(item.Series) {
 		plan.seriesBits = true
+		plan.itemSeriesNorm = true
 	}
 
 	if !slices.Equal(old.People, item.People) {
@@ -525,6 +570,7 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 		}
 		if !equalKeySets(oldActors, newActors) {
 			plan.actorBits = true
+			plan.itemActorsNorm = true
 			plan.actorItems = true
 			plan.personLibs = true
 			plan.actorItemsKeys = unionKeyMaps(plan.actorItemsKeys, oldActors)
@@ -539,6 +585,9 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 	newHaystack := buildHaystack(&item)
 	if oldHaystack != newHaystack {
 		plan.haystack = true
+	}
+	if buildItemSearchText(&old) != buildItemSearchText(&item) {
+		plan.searchNgrams = true
 	}
 
 	if !lookupInputsEqual(old, item) {
@@ -555,6 +604,9 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 	for _, kind := range itemSortKinds {
 		if ix.sortKey(kind, &old) != ix.sortKey(kind, &item) {
 			plan.orders[kind] = struct{}{}
+			if kind == SortAdded {
+				plan.itemCreatedUnix = true
+			}
 		}
 	}
 	if old.UpdatedAt != item.UpdatedAt {
@@ -562,6 +614,9 @@ func planItemUpdate(plan *mutationPlan, ix *Index, old, item model.Item) {
 	}
 	if incompleteOrderChanged(old, item) {
 		plan.incompleteOrder = true
+	}
+	if contentStatsChanged(old, item) {
+		plan.contentStats = true
 	}
 }
 
@@ -652,6 +707,16 @@ func lookupInputsEqual(left, right model.Item) bool {
 	return true
 }
 
+func contentStatsChanged(old, item model.Item) bool {
+	return old.LibraryID != item.LibraryID ||
+		old.Type != item.Type ||
+		old.Name != item.Name ||
+		old.Path != item.Path ||
+		old.Folder != item.Folder ||
+		old.Series != item.Series ||
+		old.SeriesID != item.SeriesID
+}
+
 func incompleteOrderChanged(left, right model.Item) bool {
 	leftMissing, rightMissing := missingFieldCount(left), missingFieldCount(right)
 	if leftMissing != rightMissing {
@@ -712,8 +777,59 @@ func (ix *Index) applyItemUpdate(item model.Item, state *incrementalState) {
 	newActors := itemPersonKeys(item.People, true)
 
 	ix.items[position] = item
-	if state.plan.haystack && buildHaystack(&old) != buildHaystack(&item) {
-		ix.haystack[item.ID] = buildHaystack(&item)
+	if state.plan.haystack {
+		newHaystack := buildHaystack(&item)
+		if buildHaystack(&old) != newHaystack {
+			ix.haystack[position] = newHaystack
+		}
+	}
+	if state.plan.searchNgrams {
+		oldText := buildItemSearchText(&old)
+		newText := buildItemSearchText(&item)
+		if oldText != newText {
+			updatePostingMembership(ix.searchNgrams, ngramSetForText(oldText), ngramSetForText(newText), position)
+		}
+	}
+	if state.plan.contentStats && position < len(ix.contentTitleKeys) {
+		if key, ok := contentTitleKey(&item); ok {
+			ix.contentTitleKeys[position] = key
+		} else {
+			ix.contentTitleKeys[position] = ""
+		}
+	}
+	if state.plan.itemTagsNorm && position < len(ix.itemTagsNorm) {
+		if len(item.Tags) > 0 {
+			ix.itemTagsNorm[position] = normalizedKeys(item.Tags)
+		} else {
+			ix.itemTagsNorm[position] = nil
+		}
+	}
+	if state.plan.itemGenresNorm && position < len(ix.itemGenresNorm) {
+		if len(item.Genres) > 0 {
+			ix.itemGenresNorm[position] = normalizedKeys(item.Genres)
+		} else {
+			ix.itemGenresNorm[position] = nil
+		}
+	}
+	if state.plan.itemActorsNorm && position < len(ix.itemActorsNorm) {
+		if len(item.People) > 0 {
+			ix.itemActorsNorm[position] = ix.actorsOf(item)
+		} else {
+			ix.itemActorsNorm[position] = nil
+		}
+	}
+	if state.plan.itemStudiosNorm && position < len(ix.itemStudiosNorm) {
+		if len(item.Studios) > 0 {
+			ix.itemStudiosNorm[position] = normalizedKeys(item.Studios)
+		} else {
+			ix.itemStudiosNorm[position] = nil
+		}
+	}
+	if state.plan.itemSeriesNorm && position < len(ix.itemSeriesNorm) {
+		ix.itemSeriesNorm[position] = normalizeValue(item.Series)
+	}
+	if state.plan.itemCreatedUnix && position < len(ix.itemCreatedUnix) {
+		ix.itemCreatedUnix[position] = itemCreatedUnixSeconds(&item)
 	}
 	if state.plan.libraryBits {
 		updateBitsetMembership(ix.libraryBits, oldLibrary, newLibrary, position, ix.bitWords)
@@ -841,7 +957,31 @@ func (ix *Index) applyItemDelete(itemID string, state *incrementalState) {
 	ix.removed.set(position)
 	delete(ix.itemIndex, itemID)
 	if state.plan.haystack {
-		delete(ix.haystack, itemID)
+		ix.haystack[position] = ""
+	}
+	if state.plan.searchNgrams {
+		updatePostingMembership(ix.searchNgrams, ngramSetForText(buildItemSearchText(&item)), nil, position)
+	}
+	if state.plan.contentStats && position < len(ix.contentTitleKeys) {
+		ix.contentTitleKeys[position] = ""
+	}
+	if state.plan.itemTagsNorm && position < len(ix.itemTagsNorm) {
+		ix.itemTagsNorm[position] = nil
+	}
+	if state.plan.itemGenresNorm && position < len(ix.itemGenresNorm) {
+		ix.itemGenresNorm[position] = nil
+	}
+	if state.plan.itemActorsNorm && position < len(ix.itemActorsNorm) {
+		ix.itemActorsNorm[position] = nil
+	}
+	if state.plan.itemStudiosNorm && position < len(ix.itemStudiosNorm) {
+		ix.itemStudiosNorm[position] = nil
+	}
+	if state.plan.itemSeriesNorm && position < len(ix.itemSeriesNorm) {
+		ix.itemSeriesNorm[position] = ""
+	}
+	if state.plan.itemCreatedUnix && position < len(ix.itemCreatedUnix) {
+		ix.itemCreatedUnix[position] = 0
 	}
 	if state.plan.features {
 		delete(ix.features, itemID)
@@ -951,6 +1091,9 @@ func (ix *Index) finishIncremental(state *incrementalState) {
 	if state.peopleDirty {
 		ix.rebuildPeople(state.people)
 	}
+	if state.plan.contentStats {
+		ix.recomputeContentSummariesFromKeys()
+	}
 	if state.similarityDirty {
 		ix.buildSimilarityVectors()
 		ix.recomputeAnalyzed()
@@ -976,12 +1119,20 @@ func (ix *Index) rebuildPeople(people map[string]model.Person) {
 	}
 	sort.Slice(ix.people, func(i, j int) bool { return ix.people[i].ID < ix.people[j].ID })
 	ix.personIndex = make(map[string]int, len(ix.people))
-	ix.peopleHaystack = make(map[string]string, len(ix.people))
+	ix.peopleHaystack = make([]string, len(ix.people))
+	ix.peopleSearchNgrams = make(map[uint64]*postingBits)
+	ngramScratch := make(map[uint64]struct{}, 64)
 	for position := range ix.people {
 		person := &ix.people[position]
 		ix.personIndex[person.ID] = position
-		ix.peopleHaystack[person.ID] = strings.ToLower(person.Name + " " + person.OriginalName)
+		ix.peopleHaystack[position] = strings.ToLower(person.Name + " " + person.OriginalName)
+		clear(ngramScratch)
+		extractNgrams(buildPersonSearchText(person), ngramScratch)
+		for gram := range ngramScratch {
+			addPosting(ix.peopleSearchNgrams, gram, position)
+		}
 	}
+	compactPostings(ix.peopleSearchNgrams, bitsetWords(len(ix.people)))
 	ix.buildPeopleOrder()
 	ix.stats.People = len(ix.people)
 }

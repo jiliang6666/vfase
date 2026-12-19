@@ -1,14 +1,19 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"vfast/internal/catalog"
 	"vfast/internal/config"
 	"vfast/internal/index"
 	"vfast/internal/model"
+	"vfast/internal/userstore"
 )
 
 func BenchmarkJellyfinItemsProjection(b *testing.B) {
@@ -62,6 +67,102 @@ func BenchmarkNativeItemsProjection(b *testing.B) {
 		if recorder.Code != http.StatusOK {
 			b.Fatalf("%s = %d %s", target, recorder.Code, recorder.Body.String())
 		}
+	}
+}
+
+func benchmarkRichServer(b *testing.B, itemCount, personCount, userRows int) (*Server, http.Handler) {
+	b.Helper()
+	items := benchmarkItems(itemCount)
+	baseTime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range items {
+		items[i].DateCreated = baseTime.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)
+		items[i].UpdatedAt = baseTime.Add(time.Duration(i) * time.Minute).Unix()
+		if i%200 == 0 {
+			items[i].Name = fmt.Sprintf("星辰大海-%05d SSNI-%03d", i, i%999)
+		}
+	}
+	people := make([]model.Person, 0, personCount)
+	for i := 0; i < personCount; i++ {
+		name := fmt.Sprintf("演员-%03d", i)
+		if i%25 == 0 {
+			name = fmt.Sprintf("美丽演员-%03d", i)
+		}
+		people = append(people, model.Person{
+			ID:   fmt.Sprintf("person-%03d", i),
+			Name: name,
+		})
+	}
+	store, err := userstore.Open(filepath.Join(b.TempDir(), "users.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < userRows && i < len(items); i++ {
+		ud := model.UserData{
+			UserID:                userstore.DefaultUserID,
+			ItemID:                items[i].ID,
+			Played:                i%2 == 0,
+			IsFavorite:            i%5 == 0,
+			PlayCount:             1 + i%3,
+			LastPlayedDate:        baseTime.Add(time.Duration(i) * time.Hour).Format(time.RFC3339),
+			UpdatedAt:             baseTime.Add(time.Duration(i) * time.Hour).Unix(),
+			PlaybackPositionTicks: 0,
+		}
+		if !ud.Played && i%3 == 0 {
+			ud.PlaybackPositionTicks = 1_200_000_000
+		}
+		if err := store.PutUserData(ctx, ud); err != nil {
+			b.Fatal(err)
+		}
+	}
+	catStore, err := catalog.Open(filepath.Join(b.TempDir(), "catalog.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = catStore.Close() })
+	if err := catStore.Migrate(ctx); err != nil {
+		b.Fatal(err)
+	}
+	server := newBareServer(catStore, nil, index.Build(items, people), 1)
+	server.users = store
+	server.cfg = config.Config{Tokens: config.Tokens{Read: "read-token", Admin: "admin-token"}}
+	server.librarySettings.Store(&librarySettings{effective: []config.Library{{
+		ID: "lib", Name: "Library", Roots: []string{"/media"},
+	}}})
+	return server, server.Handler()
+}
+
+func BenchmarkWave1HotEndpoints(b *testing.B) {
+	_, handler := benchmarkRichServer(b, 10_000, 500, 500)
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{name: "home", query: "/api/v1/home?api_key=read-token&limit=56"},
+		{name: "search_ascii", query: "/api/v1/search?api_key=read-token&q=ssni-200"},
+		{name: "search_cjk", query: "/api/v1/search?api_key=read-token&q=%E6%98%9F%E8%BE%B0"},
+		{name: "search_cjk_single", query: "/api/v1/search?api_key=read-token&q=%E6%98%9F"},
+		{name: "items_query", query: "/api/v1/items?api_key=read-token&q=ssni-200&limit=50"},
+		{name: "status", query: "/api/v1/status?api_key=read-token"},
+		{name: "libraries", query: "/api/v1/libraries?api_key=read-token"},
+		{name: "library_stats", query: "/api/v1/libraries/lib/stats?api_key=read-token"},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.query, nil))
+				if rec.Code != http.StatusOK {
+					b.Fatalf("%s = %d %s", tc.query, rec.Code, rec.Body.String())
+				}
+			}
+		})
 	}
 }
 

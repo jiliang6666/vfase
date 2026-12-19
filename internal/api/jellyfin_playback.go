@@ -458,6 +458,9 @@ func (s *Server) handleJellyfinSessionStart(w http.ResponseWriter, r *http.Reque
 		}
 		return
 	}
+	if data, dataErr := s.users.UserData(r.Context(), user.ID, body.ItemID); dataErr == nil {
+		s.publishUserDataChanged(user.ID, body.ItemID, data)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -511,6 +514,7 @@ func (s *Server) handleJellyfinSessionStopped(w http.ResponseWriter, r *http.Req
 		jellyfinError(w, http.StatusUnauthorized, "unknown user")
 		return
 	}
+	targetUID, targetItemID, hadSession := s.users.SessionTarget(r.Context(), user.ID, body.PlaySessionID)
 	if err := s.users.StopUserSession(r.Context(), user.ID, body.PlaySessionID, body.PositionTicks); err != nil {
 		if errors.Is(err, userstore.ErrNotFound) {
 			jellyfinError(w, http.StatusNotFound, "playback session not found")
@@ -521,6 +525,11 @@ func (s *Server) handleJellyfinSessionStopped(w http.ResponseWriter, r *http.Req
 	}
 	if s.transcoder != nil {
 		s.transcoder.Stop(jellyfinEncodingID(user.ID, body.PlaySessionID))
+	}
+	if hadSession {
+		if data, dataErr := s.users.UserData(r.Context(), targetUID, targetItemID); dataErr == nil {
+			s.publishUserDataChanged(targetUID, targetItemID, data)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

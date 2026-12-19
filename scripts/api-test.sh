@@ -1522,6 +1522,15 @@ expect_contains '"original_name":"Fixture Original"' "synced actor original name
 expect_contains '"JellyfinTag"' "synced actor tag"
 request GET "/api/v1/people/$PERSON_ID/images/Primary" "$READ"
 expect_status 200 "read synced actor avatar"
+PERSON_RESIZE_URL="$BASE/api/v1/people/$PERSON_ID/images/Primary?maxWidth=16&api_key=$READ"
+PERSON_RESIZE_STATUS=$(curl -sS -D "$TMP/person.hdr" -o "$TMP/person.jpg" -w '%{http_code}' "$PERSON_RESIZE_URL")
+[ "$PERSON_RESIZE_STATUS" = 200 ] || fail "person thumbnail resize HTTP $PERSON_RESIZE_STATUS"
+[ -s "$TMP/person.jpg" ] || fail "person thumbnail resize returned empty body"
+PERSON_304=$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: $(header_value "$TMP/person.hdr" ETag)" "$PERSON_RESIZE_URL")
+[ "$PERSON_304" = 304 ] || fail "person thumbnail 304 expected 304, got $PERSON_304"
+request GET "/api/v1/people/$PERSON_ID/images/Primary?maxWidth=bad" "$READ"
+expect_status 400 "person image invalid maxWidth"
+expect_code 1001 "person image invalid maxWidth"
 expect_history 234500000 4 false true
 sync_history_field played
 expect_history 234500000 4 true true
@@ -2867,29 +2876,6 @@ SRT
   PB_ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
   [ -n "$PB_ITEM_ID" ] || fail "pb-real item id missing: $BODY"
 
-  TRICKPLAY_PATH="/api/v1/items/$PB_ITEM_ID/trickplay"
-  request GET "$TRICKPLAY_PATH" ""
-  expect_status 401 "trickplay requires credentials"
-  expect_code 1100 "trickplay requires credentials"
-  request GET /api/v1/items/missing/trickplay "$READ"
-  expect_status 404 "trickplay missing item"
-  expect_code 1200 "trickplay missing item"
-  request GET "$TRICKPLAY_PATH" "$READ"
-  expect_status 200 "trickplay WebVTT"
-  expect_contains 'WEBVTT' "trickplay WebVTT header"
-  expect_contains '#xywh=' "trickplay sprite coordinates"
-  SPRITE_NAME=$(printf '%s\n' "$BODY" | awk -F '[/#]' '/^trickplay\// {print $2; exit}')
-  [ -n "$SPRITE_NAME" ] || fail "trickplay sprite reference missing"
-  request GET "$TRICKPLAY_PATH/missing.jpg" "$READ"
-  expect_status 404 "trickplay missing JPEG"
-  expect_code 1200 "trickplay missing JPEG"
-  SPRITE_STATUS=$(curl -sS -H "Authorization: Bearer $READ" -o "$TMP/trickplay.jpg" \
-    -w '%{http_code}' "$BASE$TRICKPLAY_PATH/$SPRITE_NAME")
-  [ "$SPRITE_STATUS" = 200 ] || fail "trickplay JPEG HTTP $SPRITE_STATUS"
-  SPRITE_FORMAT=$("$REAL_FFPROBE" -v error -select_streams v:0 \
-    -show_entries stream=codec_name -of csv=p=0 "$TMP/trickplay.jpg")
-  [ "$SPRITE_FORMAT" = mjpeg ] || fail "trickplay image codec = $SPRITE_FORMAT"
-
   THUMB_URL="$BASE/api/v1/items/$PB_ITEM_ID/images/Primary?maxWidth=64&api_key=$READ"
   THUMB_STATUS=$(curl -sS -D "$TMP/thumb.headers" -o "$TMP/thumb.jpg" -w '%{http_code}' "$THUMB_URL")
   [ "$THUMB_STATUS" = 200 ] || fail "thumbnail HTTP $THUMB_STATUS"
@@ -2994,11 +2980,10 @@ SRT
   expect_status 200 "playback cache usage"
   expect_not_contains '"thumbnail_bytes":0' "thumbnail disk usage"
   expect_not_contains '"transcode_bytes":0' "transcode disk usage"
-  expect_contains '"trickplay_bytes":' "trickplay disk usage field"
+  expect_not_contains '"trickplay_bytes":' "trickplay disk usage removed"
   request DELETE /api/v1/playback/cache "$ADMIN"
   expect_status 200 "playback cache cleanup"
   expect_contains '"thumbnail_bytes":0' "thumbnail cache cleared"
-  expect_contains '"trickplay_bytes":0' "trickplay cache cleared"
   expect_not_contains '"transcode_bytes":0' "active transcode cache retained"
   [ ! -e "$STALE_DIR" ] || fail "inactive transcode cache was retained"
   SEG_AFTER_CLEAN=$(curl -sS -o "$TMP/seg-after-clean.ts" -w '%{http_code}' "$BASE$PB_SEG_URL")
@@ -3034,7 +3019,7 @@ SRT
   expect_status 200 "pb-real library cleanup"
 fi
 
-# 重复检测、磁盘与媒体库体检、字幕列表、雪碧图管理与自动备份原生接口。
+# 重复检测、磁盘与媒体库体检、字幕列表与自动备份原生接口。
 mkdir -p "$TMP/diag/SSIS-888-A" "$TMP/diag/SSIS-888-B" "$TMP/diag/OrphanNFO"
 printf 'video-dup-hq-payload' > "$TMP/diag/SSIS-888-A/SSIS-888.mp4"
 printf '<movie><title>SSIS-888 HQ</title><year>2025</year></movie>' > "$TMP/diag/SSIS-888-A/movie.nfo"
@@ -3078,7 +3063,7 @@ expect_status 400 "diagnostics health invalid limit"
 expect_code 1002 "diagnostics health invalid limit"
 
 request GET '/api/v1/items?library=diag-live&limit=1' "$READ"
-expect_status 200 "fetch live item for subtitles and trickplay"
+expect_status 200 "fetch live item for subtitles"
 LIVE_ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[^"]*"' | head -1 | sed 's/"id":"//;s/"//')
 [ -n "$LIVE_ITEM_ID" ] || fail "live item id missing: $BODY"
 
@@ -3099,23 +3084,14 @@ expect_status 400 "native subtitle upload invalid format"
 expect_code 1001 "native subtitle upload invalid format"
 
 request GET /api/v1/trickplay/status "$READ"
-expect_status 200 "trickplay status"
-expect_code 0 "trickplay status"
-expect_contains '"total_items":' "trickplay status total_items"
-request POST /api/v1/trickplay/backfill "$ADMIN" '{"library":"diag-live","limit":1}'
-expect_status 200 "trickplay backfill"
-expect_code 0 "trickplay backfill"
-expect_contains '"queued":' "trickplay backfill queued"
-request POST /api/v1/trickplay/backfill "$ADMIN" '{"limit":9999}'
-expect_status 400 "trickplay backfill out of range"
-expect_code 1002 "trickplay backfill out of range"
-request DELETE "/api/v1/items/$LIVE_ITEM_ID/trickplay" "$ADMIN"
-expect_status 200 "trickplay delete"
-expect_code 0 "trickplay delete"
-expect_contains '"evicted":true' "trickplay delete evicted"
-request DELETE /api/v1/items/nonexistent-item/trickplay "$ADMIN"
-expect_status 404 "trickplay delete missing"
-expect_code 1200 "trickplay delete missing"
+expect_status 404 "trickplay status removed"
+expect_code 1200 "trickplay status removed"
+request POST /api/v1/trickplay/backfill "$ADMIN" '{"limit":1}'
+expect_status 404 "trickplay backfill removed"
+expect_code 1200 "trickplay backfill removed"
+request GET "/api/v1/items/$LIVE_ITEM_ID/trickplay" "$READ"
+expect_status 404 "item trickplay removed"
+expect_code 1200 "item trickplay removed"
 
 request DELETE /api/v1/library-settings/diag-live "$ADMIN" ""
 expect_status 200 "diag-live library cleanup"
@@ -3310,6 +3286,74 @@ request DELETE /api/v1/fs/workspace-roots/output "$WRITE_TOKEN"
 expect_status 200 "fs workspace root delete output"
 expect_code 0 "fs workspace root delete output"
 
+# Wave 2: 定向路径增量扫描契约与实时内存索引同步
+PATHSCAN_ROOT="$TMP/pathscan"
+mkdir -p "$PATHSCAN_ROOT"
+request PUT /api/v1/library-settings/path-scan-live "$ADMIN" "{\"name\":\"Path Scan Live\",\"enabled\":true,\"roots\":[\"$PATHSCAN_ROOT\"]}"
+expect_status 200 "pathscan library create"
+expect_code 0 "pathscan library create"
+
+request POST /api/v1/scan/paths "$READ" "{\"paths\":[\"$PATHSCAN_ROOT\"]}"
+expect_status 403 "scan paths read forbidden"
+expect_code 1103 "scan paths read forbidden"
+request POST /api/v1/scan/paths "$ADMIN" '{"paths":[]}'
+expect_status 400 "scan paths empty"
+expect_code 1000 "scan paths empty"
+request POST /api/v1/scan/paths "$ADMIN" '{"paths":["relative/movie"]}'
+expect_status 400 "scan paths relative"
+expect_code 1001 "scan paths relative"
+request POST /api/v1/scan/paths "$ADMIN" "{\"library\":\"missing\",\"paths\":[\"$PATHSCAN_ROOT\"]}"
+expect_status 404 "scan paths missing library"
+expect_code 1700 "scan paths missing library"
+request POST /api/v1/scan/paths "$ADMIN" "{\"paths\":[\"$TMP/outside\"]}"
+expect_status 400 "scan paths outside root"
+expect_code 1304 "scan paths outside root"
+request POST /api/v1/scan/paths "$ADMIN" "{\"paths\":[\"$PATHSCAN_ROOT/NO-SUCH-DIR\"]}"
+expect_status 400 "scan paths unknown missing dir"
+expect_code 1304 "scan paths unknown missing dir"
+
+mkdir -p "$PATHSCAN_ROOT/PATH-NEW"
+printf 'path-scan-video' > "$PATHSCAN_ROOT/PATH-NEW/PATH-NEW.mkv"
+cat > "$PATHSCAN_ROOT/PATH-NEW/PATH-NEW.nfo" <<'NFO'
+<movie>
+  <title>Path Scan Movie</title>
+</movie>
+NFO
+request POST /api/v1/scan/paths "$WRITE_TOKEN" "{\"paths\":[\"$PATHSCAN_ROOT/PATH-NEW\"]}"
+expect_status 200 "scan paths add"
+expect_code 0 "scan paths add"
+expect_contains '"library_id":"path-scan-live"' "scan paths resolved library"
+expect_contains '"added":1' "scan paths added count"
+expect_contains '"Path Scan Movie"' "scan paths returned item"
+request GET '/api/v1/items?q=Path%20Scan%20Movie' "$READ"
+expect_status 200 "scan paths item searchable"
+expect_contains '"Path Scan Movie"' "scan paths item immediately indexed"
+
+cat > "$PATHSCAN_ROOT/PATH-NEW/PATH-NEW.nfo" <<'NFO'
+<movie>
+  <title>Path Scan Revised</title>
+</movie>
+NFO
+request POST /api/v1/scan/paths "$WRITE_TOKEN" "{\"library\":\"path-scan-live\",\"paths\":[\"$PATHSCAN_ROOT/PATH-NEW/PATH-NEW.nfo\"]}"
+expect_status 200 "scan paths update sidecar"
+expect_code 0 "scan paths update sidecar"
+expect_contains '"updated":1' "scan paths updated count"
+expect_contains '"Path Scan Revised"' "scan paths updated title"
+
+rm -rf "$PATHSCAN_ROOT/PATH-NEW"
+request POST /api/v1/scan/paths "$ADMIN" "{\"library_id\":\"path-scan-live\",\"paths\":[\"$PATHSCAN_ROOT/PATH-NEW\"]}"
+expect_status 200 "scan paths delete sync"
+expect_code 0 "scan paths delete sync"
+expect_contains '"removed":1' "scan paths removed count"
+request GET '/api/v1/items?q=Path%20Scan%20Revised' "$READ"
+expect_status 200 "scan paths deleted check"
+if printf '%s' "$BODY" | grep -q 'Path Scan Revised'; then
+  fail "scan paths deleted item still indexed: $BODY"
+fi
+
+request DELETE /api/v1/library-settings/path-scan-live "$ADMIN" ""
+expect_status 200 "pathscan library cleanup"
+
 request DELETE "/api/v1/tokens/$WRITE_TOKEN_ID" "$ADMIN"
 expect_status 200 "revoke write token"
 expect_code 0 "revoke write token"
@@ -3318,4 +3362,111 @@ request GET /api/v1/items "$WRITE_TOKEN"
 expect_status 401 "revoked write token"
 expect_code 1101 "revoked write token"
 
-echo "API tests passed (port $PORT, admin page/settings/library-settings/backfill/tokens, write token auth, scans, SSE, ETag, cursor)"
+# Deprecation headers & OpenAPI/api-docs metadata assertions.
+for dep_case in \
+  "/api/v1/items/$ITEM_ID/related|/api/v1/items/{id}/similar" \
+  "/api/v1/playback/statistics|/api/v1/stats/watch" \
+  "/api/v1/movies|/api/v1/items?type=Movie" \
+  "/api/v1/overview|/api/v1/home" \
+  "/api/v1/changes?since=1|/api/v1/changes?after_revision=0"; do
+  dep_path=${dep_case%|*}
+  dep_succ=${dep_case#*|}
+  curl -sS -D "$TMP/dep.hdr" -o "$TMP/dep.body" -H "Authorization: Bearer $READ" "$BASE$dep_path"
+  [ "$(header_value "$TMP/dep.hdr" deprecation)" = "true" ] || fail "deprecated header missing for $dep_path"
+  dep_link=$(header_value "$TMP/dep.hdr" link)
+  case "$dep_link" in
+    *"<$dep_succ>; rel=\"successor-version\""*) ;;
+    *) fail "successor link mismatch for $dep_path: $dep_link" ;;
+  esac
+done
+
+curl -sS -D "$TMP/modern-changes.hdr" -o "$TMP/modern-changes.body" -H "Authorization: Bearer $READ" "$BASE/api/v1/changes?after_revision=0"
+[ -z "$(header_value "$TMP/modern-changes.hdr" deprecation)" ] || fail "modern changes?after_revision=0 must not emit Deprecation header"
+
+request GET /api/v1/openapi.json "$READ"
+expect_status 200 "openapi deprecation check"
+expect_contains '"deprecated":true' "openapi deprecated flag"
+expect_contains '"x-vfast-successor":"/api/v1/stats/watch"' "openapi successor stats/watch"
+
+request GET /api/v1/api-docs "$READ"
+expect_status 200 "api-docs deprecation check"
+expect_contains '"deprecated":true' "api-docs deprecated flag"
+expect_contains '"successor":"/api/v1/items/{id}/similar"' "api-docs successor similar"
+
+# Wave 1 性能特性断言：只读接口版本化 ETag 304、池化 gzip 压缩与 h2c
+HOME_STATUS=$(curl -sS -D "$TMP/home-etag.hdr" -o "$TMP/home-etag.body" -w '%{http_code}' -H "Authorization: Bearer $READ" "$BASE/api/v1/home")
+[ "$HOME_STATUS" = 200 ] || fail "home ETag initial HTTP $HOME_STATUS"
+HOME_ETAG=$(header_value "$TMP/home-etag.hdr" ETag)
+[ -n "$HOME_ETAG" ] || fail "home ETag missing"
+HOME_304=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $READ" -H "If-None-Match: $HOME_ETAG" "$BASE/api/v1/home")
+[ "$HOME_304" = 304 ] || fail "home conditional ETag expected 304, got $HOME_304"
+
+GZIP_STATUS=$(curl -sS -D "$TMP/gzip.hdr" -o "$TMP/gzip.body" -w '%{http_code}' -H "Authorization: Bearer $READ" -H 'Accept-Encoding: gzip' "$BASE/api/v1/openapi.json")
+[ "$GZIP_STATUS" = 200 ] || fail "gzip openapi HTTP $GZIP_STATUS"
+[ "$(header_value "$TMP/gzip.hdr" Content-Encoding)" = "gzip" ] || fail "openapi missing gzip Content-Encoding"
+gzip -dc "$TMP/gzip.body" | grep -q '"openapi"' || fail "gzip openapi decompression failed"
+
+if curl --help all 2>/dev/null | grep -q -- '--http2-prior-knowledge'; then
+  H2C_STATUS=$(curl -sS --http2-prior-knowledge -o /dev/null -w '%{http_code}' "$BASE/health")
+  [ "$H2C_STATUS" = 200 ] || fail "h2c health HTTP $H2C_STATUS"
+fi
+
+# Wave 3 真实 HTTP 接口验证：播放与封面预热、零模型以图搜片、SSE user_data.changed 与性能遥测
+mkdir -p "$TMP/wave3-live/WV-001"
+printf 'wave3-media-bytes' > "$TMP/wave3-live/WV-001/WV-001.mkv"
+cp "$TMP/media/ABC-123/poster.png" "$TMP/wave3-live/WV-001/poster.png"
+cat > "$TMP/wave3-live/WV-001/WV-001.nfo" <<'NFO'
+<movie><title>Wave 3 实测影片</title><year>2026</year></movie>
+NFO
+request PUT /api/v1/library-settings/wave3-live "$ADMIN" \
+  "{\"name\":\"Wave3 Live\",\"enabled\":true,\"roots\":[\"$TMP/wave3-live\"]}"
+expect_status 200 "wave3 library create"
+start_scan '{"library":"wave3-live"}'
+wait_scan
+request GET "/api/v1/items?library=wave3-live&limit=1" "$READ"
+expect_status 200 "wave3 items"
+WAVE3_ITEM_ID=$(printf '%s' "$BODY" | grep -o '"id":"[0-9a-f]\{32\}"' | head -1 | cut -d '"' -f4)
+[ -n "$WAVE3_ITEM_ID" ] || fail "wave3 item id missing: $BODY"
+
+request POST "/api/v1/items/$WAVE3_ITEM_ID/prewarm" "$READ" ""
+expect_status 200 "prewarm item"
+expect_code 0 "prewarm item"
+expect_contains '"thumbnail_warmed":true' "prewarm response field"
+request POST /api/v1/items/missing-item/prewarm "$READ" ""
+expect_status 404 "prewarm missing item"
+expect_code 1600 "prewarm missing item"
+
+BY_IMG_FILE="$TMP/wave3-live/WV-001/poster.png"
+BY_IMG_CT="image/png"
+if [ -s "$TMP/thumb.jpg" ]; then
+  BY_IMG_FILE="$TMP/thumb.jpg"
+  BY_IMG_CT="image/jpeg"
+fi
+SEARCH_IMG_STATUS=$(curl -sS -o "$TMP/by-img.json" -w '%{http_code}' \
+  -H "Authorization: Bearer $READ" -H "Content-Type: $BY_IMG_CT" \
+  --data-binary @"$BY_IMG_FILE" "$BASE/api/v1/search/by-image?limit=5")
+[ "$SEARCH_IMG_STATUS" = 200 ] || fail "search/by-image raw image HTTP $SEARCH_IMG_STATUS"
+grep -q '"analyzed_candidates":' "$TMP/by-img.json" || fail "search/by-image missing analyzed_candidates: $(cat "$TMP/by-img.json")"
+request POST /api/v1/search/by-image "$READ" '{"image":"aGVsbG8="}'
+expect_status 400 "search/by-image invalid image"
+expect_code 1001 "search/by-image invalid image"
+
+curl -sS -N --max-time 3 -H "Authorization: Bearer $READ" "$BASE/api/v1/events" > "$TMP/sse-ud.log" 2>/dev/null &
+SSE_PID=$!
+sleep 0.3
+request PUT "/api/v1/items/$WAVE3_ITEM_ID/user-data" "$ADMIN" '{"is_favorite":true}'
+expect_status 200 "user-data update for SSE"
+wait "$SSE_PID" || true
+grep -q 'event: user_data.changed' "$TMP/sse-ud.log" || fail "SSE missing user_data.changed: $(cat "$TMP/sse-ud.log")"
+
+request DELETE /api/v1/library-settings/wave3-live "$ADMIN" ""
+expect_status 200 "wave3 library cleanup"
+
+request GET /api/v1/metrics "$READ"
+expect_status 200 "metrics endpoint"
+expect_code 0 "metrics endpoint"
+expect_contains '"total_requests":' "metrics total_requests"
+expect_contains '"p95":' "metrics p95"
+expect_contains '"thumbnails":' "metrics thumbnails stats"
+
+echo "API tests passed (port $PORT, admin page/settings/library-settings/backfill/tokens, write token auth, scans, SSE, ETag, cursor, gzip, h2c)"

@@ -115,6 +115,11 @@ ON CONFLICT(id) DO UPDATE SET name=excluded.name, last_login_date=excluded.last_
 	if err := tx.Commit(); err != nil {
 		return HistoryChanges{}, err
 	}
+	if changes.Written > 0 {
+		for _, entry := range imports {
+			s.dataCache.invalidateUser(entry.User.ID)
+		}
+	}
 	return changes, nil
 }
 

@@ -164,18 +164,6 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodeInvalidParam, "字幕格式、语言标签或内容无效。"),
 		nativeDocError(CodeBodyTooLarge, "字幕体积超过上限。"),
 		nativeDocError(CodeForbidden, "目标路径超出媒体库根目录。"))
-	set("DELETE", "/api/v1/items/{id}/trickplay", "清除指定条目的进度条预览雪碧图缓存。", `{"id":"<item-id>","evicted":true}`, id)
-	addErrors("DELETE", "/api/v1/items/{id}/trickplay", nativeDocError(CodeNotFound, "条目不存在。"))
-	set("GET", "/api/v1/trickplay/status", "返回进度条雪碧图缓存覆盖数、占用字节、后台生成队列与 FFmpeg 可用性。",
-		`{"total_items":0,"cached_items":0,"missing_items":0,"cache_bytes":0,"queued_jobs":0,"active_jobs":0,"ffmpeg_available":true}`)
-	setBody("POST", "/api/v1/trickplay/backfill", "为缺少进度条雪碧图的条目入队后台预生成任务。",
-		`{"queued":0,"already_cached":0,"total_candidates":0,"active_jobs":0}`,
-		`{"library":"movies","limit":100}`, false,
-		body("library", "string", "可选媒体库 ID；省略表示全部库。", false),
-		body("limit", "integer", "单次最大入队数 1–2000，默认 100。", false))
-	addErrors("POST", "/api/v1/trickplay/backfill",
-		nativeDocError(CodeLibraryNotFound, "媒体库不存在。"),
-		nativeDocError(CodeOutOfRange, "limit 超出 1–2000。"))
 	userID := query("user_id", "string", "用户 ID；省略时使用默认用户。UserId 是兼容别名。")
 	limit := query("limit", "integer", "返回数量；默认 50，最大 500，非正数使用默认值。")
 	cursor := query("cursor", "string", "上一页返回的 next_cursor；原样传回并进行 URL 编码。")
@@ -189,6 +177,8 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	}}}
 	set("GET", "/api/v1/status", "运行时间、索引规模、各条目类型数和版本；时间戳为 Unix 秒。playable_items 是可播放的视频条目数（影片与分集），titles 是影片与剧集标题数（同一剧集只计一次），因此 titles 不大于 playable_items。",
 		`{"version":"0.1.0-dev","uptime_seconds":12,"items":0,"playable_items":0,"titles":0,"people":0,"libraries":0,"types":{},"analyzed":0,"index_version":1,"last_scan_at":0}`)
+	set("GET", "/api/v1/metrics", "服务运行指标与性能遥测面板（F7.3）：返回请求量、错误数、状态码分布、全局与高频路由 P50/P95/P99 延迟、缩略图内存缓存命中率与 Go 运行时内存。",
+		`{"uptime_seconds":12,"in_flight":1,"total_requests":100,"error_requests":0,"status_counts":{"2xx":100,"3xx":0,"4xx":0,"5xx":0},"latency_ms":{"avg":2.5,"p50":1.0,"p95":8.0,"p99":16.0},"top_routes":[],"cache":{"thumbnails":{"memory_bytes":0,"max_memory_bytes":67108864,"entries":0,"hits":0,"memory_hits":0,"disk_hits":0,"misses":0}},"index":{"items":0,"people":0,"analyzed":0,"libraries":0},"runtime":{"goroutines":12,"heap_alloc_bytes":1048576,"sys_bytes":8388608,"num_gc":2}}`)
 	set("GET", "/api/v1/overview", "全库条目、影片和观看行为统计。playable_items 是可播放的视频条目数（影片与分集），titles 是影片与剧集标题数（同一剧集只计一次）。watched_milliseconds 为所选用户的影片累计观看毫秒数。playback_metrics 为服务启动以来直放、Remux、转码的协商次数和平均协商毫秒数。",
 		`{"items":0,"playable_items":0,"titles":0,"movies":0,"series":0,"episodes":0,"people":0,"actors":0,"tags":0,"studios":0,"genres":0,"favorites":0,"played":0,"resume":0,"plays":0,"watched_milliseconds":0,"sessions":0,"recent_7d":0,"recent_30d":0,"with_overview":0,"with_images":0,"total_hours":0,"average_rating":0,"user_id":"<user-id>","libraries":[],"years":[],"decades":[],"top_genres":[],"top_tags":[],"top_studios":[],"top_actors":[],"ratings":[],"runtimes":[]}`, userID)
 	set("GET", "/api/v1/home", "单次聚合跨库首页数据：最近新增未看、最近播放、续播列表及观看汇总统计，替代客户端按库并发拼装。",
@@ -227,6 +217,19 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
 		nativeDocError(CodeInvalidParam, "q 为空，或用户、类型、limit 参数非法。"),
 		nativeDocError(CodeOutOfRange, "item_limit 或 person_limit 超出 0–100。"))
+	setBody("POST", "/api/v1/search/by-image", "零模型以图搜片：对上传的静态截图（JSON Base64 或 raw image/*）实时计算与视频分析一致的视觉特征向量和 64 位感知哈希，匹配最相似的已分析影片及帧位置。",
+		`{"items":[{"item":{"id":"<item-id>","name":"Example","metadata_status":"complete"},"score":0.97,"visual_score":0.95,"phash_distance":2,"matched_frame_index":3,"frame_count":8,"estimated_fraction":0.438}],"total":1,"analyzed_candidates":100,"elapsed_ms":3}`,
+		`{"image":"<base64>","library":"movies","limit":20}`, false,
+		body("image", "string", "Base64（支持 data:image/...;base64, 前缀）编码的 JPEG/PNG/GIF/WebP 图片；当 Content-Type 为 image/* 时直接发送原始图片字节（解码上限 8 MiB）。", true),
+		body("library", "string", "可选媒体库 ID，逗号分隔；library_id 为兼容别名。", false),
+		userID,
+		body("limit", "integer", "返回条数 1–200，默认 20。", false))
+	addErrors("POST", "/api/v1/search/by-image",
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeUnsupportedMedia, "不支持的请求体类型。"),
+		nativeDocError(CodeBodyTooLarge, "图片或请求体超过大小限制。"),
+		nativeDocError(CodeInvalidParam, "图片无效、用户不存在或 limit 非法。"),
+		nativeDocError(CodeOutOfRange, "limit 超出 1–200。"))
 	set("GET", "/api/v1/users", "可记录观看数据的本地用户和导入用户；source 为 local 或 jellyfin。",
 		`{"items":[{"id":"<user-id>","name":"vfast","source":"local"}]}`)
 	set("GET", "/api/v1/movies", "影片与所选用户的数据，含总数、偏移、每条进度和筛选结果的 summary。user_data.watched_milliseconds 为该影片累计观看毫秒数；user_data.rating 为个人星级，未评分时省略。",
@@ -416,6 +419,18 @@ func nativeAPIDetails() map[string]apiDocDetail {
 	scanDetail.Responses = append(scanDetail.Responses, nativeDocError(CodeUnsupportedMedia, "有请求体时 Content-Type 不是 application/json。"))
 	details["POST /api/v1/scan"] = scanDetail
 	addErrors("POST", "/api/v1/scan", nativeDocError(CodeLibraryNotFound, "媒体库不存在。"), nativeDocError(CodeScanRunning, "相关媒体库已有扫描在进行。"))
+	setBody("POST", "/api/v1/scan/paths", "同步扫描指定目录或文件，仅更新命中子集对应的目录索引与内存快照，适合刮削写入或单条删除后的即时增量同步。",
+		`{"library_id":"movies","library_ids":["movies"],"stats":{"added":1,"updated":0,"removed":0,"skipped":0,"errors":0,"elapsed_ms":4},"changed_ids":["<item-id>"],"removed_ids":[],"items":[]}`,
+		`{"library":"movies","paths":["/media/Movies/ABC-123"]}`, false,
+		body("paths", "array<string>", "必填，待扫描的绝对文件或子目录路径列表，必须位于已启用媒体库根目录下。", true),
+		body("library", "string", "可选，目标媒体库 ID；省略时按各路径匹配最长根目录。", false),
+		body("library_id", "string", "library 的兼容别名；同时提供时优先 library。", false))
+	addErrors("POST", "/api/v1/scan/paths",
+		nativeDocError(CodeMissingParam, "paths 为空。"),
+		nativeDocError(CodeInvalidParam, "存在空白或非绝对路径。"),
+		nativeDocError(CodePathUnavailable, "路径不在媒体库根目录下或不可访问。"),
+		nativeDocError(CodeLibraryNotFound, "指定的媒体库不存在。"),
+		nativeDocError(CodeScanRunning, "目标媒体库已有扫描在进行。"))
 	set("GET", "/api/v1/scan/{taskId}", "当前进程内的扫描状态、阶段和整体百分比（0–100）；完成时可能含 stats、warnings 或 error。",
 		`{"id":"<task-id>","status":"running","phase":"discover","processed":0,"total":0,"percent":12,"started_at":1760000000}`, path("taskId", "启动扫描返回的任务 ID。"))
 	addErrors("GET", "/api/v1/scan/{taskId}", nativeDocError(CodeScanNotFound, "扫描任务不存在或服务已重启。"))
@@ -764,9 +779,27 @@ func nativeAPIDetails() map[string]apiDocDetail {
 		nativeDocError(CodeInvalidParam, "播放字段或推荐归因对象非法。"),
 		nativeDocError(CodeOutOfRange, "播放位置超出允许范围。"))
 	details["GET /api/v1/people/{id}/images/{type}"] = apiDocDetail{
-		Parameters:     []apiDocParameter{id, path("type", "兼容路由参数；当前只返回人物主图，不按 type 筛选。")},
-		RequestHeaders: imageHeaders, Responses: imageResponses,
+		Parameters: []apiDocParameter{
+			id,
+			path("type", "兼容路由参数；当前只返回人物主图，不按 type 筛选。"),
+			query("maxWidth", "integer", "目标最大宽度 1–8192；省略或 0 返回原图。"),
+			query("maxHeight", "integer", "目标最大高度 1–8192；省略或 0 返回原图。"),
+		},
+		RequestHeaders: imageHeaders,
+		Responses: append(imageResponses[:len(imageResponses):len(imageResponses)],
+			nativeDocError(CodeInvalidParam, "缩放尺寸不是整数。"),
+			nativeDocError(CodeOutOfRange, "缩放尺寸为负数或超过 8192。")),
 	}
+	setBody("POST", "/api/v1/items/{id}/prewarm", "预热条目主媒体源的 MP4 moov hvc1 偏移缓存与 480px 主图缩略图，减少详情打开与首帧起播等待。",
+		`{"item_id":"<item-id>","media_source_id":"<source-id>","mp4_patched_offsets":2,"thumbnail_warmed":true,"elapsed_ms":4}`,
+		`{"warm_thumbnail":true}`, false,
+		id,
+		body("media_source_id", "string", "指定媒体源 ID；省略时选择条目的主媒体源。", false),
+		body("warm_thumbnail", "boolean", "是否同时预生成 480px Primary 缩略图，默认 true。", false))
+	addErrors("POST", "/api/v1/items/{id}/prewarm",
+		nativeDocError(CodeMediaNotFound, "条目不存在。"),
+		nativeDocError(CodeMediaSourceMissing, "指定媒体源不存在。"),
+		nativeDocError(CodeNoPlayableSource, "条目没有可播放的媒体源。"))
 	setBody("POST", "/api/v1/items/{id}/playback", "按客户端直放支持与分辨率/码率限制协商最优播放方案（direct、remux 或 transcode），返回播放 URL、音字幕轨列表与转码决策。",
 		`{"mode":"remux","url":"/api/v1/items/<item-id>/master.m3u8","play_session_id":"<session-id>","direct_url":"/api/v1/items/<item-id>/stream","hls_url":"/api/v1/items/<item-id>/master.m3u8","container":"mkv","duration_ticks":0,"bitrate":0,"media_source":{},"media_sources":[],"streams":[],"subtitles":[]}`,
 		`{"video_codecs":["h264","hevc"],"audio_codecs":["aac"],"allow_transcode":true}`, false,
@@ -830,24 +863,10 @@ func nativeAPIDetails() map[string]apiDocDetail {
 			nativeDocError(CodeTranscodeNotFound, "转码会话不存在或已过期。"),
 		},
 	}
-	set("GET", "/api/v1/playback/cache", "查看活动或闲置转码/字幕缓存、条目缩略图及预览缓存的总字节数。",
-		`{"transcode_bytes":123456,"thumbnail_bytes":1234,"trickplay_bytes":5678}`)
-	set("DELETE", "/api/v1/playback/cache", "清理闲置转码/字幕缓存、条目缩略图和预览缓存，返回剩余字节数。活动转码会话继续运行。",
-		`{"transcode_bytes":123456,"thumbnail_bytes":0,"trickplay_bytes":0}`)
-	details["GET /api/v1/items/{id}/trickplay"] = apiDocDetail{
-		Parameters: []apiDocParameter{id},
-		Responses: []apiDocResponse{
-			{Status: 200, ContentType: "text/vtt", Description: "预览时间轴，含相对 JPEG 地址和每帧 xywh 坐标。"},
-			notFound, nativeDocError(CodeInternal, "没有可用的预览缓存，且本次抽帧未完成。"),
-		},
-	}
-	details["GET /api/v1/items/{id}/trickplay/{file}"] = apiDocDetail{
-		Parameters: []apiDocParameter{id, path("file", "从当前 WebVTT 读取的 JPEG 文件名。")},
-		Responses: []apiDocResponse{
-			{Status: 200, ContentType: "image/jpeg", Description: "与当前时间轴对应的 JPEG 图集。"},
-			{Status: 304, Description: "图集 ETag 命中。"}, notFound,
-		},
-	}
+	set("GET", "/api/v1/playback/cache", "查看活动或闲置转码/字幕缓存及条目缩略图的总字节数。",
+		`{"transcode_bytes":123456,"thumbnail_bytes":1234}`)
+	set("DELETE", "/api/v1/playback/cache", "清理闲置转码/字幕缓存及条目缩略图，返回剩余字节数。活动转码会话继续运行。",
+		`{"transcode_bytes":123456,"thumbnail_bytes":0}`)
 	details["GET /api/v1/items/{id}/subtitles/{index}"] = apiDocDetail{
 		Parameters: []apiDocParameter{id, path("index", "字幕流绝对序号。支持 .vtt（默认）、.m3u8（文本字幕的 HLS 列表）或 .sup（PGS）。"), query("media_source_id", "string", "媒体源 ID；MediaSourceId 为兼容别名。")},
 		Responses: []apiDocResponse{

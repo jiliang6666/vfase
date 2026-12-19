@@ -11,6 +11,18 @@ import (
 	"sync"
 )
 
+func isWantedExtension(ext string) bool {
+	return videoExtensions[ext] ||
+		imageExtensions[ext] ||
+		ext == "nfo" ||
+		ext == "json" ||
+		subtitleExtensions[ext]
+}
+
+func ignoredEntryName(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, ".vfast-tmp-")
+}
+
 // videoExtensions 是可识别的媒体容器扩展名。
 var videoExtensions = map[string]bool{
 	"mkv": true, "mp4": true, "m4v": true, "mov": true, "avi": true,
@@ -93,7 +105,7 @@ func walkRoot(ctx context.Context, root string, workers int, onProgress func(int
 		if len(topEntries) == 0 {
 			return
 		}
-		percent := min(100, int(visited*100/float64(len(topEntries))))
+		percent := min(100, int((visited+1e-9)*100/float64(len(topEntries))))
 		if percent > lastPercent {
 			lastPercent = percent
 			onProgress(percent)
@@ -101,73 +113,199 @@ func walkRoot(ctx context.Context, root string, workers int, onProgress func(int
 	}
 
 	result := newWalkResult()
-	var subDirs []string
+	var subDirs []dirTask
 	for _, entry := range topEntries {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, ".vfast-tmp-") {
+		if ignoredEntryName(name) {
 			step(1)
 			continue
 		}
 		path := filepath.Join(root, name)
 		if entry.IsDir() {
-			subDirs = append(subDirs, path)
+			subDirs = append(subDirs, dirTask{path: path, weight: 1})
+			continue
+		}
+		ext, wanted := wantedExtension(name)
+		if !wanted {
+			step(1)
 			continue
 		}
 		info, err := entry.Info()
 		if err == nil {
-			result.addFile(root, path, name, info)
+			result.addFileWithExt(root, path, ext, info)
 		} else {
 			result.markIncomplete(path)
 		}
 		step(1)
 	}
 
-	if workers <= 1 || len(subDirs) <= 1 {
+	if len(subDirs) == 0 {
+		return result, nil
+	}
+
+	if workers <= 1 {
 		for _, subDir := range subDirs {
-			if err := walkSubTree(ctx, subDir, result, 1, step); err != nil {
+			if err := walkSubTree(ctx, subDir.path, result, subDir.weight, step); err != nil {
 				return nil, err
 			}
 		}
 		return result, nil
 	}
 
-	workerCount := min(workers, len(subDirs))
-	jobs := make(chan string)
-	partials := make([]*walkResult, workerCount)
+	// All-depth concurrent directory worker pool using a LIFO work stack so
+	// deep nested NAS libraries utilize all workers without spawning extra goroutines.
+	var (
+		mu       sync.Mutex
+		cond     = sync.NewCond(&mu)
+		stack    = make([]dirTask, len(subDirs))
+		pending  = len(subDirs)
+		canceled bool
+		walkErr  error
+	)
+	for i := range subDirs {
+		stack[i] = subDirs[len(subDirs)-1-i]
+	}
+	stopAfter := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		canceled = true
+		cond.Broadcast()
+		mu.Unlock()
+	})
+	defer stopAfter()
+
+	partials := make([]*walkResult, workers)
 	var wg sync.WaitGroup
-	wg.Add(workerCount)
-	for i := 0; i < workerCount; i++ {
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
 		partials[i] = newWalkResult()
 		go func(local *walkResult) {
 			defer wg.Done()
-			for dir := range jobs {
-				if walkSubTree(ctx, dir, local, 1, step) != nil {
+			for {
+				mu.Lock()
+				for len(stack) == 0 && pending > 0 && !canceled && walkErr == nil {
+					cond.Wait()
+				}
+				if canceled || walkErr != nil || len(stack) == 0 {
+					mu.Unlock()
 					return
 				}
+				n := len(stack) - 1
+				task := stack[n]
+				stack = stack[:n]
+				mu.Unlock()
+
+				children, err := walkSingleDir(ctx, task.path, local, task.weight, step)
+
+				mu.Lock()
+				if err != nil && walkErr == nil {
+					walkErr = err
+				}
+				for idx := len(children) - 1; idx >= 0; idx-- {
+					stack = append(stack, children[idx])
+				}
+				pending += len(children) - 1
+				if len(children) > 0 || pending == 0 || walkErr != nil {
+					cond.Broadcast()
+				}
+				mu.Unlock()
 			}
 		}(partials[i])
 	}
-sendLoop:
-	for _, dir := range subDirs {
-		select {
-		case jobs <- dir:
-		case <-ctx.Done():
-			break sendLoop
-		}
-	}
-	close(jobs)
 	wg.Wait()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if walkErr != nil {
+		return nil, walkErr
+	}
 	for _, local := range partials {
 		result.mergeFrom(local)
 	}
 	return result, nil
+}
+
+type dirTask struct {
+	path   string
+	weight float64
+}
+
+func wantedExtension(name string) (string, bool) {
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 || dot+1 >= len(name) {
+		return "", false
+	}
+	ext := strings.ToLower(name[dot+1:])
+	return ext, isWantedExtension(ext)
+}
+
+func walkSingleDir(ctx context.Context, subRoot string, result *walkResult, weight float64, step func(float64)) ([]dirTask, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(subRoot)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		result.markIncomplete(subRoot)
+		step(weight)
+		return nil, nil
+	}
+	if len(entries) == 0 {
+		step(weight)
+		return nil, nil
+	}
+	share := weight / float64(len(entries))
+	var children []dirTask
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := entry.Name()
+		if ignoredEntryName(name) {
+			step(share)
+			continue
+		}
+		path := filepath.Join(subRoot, name)
+		if entry.IsDir() {
+			children = append(children, dirTask{path: path, weight: share})
+			continue
+		}
+		ext, wanted := wantedExtension(name)
+		if !wanted {
+			step(share)
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil {
+			result.addFileWithExt(subRoot, path, ext, info)
+		} else {
+			result.markIncomplete(path)
+		}
+		step(share)
+	}
+	return children, nil
+}
+
+func walkSubTree(ctx context.Context, subRoot string, result *walkResult, weight float64, step func(float64)) error {
+	stack := []dirTask{{path: subRoot, weight: weight}}
+	for len(stack) > 0 {
+		n := len(stack) - 1
+		task := stack[n]
+		stack = stack[:n]
+		children, err := walkSingleDir(ctx, task.path, result, task.weight, step)
+		if err != nil {
+			return err
+		}
+		for i := len(children) - 1; i >= 0; i-- {
+			stack = append(stack, children[i])
+		}
+	}
+	return nil
 }
 
 func newWalkResult() *walkResult {
@@ -198,15 +336,18 @@ func (r *walkResult) mergeFrom(other *walkResult) {
 	}
 }
 
-func (r *walkResult) addFile(folder, path, name string, info fs.FileInfo) {
-	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(name), "."))
+func (r *walkResult) addFileWithExt(folder, path, ext string, info fs.FileInfo) {
 	record := dirEntry{
-		path: path, size: info.Size(), mtime: info.ModTime().UnixNano(),
-		created: fileCreatedAt(path, info),
+		path:  path,
+		size:  info.Size(),
+		mtime: info.ModTime().UnixNano(),
+	}
+	if videoExtensions[ext] {
+		record.created = fileCreatedAt(path, info)
+		r.media[folder] = append(r.media[folder], record)
+		return
 	}
 	switch {
-	case videoExtensions[ext]:
-		r.media[folder] = append(r.media[folder], record)
 	case imageExtensions[ext]:
 		r.images[folder] = append(r.images[folder], record)
 	case ext == "nfo" || ext == "json":
@@ -221,6 +362,9 @@ func (r *walkResult) markIncomplete(path string) {
 }
 
 func (r *walkResult) hasIncompleteWithin(root string) bool {
+	if len(r.incomplete) == 0 {
+		return false
+	}
 	for path := range r.incomplete {
 		if pathWithin(root, path) {
 			return true
@@ -243,49 +387,4 @@ func pathWithin(root, path string) bool {
 	path = normalizePath(path)
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func walkSubTree(ctx context.Context, subRoot string, result *walkResult, weight float64, step func(float64)) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(subRoot)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		result.markIncomplete(subRoot)
-		step(weight)
-		return nil
-	}
-	if len(entries) == 0 {
-		step(weight)
-		return nil
-	}
-	share := weight / float64(len(entries))
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
-			step(share)
-			continue
-		}
-		path := filepath.Join(subRoot, name)
-		if entry.IsDir() {
-			if err := walkSubTree(ctx, path, result, share, step); err != nil {
-				return err
-			}
-			continue
-		}
-		info, err := entry.Info()
-		if err == nil {
-			result.addFile(subRoot, path, name, info)
-		} else {
-			result.markIncomplete(path)
-		}
-		step(share)
-	}
-	return nil
 }
