@@ -841,11 +841,16 @@ func parseStaleTime(raw string) (time.Time, bool) {
 	if raw == "" {
 		return time.Time{}, false
 	}
-	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return parsed.UTC(), true
-	}
-	if parsed, err := time.Parse("2006-01-02", raw); err == nil {
-		return parsed.UTC(), true
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return parsed.UTC(), true
+		}
 	}
 	return time.Time{}, false
 }

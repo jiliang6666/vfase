@@ -105,11 +105,11 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 			stats.WatchedItems++
 		} else {
 			stats.UnwatchedItems++
-			ts, _ := parseStaleTime(item.DateCreated)
+			ts, rawDate := resolveItemAddedTime(*item)
 			latestEntries = append(latestEntries, latestEntry{
 				item:      *item,
 				createdAt: ts,
-				rawDate:   item.DateCreated,
+				rawDate:   rawDate,
 			})
 		}
 		if ud.IsFavorite {

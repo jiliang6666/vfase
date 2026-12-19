@@ -228,6 +228,47 @@ func TestHandleHome(t *testing.T) {
 	}
 }
 
+func TestHandleHomeMixedDateFormatsAndUpdatedAtFallback(t *testing.T) {
+	env := newTestEnv(t)
+	userID := userstore.DefaultUserID
+	libBRoot := filepath.Join(filepath.Dir(env.root), "media-b-dates")
+	if err := os.MkdirAll(libBRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resp, body := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/library-settings/lib-b", "admin-token",
+		`{"name":"Lib B","enabled":true,"roots":["`+filepath.ToSlash(libBRoot)+`"]}`)
+	if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
+		t.Fatalf("register lib-b failed: status=%d code=%d msg=%s", resp.StatusCode, body.Code, body.Message)
+	}
+	items := []model.Item{
+		{ID: "hm-space", LibraryID: "lib", Type: model.TypeMovie, Name: "Space Format", DateCreated: "2026-12-16 21:35:44", UpdatedAt: 100},
+		{ID: "hm-notz", LibraryID: "lib", Type: model.TypeMovie, Name: "No TZ T Format", DateCreated: "2026-11-01T12:00:00", UpdatedAt: 100},
+		{ID: "hm-rfc", LibraryID: "lib-b", Type: model.TypeMovie, Name: "RFC3339 Format", DateCreated: "2026-10-06T18:51:54Z", UpdatedAt: 100},
+		{ID: "hm-fallback", LibraryID: "lib-b", Type: model.TypeMovie, Name: "UpdatedAt Fallback", UpdatedAt: 1797457168},
+	}
+	env.srv.index.Store(index.Build(items, nil))
+
+	resp, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/home?library=lib,lib-b&user_id="+userID, "read-token", "")
+	if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
+		t.Fatalf("home status=%d code=%d msg=%s", resp.StatusCode, body.Code, body.Message)
+	}
+	var home nativeHomeResponse
+	if err := json.Unmarshal(body.Data, &home); err != nil {
+		t.Fatalf("unmarshal home: %v", err)
+	}
+	want := []string{"hm-fallback", "hm-space", "hm-notz", "hm-rfc"}
+	if len(home.LatestUnwatched) != len(want) {
+		t.Fatalf("latest_unwatched len=%d want %d", len(home.LatestUnwatched), len(want))
+	}
+	for i, id := range want {
+		if home.LatestUnwatched[i].ID != id {
+			t.Fatalf("latest_unwatched[%d]=%s want %s (full order: %+v)", i, home.LatestUnwatched[i].ID, id, []string{
+				home.LatestUnwatched[0].ID, home.LatestUnwatched[1].ID, home.LatestUnwatched[2].ID, home.LatestUnwatched[3].ID,
+			})
+		}
+	}
+}
+
 func TestHandleDiscovery(t *testing.T) {
 	env, userID := seedScrapeNativeAPIFixture(t)
 
