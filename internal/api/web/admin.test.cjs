@@ -2682,8 +2682,34 @@ test('媒体库页支持增删改远程工作目录白名单', async () => {
 
   await harness.connect('write-token');
   const doc = harness.document;
-  assert.match(doc.getElementById('workspaceRootList').textContent, /下载目录/);
-  assert.match(doc.getElementById('workspaceRootList').textContent, /\/volume1\/downloads/);
+  const wsList = doc.getElementById('workspaceRootList');
+  assert.match(wsList.textContent, /下载目录/);
+  assert.match(wsList.textContent, /\/volume1\/downloads/);
+  const wsCard = wsList.querySelector('[data-workspace-root-id="downloads"]');
+  assert.ok(wsCard, '应使用与媒体库一致的卡片结构');
+  assert.match(wsCard.className, /\blibrary-item\b/);
+  const wsCopy = wsCard.querySelector('.library-item-copy');
+  assert.ok(wsCopy, '应包含 library-item-copy 内容区');
+  assert.ok(wsCopy.querySelector('.library-identity'), '应包含 library-identity 标识区');
+  assert.ok(wsCopy.querySelector('.library-name'), '应包含 library-name 标题');
+  const wsBadge = wsCopy.querySelector('.library-badge');
+  assert.ok(wsBadge && /\bactive\b/.test(wsBadge.className), '可访问状态应使用 active 徽章');
+  assert.ok(wsCopy.querySelector('.library-root-list'), '目录路径应使用 library-root-list');
+  const wsActions = wsCard.querySelector('.library-actions');
+  assert.ok(wsActions, '应包含 library-actions 操作区');
+  const editBtn = wsActions.querySelector('[data-workspace-edit="downloads"]');
+  assert.ok(editBtn && /\bghost\b/.test(editBtn.className), '编辑按钮应使用 button ghost');
+  const delBtnInitial = wsActions.querySelector('[data-workspace-delete="downloads"]');
+  assert.ok(delBtnInitial && /\bdanger\b/.test(delBtnInitial.className), '删除按钮应使用 button danger');
+
+  editBtn.click();
+  const selectedCard = wsList.querySelector('[data-workspace-root-id="downloads"]');
+  assert.match(selectedCard.className, /\bis-selected\b/, '点击编辑后卡片应高亮选中');
+  assert.equal(doc.getElementById('saveWorkspaceRoot').textContent, '保存更改');
+
+  doc.getElementById('newWorkspaceRoot').click();
+  const clearedCard = wsList.querySelector('[data-workspace-root-id="downloads"]');
+  assert.doesNotMatch(clearedCard.className, /\bis-selected\b/, '点击新建后应取消选中');
 
   doc.getElementById('workspaceRootId').value = 'failed';
   doc.getElementById('workspaceRootName').value = '失败归档';
@@ -2695,7 +2721,7 @@ test('媒体库页支持增删改远程工作目录白名单', async () => {
   assert.match(doc.getElementById('workspaceRootEditorStatus').textContent, /已保存工作目录/);
 
   const delBtn = doc.getElementById('workspaceRootList').querySelector('[data-workspace-delete="downloads"]');
-  assert.ok(delBtn, '应渲染移除按钮');
+  assert.ok(delBtn, '应渲染删除按钮');
   delBtn.click();
   await harness.settle();
 

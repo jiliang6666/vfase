@@ -771,6 +771,7 @@
       gap: 13px;
       align-items: start;
     }
+    .library-layout + .library-layout { margin-top: 24px; }
     .library-panel { min-width: 0; padding: 19px 20px; }
     .library-panel-head {
       display: flex;
@@ -880,6 +881,7 @@
     .library-roots-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
     .library-roots-head strong { font-size: 13px; }
     .library-path-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-top: 7px; }
+    .library-path-row.is-single { grid-template-columns: minmax(0, 1fr); }
     .library-path-row .input { min-width: 0; font-family: var(--mono); font-size: 12px; }
     .library-remove-path { min-height: 40px; padding: 7px 9px; font-size: 11.5px; }
     .library-help { margin: 0; color: var(--faint); font-size: 11px; line-height: 1.6; }
@@ -1325,7 +1327,7 @@
             </section>
           </div>
 
-          <div class="library-layout" style="margin-top: 24px">
+          <div class="library-layout">
             <section class="card library-panel" aria-labelledby="workspaceRootListTitle">
               <div class="library-panel-head">
                 <div>
@@ -1350,18 +1352,25 @@
                 <div class="library-fields">
                   <label class="field-inline" for="workspaceRootId">
                     <span>ID</span>
-                    <input class="input" id="workspaceRootId" name="workspaceRootId" type="text" required pattern="[A-Za-z0-9_\-]+" autocomplete="off" spellcheck="false" placeholder="例如 downloads">
+                    <input class="input" id="workspaceRootId" name="workspaceRootId" type="text" required pattern="[A-Za-z0-9_\-]+" autocomplete="off" spellcheck="false" aria-describedby="workspaceRootIdHelp" placeholder="例如 downloads">
                   </label>
                   <label class="field-inline" for="workspaceRootName">
                     <span>显示名称</span>
                     <input class="input" id="workspaceRootName" name="workspaceRootName" type="text" required autocomplete="off" placeholder="例如 下载目录">
                   </label>
                 </div>
-                <label class="field-inline" for="workspaceRootPath" style="margin-top: 10px">
-                  <span>目录路径</span>
-                  <input class="input" id="workspaceRootPath" name="workspaceRootPath" type="text" required autocomplete="off" spellcheck="false" placeholder="/volume1/downloads">
-                </label>
-                <p class="library-help">必须填写 vfast 服务所在机器上的绝对路径，不能为系统根目录或 vfast 数据目录。</p>
+                <p class="library-help" id="workspaceRootIdHelp">ID 仅允许 ASCII 字母、数字、下划线与连字符，创建后不能修改。</p>
+
+                <fieldset class="library-roots">
+                  <div class="library-roots-head">
+                    <strong>目录路径</strong>
+                  </div>
+                  <p class="library-help">必须填写 vfast 服务所在机器上的绝对路径，不能为系统根目录或 vfast 数据目录。</p>
+                  <div class="library-path-row is-single">
+                    <input class="input" id="workspaceRootPath" name="workspaceRootPath" type="text" required autocomplete="off" spellcheck="false" aria-label="目录路径" placeholder="/media/download">
+                  </div>
+                </fieldset>
+
                 <p class="library-message" id="workspaceRootEditorStatus" role="status" aria-live="polite">连接后可保存工作目录。</p>
                 <div class="library-editor-actions">
                   <button id="saveWorkspaceRoot" class="button primary" type="submit">保存工作目录</button>
@@ -3158,6 +3167,7 @@
       const busy = state.workspaceRootSaveBusy;
       const form = $("workspaceRootForm");
       if (form) {
+        form.setAttribute("aria-busy", busy ? "true" : "false");
         for (const control of form.querySelectorAll("input, button")) {
           if (control.id === "workspaceRootId" && state.workspaceRootMode === "edit") {
             control.disabled = true;
@@ -3166,8 +3176,19 @@
           }
         }
       }
+      const saveBtn = $("saveWorkspaceRoot");
+      if (saveBtn) {
+        saveBtn.textContent = busy
+          ? "正在保存…"
+          : (state.workspaceRootMode === "edit" ? "保存更改" : "保存工作目录");
+      }
       const list = $("workspaceRootList");
-      if (list) list.setAttribute("aria-busy", state.workspaceRootLoadBusy ? "true" : "false");
+      if (list) {
+        list.setAttribute("aria-busy", state.workspaceRootLoadBusy ? "true" : "false");
+        for (const btn of list.querySelectorAll("[data-workspace-edit], [data-workspace-delete]")) {
+          btn.disabled = busy;
+        }
+      }
     }
 
     function populateWorkspaceRootEditor(item) {
@@ -3180,8 +3201,8 @@
       if (item) {
         state.workspaceRootMode = "edit";
         state.workspaceRootEditingId = item.id;
-        if (title) title.textContent = `编辑工作目录：${item.name || item.id}`;
-        if (meta) meta.textContent = "修改显示名称或 NAS 目录路径；ID 创建后不可更改。";
+        if (title) title.textContent = "编辑工作目录";
+        if (meta) meta.textContent = `正在编辑「${item.name || item.id}」；ID 创建后不能修改。`;
         idInput.value = item.id;
         idInput.disabled = true;
         nameInput.value = item.name;
@@ -3196,6 +3217,7 @@
         nameInput.value = "";
         pathInput.value = "";
       }
+      renderWorkspaceRootList();
       applyWorkspaceRootAvailability();
     }
 
@@ -3203,71 +3225,92 @@
       if (!workspaceRootUI.mounted) return;
       const list = $("workspaceRootList");
       list.textContent = "";
+      list.setAttribute("aria-busy", state.workspaceRootLoadBusy ? "true" : "false");
       if (!state.connectedToken && state.workspaceRoots === null) {
         setWorkspaceRootStatus("连接后加载工作目录白名单。");
         return;
       }
       if (state.workspaceRootLoadBusy) {
-        setWorkspaceRootStatus(state.workspaceRoots === null ? "正在读取工作目录…" : "正在刷新工作目录…");
+        setWorkspaceRootStatus(state.workspaceRoots === null ? "正在读取工作目录…" : "正在刷新，当前显示上次结果…");
       } else if (state.workspaceRootError) {
         setWorkspaceRootStatus("无法加载工作目录：" + state.workspaceRootError, true);
       } else if (state.workspaceRoots === null) {
-        setWorkspaceRootStatus("连接后加载工作目录白名单。");
+        setWorkspaceRootStatus("尚未加载工作目录。");
       } else {
         setWorkspaceRootStatus(
           state.workspaceRoots.length
-            ? `已配置 ${state.workspaceRoots.length} 个远程工作目录（媒体库根目录已自动包含在白名单中）。`
-            : "尚未添加额外工作目录（下载源目录、失败目录可在此添加）。"
+            ? `共 ${state.workspaceRoots.length} 个远程工作目录（媒体库根目录已自动包含在白名单中）。`
+            : "尚未配置远程工作目录。填写右侧表单即可添加。"
         );
       }
       if (!state.workspaceRoots || state.workspaceRoots.length === 0) {
-        const empty = document.createElement("p");
-        empty.className = "library-empty";
-        empty.textContent = "暂无额外工作目录。可在右侧添加下载目录或失败归档目录。";
-        list.append(empty);
+        if (!state.workspaceRootLoadBusy) {
+          const empty = document.createElement("div");
+          empty.className = "library-empty";
+          empty.textContent = state.workspaceRootError
+            ? "工作目录列表暂不可用。可重试刷新，已输入的编辑内容不会受影响。"
+            : "这里还没有远程工作目录。可在右侧添加下载目录或失败归档目录。";
+          list.append(empty);
+        }
         return;
       }
       for (const item of state.workspaceRoots) {
+        const displayName = item.name || item.id;
         const card = document.createElement("article");
-        card.className = "library-card";
+        card.className = "library-item" +
+          (state.workspaceRootMode === "edit" && state.workspaceRootEditingId === item.id ? " is-selected" : "");
         card.setAttribute("role", "listitem");
+        card.setAttribute("data-workspace-root-id", item.id);
 
-        const head = document.createElement("div");
-        head.className = "library-card-head";
         const copy = document.createElement("div");
-        const title = document.createElement("h4");
-        title.textContent = item.name || item.id;
-        const meta = document.createElement("p");
-        meta.className = "library-card-id";
-        meta.textContent = `${item.id} · ${item.exists ? "目录可访问" : "目录不存在"}`;
-        copy.append(title, meta);
-        head.append(copy);
+        copy.className = "library-item-copy";
+        const identity = document.createElement("div");
+        identity.className = "library-identity";
+        const title = document.createElement("strong");
+        title.className = "library-name";
+        title.textContent = displayName;
+        const badge = document.createElement("span");
+        badge.className = "library-badge " + (item.exists ? "active" : "paused");
+        badge.textContent = item.exists ? "可访问" : "目录不存在";
+        const idEl = document.createElement("span");
+        idEl.className = "library-id";
+        idEl.textContent = "ID " + item.id;
+        identity.append(title, badge, idEl);
+
+        const count = document.createElement("p");
+        count.className = "library-root-count";
+        count.textContent = "1 个工作目录";
+
+        const roots = document.createElement("ul");
+        roots.className = "library-root-list";
+        const pathEl = document.createElement("li");
+        pathEl.textContent = item.path;
+        roots.append(pathEl);
+
+        copy.append(identity, count, roots);
 
         const actions = document.createElement("div");
-        actions.className = "library-card-actions";
+        actions.className = "library-actions";
         const editBtn = document.createElement("button");
         editBtn.type = "button";
-        editBtn.className = "button quiet";
+        editBtn.className = "button ghost";
         editBtn.textContent = "编辑";
         editBtn.dataset.workspaceEdit = item.id;
+        editBtn.setAttribute("aria-label", "编辑工作目录 " + displayName);
+        editBtn.disabled = state.workspaceRootSaveBusy;
         editBtn.addEventListener("click", () => populateWorkspaceRootEditor(item));
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
-        delBtn.className = "button ghost";
-        delBtn.textContent = "移除";
+        delBtn.className = "button danger";
+        delBtn.textContent = "删除";
         delBtn.dataset.workspaceDelete = item.id;
+        delBtn.setAttribute("aria-label", "删除工作目录 " + displayName);
+        delBtn.disabled = state.workspaceRootSaveBusy;
         delBtn.addEventListener("click", () => deleteWorkspaceRoot(item));
 
         actions.append(editBtn, delBtn);
-        head.append(actions);
-        card.append(head);
-
-        const pathEl = document.createElement("p");
-        pathEl.className = "library-root-item";
-        pathEl.textContent = item.path;
-        card.append(pathEl);
-
+        card.append(copy, actions);
         list.append(card);
       }
     }
