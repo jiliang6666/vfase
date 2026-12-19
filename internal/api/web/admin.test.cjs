@@ -819,12 +819,19 @@ function buildDocument(html) {
   const strategy = add(main, 'section', 'strategy');
   const weights = add(strategy, 'div', 'weights');
   for (const key of weightKeys) {
-    add(weights, 'input', weightIds[key], {
+    const range = add(weights, 'input', weightIds[key], {
       type: 'range',
       data: {'data-weight': key}
     });
+    range.dataset.weight = key;
     const output = add(weights, 'output', '', {data: {'data-output': key}});
     output.setAttribute('data-output', key);
+    const numberInput = add(weights, 'input', '', {
+      type: 'number',
+      data: {'data-weight-input': key}
+    });
+    numberInput.setAttribute('data-weight-input', key);
+    numberInput.dataset.weightInput = key;
   }
   add(strategy, 'strong', 'weightTotal', {textContent: '—'});
   add(strategy, 'button', 'resetWeights', {type: 'button'});
@@ -1224,6 +1231,63 @@ test('恢复默认权重在连接前也使用内置默认值', async () => {
   assert.deepEqual(values(), expected, '恢复默认权重不能把滑杆归零');
   assert.equal(document.getElementById('weightTotal').textContent, '110.00%');
   assert.equal(harness.calls.length, 0);
+});
+
+test('推荐策略支持直接输入比例并与滑杆、合计联动', async () => {
+  const harness = createHarness(async () => {
+    throw new Error('未连接时不应请求接口');
+  });
+  const document = harness.document;
+  const visualRange = document.querySelector('[data-weight="visual"]');
+  const visualNumber = document.querySelector('[data-weight-input="visual"]');
+  const visualOutput = document.querySelector('[data-output="visual"]');
+
+  assert.equal(visualNumber.value, '50.00', '初始数字输入框应同步默认权重');
+
+  // 直接输入小数比例
+  visualNumber.value = '32.5';
+  visualNumber.dispatchEvent({type: 'input'});
+  assert.equal(visualRange.value, '32.50');
+  assert.equal(visualOutput.textContent, '32.50%');
+  assert.equal(document.getElementById('weightTotal').textContent, '92.50%');
+
+  // 失焦后格式化为两位小数
+  visualNumber.dispatchEvent({type: 'blur'});
+  assert.equal(visualNumber.value, '32.50');
+
+  // 越界输入自动夹逼到 [0, 100]
+  visualNumber.value = '150';
+  visualNumber.dispatchEvent({type: 'input'});
+  assert.equal(visualRange.value, '100.00');
+  assert.equal(visualNumber.value, '100.00');
+  assert.equal(document.getElementById('weightTotal').textContent, '160.00%');
+
+  // 负数夹逼到 0
+  visualNumber.value = '-8';
+  visualNumber.dispatchEvent({type: 'input'});
+  assert.equal(visualRange.value, '0.00');
+  assert.equal(visualNumber.value, '0.00');
+  assert.equal(document.getElementById('weightTotal').textContent, '60.00%');
+
+  // 拖动滑杆反向同步数字输入框
+  visualRange.value = '22.25';
+  visualRange.dispatchEvent({type: 'input'});
+  assert.equal(visualNumber.value, '22.25');
+  assert.equal(document.getElementById('weightTotal').textContent, '82.25%');
+
+  // 清空后失焦归零
+  visualNumber.value = '';
+  visualNumber.dispatchEvent({type: 'input'});
+  assert.equal(visualRange.value, '22.25', '输入过程中的空值不应立即覆盖滑杆');
+  visualNumber.dispatchEvent({type: 'blur'});
+  assert.equal(visualRange.value, '0.00');
+  assert.equal(visualNumber.value, '0.00');
+
+  // 恢复默认权重同步数字输入框
+  document.getElementById('resetWeights').click();
+  await harness.settle();
+  assert.equal(visualNumber.value, '50.00');
+  assert.equal(document.getElementById('weightTotal').textContent, '110.00%');
 });
 
 test('未连接时操作按钮仍可点击并提示先连接', async () => {

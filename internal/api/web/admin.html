@@ -469,7 +469,7 @@
     .weight-list { padding: 8px 21px; }
     .weight-row {
       display: grid;
-      grid-template-columns: 130px minmax(0, 1fr) 57px;
+      grid-template-columns: 130px minmax(0, 1fr) 92px;
       gap: 20px;
       align-items: center;
       min-height: 46px;
@@ -483,6 +483,47 @@
       font-size: 12px;
       text-align: right;
       font-variant-numeric: tabular-nums;
+    }
+    .weight-input-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      min-height: 32px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--surface);
+      transition: border-color .15s ease, box-shadow .15s ease;
+    }
+    .weight-input-wrap:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .weight-number {
+      width: 100%;
+      min-width: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--accent-strong);
+      font-family: var(--mono);
+      font-size: 12px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      outline: none;
+      -moz-appearance: textfield;
+    }
+    .weight-number::-webkit-outer-spin-button,
+    .weight-number::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+    .weight-unit {
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 12px;
+      user-select: none;
     }
     input[type="range"] {
       width: 100%;
@@ -956,7 +997,7 @@
       .field { grid-template-columns: 1fr; gap: 8px; padding: 13px 0; }
       .switch { justify-self: start; }
       .weight-list { padding-top: 4px; padding-bottom: 4px; }
-      .weight-row { grid-template-columns: 105px minmax(0, 1fr) 48px; gap: 10px; }
+      .weight-row { grid-template-columns: 100px minmax(0, 1fr) 84px; gap: 10px; }
       .weight-foot { padding: 13px 16px; }
       .schedule-list { grid-template-columns: 1fr; }
       .schedule-card { padding: 16px; }
@@ -1558,16 +1599,16 @@
           </div>
           <div class="card">
             <div class="weight-list" id="weights">
-              <div class="weight-row"><label for="wVisual">视觉内容</label><input id="wVisual" data-weight="visual" type="range" min="0" max="100" step="0.01" value="50"><output data-output="visual">50%</output></div>
-              <div class="weight-row"><label for="wRhythm">镜头节奏</label><input id="wRhythm" data-weight="rhythm" type="range" min="0" max="100" step="0.01" value="10"><output data-output="rhythm">10%</output></div>
-              <div class="weight-row"><label for="wAudio">音频氛围</label><input id="wAudio" data-weight="audio" type="range" min="0" max="100" step="0.01" value="10"><output data-output="audio">10%</output></div>
-              <div class="weight-row"><label for="wTag">标签</label><input id="wTag" data-weight="tag" type="range" min="0" max="100" step="0.01" value="15"><output data-output="tag">15%</output></div>
-              <div class="weight-row"><label for="wGenre">题材</label><input id="wGenre" data-weight="genre" type="range" min="0" max="100" step="0.01" value="10"><output data-output="genre">10%</output></div>
-              <div class="weight-row"><label for="wCast">演员</label><input id="wCast" data-weight="cast" type="range" min="0" max="100" step="0.01" value="5"><output data-output="cast">5%</output></div>
-              <div class="weight-row"><label for="wSeries">系列 / 工作室</label><input id="wSeries" data-weight="series_studio" type="range" min="0" max="100" step="0.01" value="5"><output data-output="series_studio">5%</output></div>
-              <div class="weight-row"><label for="wQuality">社区评分</label><input id="wQuality" data-weight="quality" type="range" min="0" max="100" step="0.01" value="5"><output data-output="quality">5%</output></div>
-              <div class="weight-row"><label for="wRating">个人星级</label><input id="wRating" data-weight="rating" type="range" min="0" max="100" step="0.01" value="0"><output data-output="rating">0%</output></div>
-              <div class="weight-row"><label for="wFeedback">推荐反馈</label><input id="wFeedback" data-weight="feedback" type="range" min="0" max="100" step="0.01" value="0"><output data-output="feedback">0%</output></div>
+              <div class="weight-row"><label for="wVisual">视觉内容</label><input id="wVisual" data-weight="visual" type="range" min="0" max="100" step="0.01" value="50"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="visual" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="50" aria-label="视觉内容比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wRhythm">镜头节奏</label><input id="wRhythm" data-weight="rhythm" type="range" min="0" max="100" step="0.01" value="10"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="rhythm" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="10" aria-label="镜头节奏比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wAudio">音频氛围</label><input id="wAudio" data-weight="audio" type="range" min="0" max="100" step="0.01" value="10"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="audio" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="10" aria-label="音频氛围比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wTag">标签</label><input id="wTag" data-weight="tag" type="range" min="0" max="100" step="0.01" value="15"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="tag" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="15" aria-label="标签比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wGenre">题材</label><input id="wGenre" data-weight="genre" type="range" min="0" max="100" step="0.01" value="10"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="genre" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="10" aria-label="题材比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wCast">演员</label><input id="wCast" data-weight="cast" type="range" min="0" max="100" step="0.01" value="5"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="cast" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="5" aria-label="演员比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wSeries">系列 / 工作室</label><input id="wSeries" data-weight="series_studio" type="range" min="0" max="100" step="0.01" value="5"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="series_studio" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="5" aria-label="系列 / 工作室比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wQuality">社区评分</label><input id="wQuality" data-weight="quality" type="range" min="0" max="100" step="0.01" value="5"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="quality" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="5" aria-label="社区评分比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wRating">个人星级</label><input id="wRating" data-weight="rating" type="range" min="0" max="100" step="0.01" value="0"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="rating" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="0" aria-label="个人星级比例（百分比）"><span class="weight-unit">%</span></span></div>
+              <div class="weight-row"><label for="wFeedback">推荐反馈</label><input id="wFeedback" data-weight="feedback" type="range" min="0" max="100" step="0.01" value="0"><span class="weight-input-wrap"><input class="weight-number" data-weight-input="feedback" type="number" inputmode="decimal" min="0" max="100" step="0.01" value="0" aria-label="推荐反馈比例（百分比）"><span class="weight-unit">%</span></span></div>
             </div>
             <div class="weight-foot">
               <span class="weight-total">权重合计 <strong id="weightTotal">—</strong></span>
@@ -3349,9 +3390,17 @@
       return true;
     }
 
+    function clampWeightPercent(raw) {
+      const value = Number(raw);
+      if (!Number.isFinite(value)) return 0;
+      return Math.min(100, Math.max(0, value));
+    }
+
     function updateWeightOutput(key) {
       const input = document.querySelector(`[data-weight="${key}"]`);
+      const numberInput = document.querySelector(`[data-weight-input="${key}"]`);
       const output = document.querySelector(`[data-output="${key}"]`);
+      if (input && numberInput) numberInput.value = input.value;
       if (input && output) output.textContent = input.value + "%";
     }
 
@@ -5045,6 +5094,34 @@
         updateWeightOutput(input.dataset.weight);
         updateWeightTotal();
       });
+    }
+    for (const numberInput of document.querySelectorAll("[data-weight-input]")) {
+      const key = numberInput.dataset.weightInput;
+      const syncFromNumber = (format) => {
+        const range = document.querySelector(`[data-weight="${key}"]`);
+        const output = document.querySelector(`[data-output="${key}"]`);
+        if (!range) return;
+        const raw = String(numberInput.value ?? "").trim();
+        if (raw === "") {
+          if (!format) return;
+          range.value = "0.00";
+          numberInput.value = "0.00";
+          if (output) output.textContent = "0.00%";
+          updateWeightTotal();
+          return;
+        }
+        const clamped = clampWeightPercent(raw);
+        const formatted = clamped.toFixed(2);
+        range.value = formatted;
+        if (format || Number(raw) !== clamped) {
+          numberInput.value = formatted;
+        }
+        if (output) output.textContent = formatted + "%";
+        updateWeightTotal();
+      };
+      numberInput.addEventListener("input", () => syncFromNumber(false));
+      numberInput.addEventListener("change", () => syncFromNumber(true));
+      numberInput.addEventListener("blur", () => syncFromNumber(true));
     }
     for (const block of document.querySelectorAll("[data-schedule]")) {
       block.querySelector("[data-schedule-mode]").addEventListener("change", () => updateScheduleMode(block));
