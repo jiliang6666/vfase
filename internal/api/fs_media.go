@@ -850,6 +850,9 @@ func (s *Server) handleFSCleanupBatch(w http.ResponseWriter, req fsCleanupReques
 			if walkErr != nil || walkPath == baseSlash {
 				return nil
 			}
+			if d.IsDir() && isBatchCleanupSystemDir(d.Name()) {
+				return fs.SkipDir
+			}
 			full := fsJoinRoot(rootPath, walkPath)
 			if s.fsPathProtected(rootPath, full) || isProtectedPath(full, protected, false) {
 				if d.IsDir() {
@@ -889,6 +892,9 @@ func (s *Server) handleFSCleanupBatch(w http.ResponseWriter, req fsCleanupReques
 		_ = fs.WalkDir(root.FS(), baseSlash, func(walkPath string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil || walkPath == baseSlash || !d.IsDir() {
 				return nil
+			}
+			if isBatchCleanupSystemDir(d.Name()) {
+				return fs.SkipDir
 			}
 			full := fsJoinRoot(rootPath, walkPath)
 			if s.fsPathProtected(rootPath, full) || isProtectedPath(full, protected, false) {
@@ -937,4 +943,8 @@ func (s *Server) handleFSCleanupBatch(w http.ResponseWriter, req fsCleanupReques
 		"folders_removed": foldersRemoved,
 		"removed_paths":   removedPaths,
 	})
+}
+
+func isBatchCleanupSystemDir(name string) bool {
+	return name == "@eaDir" || name == "#recycle"
 }

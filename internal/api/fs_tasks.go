@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -19,7 +20,10 @@ const (
 	fsProgressEmitGap = 250 * time.Millisecond
 )
 
-var fsForceCrossVolumeForTest bool
+var (
+	fsForceCrossVolumeForTest bool
+	fsMoveEntryFunc           = maintenanceMoveEntry
+)
 
 // FSTask 描述一次异步文件操作（如移动/跨卷拷贝）的进度与终态。
 type FSTask struct {
@@ -336,7 +340,10 @@ func (s *Server) execFSMoveTask(ctx context.Context, taskID, srcRootPath, srcRel
 
 	crossVolume := dstDev != srcStamp.Device || fsForceCrossVolumeForTest
 	if !crossVolume {
-		return maintenanceMoveEntry(srcRoot, srcRel, dstRoot, dstRel)
+		err := fsMoveEntryFunc(srcRoot, srcRel, dstRoot, dstRel)
+		if err == nil || !errors.Is(err, syscall.EXDEV) {
+			return err
+		}
 	}
 	s.fsTasks.update(taskID, func(t *FSTask) { t.CrossVolume = true })
 	if srcInfo.IsDir() {

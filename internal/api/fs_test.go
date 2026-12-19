@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1447,3 +1448,105 @@ func TestFSUploadStreamAndGuards(t *testing.T) {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestFSMoveEXDEVFallbackAndBatchSystemDirSkip(t *testing.T) {
+	env := newTestEnv(t)
+	dlRoot := filepath.Join(t.TempDir(), "download")
+	outRoot := filepath.Join(t.TempDir(), "japan")
+	_ = os.MkdirAll(dlRoot, 0o755)
+	_ = os.MkdirAll(outRoot, 0o755)
+	for id, p := range map[string]string{"dl": dlRoot, "out": outRoot} {
+		b, _ := json.Marshal(map[string]string{"name": id, "path": p})
+		resp, res := doRequest(t, http.MethodPut, env.server.URL+"/api/v1/fs/workspace-roots/"+id, "admin-token", string(b))
+		if resp.StatusCode != http.StatusOK || res.Code != CodeOK {
+			t.Fatalf("register workspace root %s failed: st=%d code=%d", id, resp.StatusCode, res.Code)
+		}
+	}
+
+	// Simulate same-st_dev Docker bind mounts where renameat returns syscall.EXDEV.
+	origMove := fsMoveEntryFunc
+	fsMoveEntryFunc = func(*os.Root, string, *os.Root, string) error {
+		return &os.LinkError{Op: "rename", Old: "src", New: "dst", Err: syscall.EXDEV}
+	}
+	defer func() { fsMoveEntryFunc = origMove }()
+
+	// 1. File move falls back to crossVolumeMoveFile and removes source
+	srcDir := filepath.Join(dlRoot, "BBTU-123")
+	_ = os.MkdirAll(srcDir, 0o755)
+	fSrc := filepath.Join(srcDir, "BBTU-123.mp4")
+	fDst := filepath.Join(outRoot, "ActorA", "BBTU-123", "BBTU-123.mp4")
+	payload := bytes.Repeat([]byte("M"), 32*1024)
+	if err := os.WriteFile(fSrc, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]any{"source": fSrc, "destination": fDst, "overwrite": false})
+	_, res := doRequest(t, http.MethodPost, env.server.URL+"/api/v1/fs/move", "admin-token", string(body))
+	if res.Code != CodeOK {
+		t.Fatalf("move file start code=%d msg=%s", res.Code, res.Message)
+	}
+	raw, _ := json.Marshal(res.Data)
+	var tp struct {
+		Task FSTask `json:"task"`
+	}
+	_ = json.Unmarshal(raw, &tp)
+	done := waitFSTask(t, env.server.URL, "admin-token", tp.Task.ID)
+	if done.State != "succeeded" || !done.CrossVolume || done.BytesCopied != int64(len(payload)) {
+		t.Fatalf("EXDEV file fallback task = %+v", done)
+	}
+	if _, err := os.Stat(fSrc); !os.IsNotExist(err) {
+		t.Fatalf("source file should be removed after EXDEV fallback move, err=%v", err)
+	}
+	gotBytes, err := os.ReadFile(fDst)
+	if err != nil || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("destination file mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+
+	// 2. Directory move falls back to crossVolumeMoveDir
+	dSrc := filepath.Join(dlRoot, "extra-dir")
+	dDst := filepath.Join(outRoot, "extra-dir-moved")
+	_ = os.MkdirAll(filepath.Join(dSrc, "nested"), 0o755)
+	_ = os.WriteFile(filepath.Join(dSrc, "nested", "note.txt"), []byte("ok"), 0o644)
+	dBody, _ := json.Marshal(map[string]any{"source": dSrc, "destination": dDst, "overwrite": false})
+	_, dRes := doRequest(t, http.MethodPost, env.server.URL+"/api/v1/fs/move", "admin-token", string(dBody))
+	rawD, _ := json.Marshal(dRes.Data)
+	_ = json.Unmarshal(rawD, &tp)
+	doneD := waitFSTask(t, env.server.URL, "admin-token", tp.Task.ID)
+	if doneD.State != "succeeded" || !doneD.CrossVolume {
+		t.Fatalf("EXDEV dir fallback task = %+v", doneD)
+	}
+	if _, err := os.Stat(dSrc); !os.IsNotExist(err) {
+		t.Fatalf("source dir should be removed after EXDEV fallback move")
+	}
+
+	// 3. batch_cleanup removes ad small video + residual source dir while preserving @eaDir and #recycle
+	adVideo := filepath.Join(srcDir, "ad.mp4")
+	_ = os.WriteFile(adVideo, bytes.Repeat([]byte("A"), 1024), 0o644)
+	eaDir := filepath.Join(dlRoot, "@eaDir")
+	recycleDir := filepath.Join(dlRoot, "#recycle")
+	_ = os.MkdirAll(eaDir, 0o755)
+	_ = os.MkdirAll(recycleDir, 0o755)
+	_ = os.WriteFile(filepath.Join(eaDir, "meta.mp4"), []byte("syno"), 0o644)
+	_ = os.WriteFile(filepath.Join(recycleDir, "old.mp4"), []byte("rec"), 0o644)
+
+	batchBody, _ := json.Marshal(fsCleanupRequest{
+		Action:             "batch_cleanup",
+		MovieFolder:        dlRoot,
+		Extensions:         []string{".mp4"},
+		IgnoreFileSizeMB:   100,
+		DeleteSourceSwitch: true,
+		DeleteSourceSizeMB: 100,
+	})
+	_, batchRes := doRequest(t, http.MethodPost, env.server.URL+"/api/v1/fs/cleanup", "admin-token", string(batchBody))
+	if batchRes.Code != CodeOK {
+		t.Fatalf("batch_cleanup failed: %+v", batchRes)
+	}
+	if _, err := os.Stat(srcDir); !os.IsNotExist(err) {
+		t.Fatalf("residual source dir with small ad video should be deleted")
+	}
+	if _, err := os.Stat(filepath.Join(eaDir, "meta.mp4")); err != nil {
+		t.Fatalf("@eaDir must be preserved during batch_cleanup: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(recycleDir, "old.mp4")); err != nil {
+		t.Fatalf("#recycle must be preserved during batch_cleanup: %v", err)
+	}
+}
