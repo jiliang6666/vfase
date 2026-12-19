@@ -80,6 +80,7 @@
 | GET | `/api/v1/people/{id}/images/{type}` | 原图与 `maxWidth`/`maxHeight` 降采样、`304` | 无图片/人物不存在 404、非法尺寸 `1001`/`1002` |
 | POST | `/api/v1/search/by-image` | JSON Base64 与 raw `image/*` 搜片、多库过滤、越界处理 | 坏图 `1001`、超限 `1002`/`1005`、错误类型 `1004` |
 | POST | `/api/v1/items/{id}/prewarm` | 空体与 JSON 参数预热、返回偏移与缩略图状态 | 不存在 `1600`、未知字段 `1003` |
+| GET | `/api/v1/items/{id}/keyframes` | 返回关键帧毫秒数组或 non-MP4 `unavailable` | 不存在 `1600` |
 | GET | `/api/v1/genres`、`tags`、`studios`、`years` | 取值与计数 | 无索引 500 `1900` |
 | GET | `/api/v1/changes` | `after_revision` 精确增量、`since` 兼容 | 非法游标 `1001` |
 | GET | `/api/v1/incomplete` | 缺失字段清单 | 非法 limit `1001` |

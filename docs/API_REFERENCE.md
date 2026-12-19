@@ -79,7 +79,8 @@
 | `GET /api/v1/discovery` | read | 跨库去重四行发现推荐（daily/diverse/rewatch/gems） |
 | `GET /api/v1/search` | read | 跨库全局搜索（按匹配度排序的影片与人物及库内片数） |
 | `POST /api/v1/search/by-image` | read | 零模型以图搜片（视觉向量 + pHash） |
-| `POST /api/v1/items/{id}/prewarm` | read | 播放偏移与封面缩略图预热 |
+| `POST /api/v1/items/{id}/prewarm` | read | 播放偏移、virtual faststart 与封面缩略图预热 |
+| `GET /api/v1/items/{id}/keyframes` | read | 获取 MP4 关键帧时间戳表（毫秒） |
 | `POST /api/v1/audit/metadata` | read | 元数据完整度与标签清洗规则单次服务端体检 |
 | `POST /api/v1/items/tags/normalize` | write Bearer | 按别名与屏蔽词规则批量预览或原子写回标签 |
 | `POST /api/v1/items/batch-delete` | write Bearer | 批量删除影片/分集及媒体文件并返回逐项明细 |

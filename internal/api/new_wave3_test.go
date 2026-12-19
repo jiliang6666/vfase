@@ -279,3 +279,73 @@ func TestMetricsEndpointAndUserDataChangedSSE(t *testing.T) {
 		t.Fatalf("unexpected metrics payload: %+v", metrics)
 	}
 }
+
+func TestKeyframesEndpointAndVirtualFaststart(t *testing.T) {
+	env := newTestEnv(t)
+	env.scan(t)
+
+	snapshot, err := env.store.LoadSnapshot(context.Background())
+	if err != nil || len(snapshot.Items) == 0 {
+		t.Fatalf("load snapshot items: %d, err=%v", len(snapshot.Items), err)
+	}
+	item := snapshot.Items[0]
+
+	// Missing item returns 404 / 1600.
+	resp, body := doRequest(t, http.MethodGet, env.server.URL+"/api/v1/items/missing/keyframes", "read-token", "")
+	if resp.StatusCode != http.StatusNotFound || body.Code != CodeMediaNotFound {
+		t.Fatalf("missing keyframes = %d/%d", resp.StatusCode, body.Code)
+	}
+
+	// Non-MP4 fixture cleanly returns source=unavailable with empty array.
+	resp, body = doRequest(t, http.MethodGet, env.server.URL+"/api/v1/items/"+item.ID+"/keyframes", "read-token", "")
+	if resp.StatusCode != http.StatusOK || body.Code != CodeOK {
+		t.Fatalf("GET /keyframes = %d/%d", resp.StatusCode, body.Code)
+	}
+	var kfResp struct {
+		Count  int    `json:"count"`
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(body.Data, &kfResp); err != nil {
+		t.Fatal(err)
+	}
+	if kfResp.Source == "" {
+		t.Fatal("expected non-empty keyframe source")
+	}
+
+	// Synthetic trailing-moov MP4 served via mediaContent gets virtual faststart reordering.
+	mp4Box := func(typ string, bodyBytes []byte) []byte {
+		sz := 8 + len(bodyBytes)
+		out := make([]byte, 8+len(bodyBytes))
+		out[0], out[1], out[2], out[3] = byte(sz>>24), byte(sz>>16), byte(sz>>8), byte(sz)
+		copy(out[4:8], typ)
+		copy(out[8:], bodyBytes)
+		return out
+	}
+	ftyp := mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom"))
+	mdat := mp4Box("mdat", []byte("0123456789abcdef"))
+	stsd := mp4Box("stsd", make([]byte, 8))
+	stbl := mp4Box("stbl", stsd)
+	moov := mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("minf", stbl))))
+	raw := append(append(append([]byte{}, ftyp...), mdat...), moov...)
+	mp4Path := filepath.Join(env.root, "trail.mp4")
+	if err := os.WriteFile(mp4Path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(mp4Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, _ := f.Stat()
+	reader, patched := mediaContent(f, mp4Path, info)
+	if !patched {
+		t.Fatal("expected trailing moov MP4 to use virtual faststart reader")
+	}
+	head := make([]byte, len(ftyp)+4+4)
+	if _, err := reader.Read(head); err != nil {
+		t.Fatal(err)
+	}
+	if string(head[len(ftyp)+4:len(ftyp)+8]) != "moov" {
+		t.Fatalf("second box type = %q, want moov after virtual faststart", head[len(ftyp)+4:len(ftyp)+8])
+	}
+}

@@ -25,8 +25,8 @@ func buildMP4Box(typ string, children ...[]byte) []byte {
 	return out
 }
 
-// buildHEVCMP4 组装一个带 hev1 视频样本条目的最小 MP4，moov 在尾部。
-func buildHEVCMP4() []byte {
+// buildHEVCMP4WithOrder 组装一个带 hev1 视频样本条目的最小 MP4。
+func buildHEVCMP4WithOrder(moovFirst bool) []byte {
 	hvcCBody := make([]byte, 23)
 	hvcCBody[0] = 1
 	hvcCBody[21] = 15
@@ -63,9 +63,19 @@ func buildHEVCMP4() []byte {
 	mdat := buildMP4Box("mdat", bytes.Repeat([]byte{0xAB}, 64))
 
 	out := append([]byte{}, ftyp...)
-	out = append(out, mdat...)
-	out = append(out, moov...)
+	if moovFirst {
+		out = append(out, moov...)
+		out = append(out, mdat...)
+	} else {
+		out = append(out, mdat...)
+		out = append(out, moov...)
+	}
 	return out
+}
+
+// buildHEVCMP4 组装一个带 hev1 视频样本条目的最小 MP4（moov 已在文件头）。
+func buildHEVCMP4() []byte {
+	return buildHEVCMP4WithOrder(true)
 }
 
 // hev1Offset 返回测试样本里 hev1 fourcc 的偏移。
@@ -79,27 +89,50 @@ func hev1Offset(t *testing.T, data []byte) int {
 }
 
 func TestServeMediaFileRewritesHEV1ToHVC1(t *testing.T) {
-	data := buildHEVCMP4()
-	offset := hev1Offset(t, data)
-	path := filepath.Join(t.TempDir(), "video.mp4")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name      string
+		moovFirst bool
+	}{
+		{name: "moov-at-head-inplace", moovFirst: true},
+		{name: "moov-at-tail-virtual-faststart", moovFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := buildHEVCMP4WithOrder(tc.moovFirst)
+			path := filepath.Join(t.TempDir(), "video.mp4")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
 
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/video.mp4", nil)
-	if !serveMediaFile(recorder, request, path) {
-		t.Fatal("serveMediaFile returned false")
-	}
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d", recorder.Code)
-	}
-	body := recorder.Body.Bytes()
-	if len(body) != len(data) {
-		t.Fatalf("length = %d, want %d", len(body), len(data))
-	}
-	if got := string(body[offset : offset+4]); got != "hvc1" {
-		t.Fatalf("fourcc = %q, want hvc1", got)
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/video.mp4", nil)
+			if !serveMediaFile(recorder, request, path) {
+				t.Fatal("serveMediaFile returned false")
+			}
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d", recorder.Code)
+			}
+			body := recorder.Body.Bytes()
+			if len(body) != len(data) {
+				t.Fatalf("length = %d, want %d", len(body), len(data))
+			}
+			if bytes.Contains(body, []byte("hev1")) {
+				t.Fatalf("hev1 should be rewritten to hvc1")
+			}
+			idx := bytes.Index(body, []byte("hvc1"))
+			if idx < 0 {
+				t.Fatalf("hvc1 not found in response")
+			}
+			if tc.moovFirst {
+				if orig := hev1Offset(t, data); idx != orig {
+					t.Fatalf("inplace hvc1 offset = %d, want %d", idx, orig)
+				}
+			} else {
+				// Virtual faststart moves moov before mdat (72 bytes), placing hvc1 right after ftyp.
+				if moovIdx := bytes.Index(body, []byte("moov")); moovIdx < 0 || bytes.Index(body, []byte("mdat")) < moovIdx {
+					t.Fatalf("expected virtual faststart moov before mdat")
+				}
+			}
+		})
 	}
 }
 

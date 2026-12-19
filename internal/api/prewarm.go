@@ -78,14 +78,22 @@ func (s *Server) handleItemPrewarm(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mp4Offsets := 0
+	faststartReady := false
+	keyframeCount := 0
 	if mp4fix.IsPatchablePath(source.Path) {
 		if file, err := os.Open(source.Path); err == nil {
 			if info, statErr := file.Stat(); statErr == nil && !info.IsDir() {
+				if plan, fsErr := faststartCache.Locate(file, source.Path, info.Size(), info.ModTime()); fsErr == nil && plan != nil {
+					faststartReady = true
+				}
 				if offsets, locErr := hev1PatchCache.Locate(file, source.Path, info.Size(), info.ModTime()); locErr == nil {
 					mp4Offsets = len(offsets)
 				}
 			}
 			_ = file.Close()
+		}
+		if kfs, _ := mediaKeyframeCache.load(source.Path); len(kfs) > 0 {
+			keyframeCount = len(kfs)
 		}
 	}
 
@@ -116,6 +124,8 @@ func (s *Server) handleItemPrewarm(w http.ResponseWriter, r *http.Request) {
 		"item_id":             item.ID,
 		"media_source_id":     source.ID,
 		"mp4_patched_offsets": mp4Offsets,
+		"faststart_ready":     faststartReady,
+		"keyframe_count":      keyframeCount,
 		"thumbnail_warmed":    thumbnailWarmed,
 		"elapsed_ms":          time.Since(started).Milliseconds(),
 	})

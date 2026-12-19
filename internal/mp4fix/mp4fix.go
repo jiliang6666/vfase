@@ -143,10 +143,18 @@ func (r *reader) readAt(offset int64, length int64) ([]byte, error) {
 
 // fill 重新填充读取窗口并取出目标区间。
 func (r *reader) fill(offset int64, length int64) ([]byte, error) {
-	window := int64(readWindowSize)
-	if length > window {
-		window = length
+	if length > int64(readWindowSize) {
+		out := make([]byte, length)
+		n, err := readFullAt(r.file, out, offset)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("mp4fix: read at %d: %w", offset, err)
+		}
+		if int64(n) < length {
+			return nil, fmt.Errorf("mp4fix: short read at %d: got %d want %d", offset, n, length)
+		}
+		return out, nil
 	}
+	window := int64(readWindowSize)
 	if avail := r.size - offset; avail < window {
 		window = avail
 	}

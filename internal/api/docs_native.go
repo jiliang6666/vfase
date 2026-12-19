@@ -790,13 +790,20 @@ func nativeAPIDetails() map[string]apiDocDetail {
 			nativeDocError(CodeInvalidParam, "缩放尺寸不是整数。"),
 			nativeDocError(CodeOutOfRange, "缩放尺寸为负数或超过 8192。")),
 	}
-	setBody("POST", "/api/v1/items/{id}/prewarm", "预热条目主媒体源的 MP4 moov hvc1 偏移缓存与 480px 主图缩略图，减少详情打开与首帧起播等待。",
-		`{"item_id":"<item-id>","media_source_id":"<source-id>","mp4_patched_offsets":2,"thumbnail_warmed":true,"elapsed_ms":4}`,
+	setBody("POST", "/api/v1/items/{id}/prewarm", "预热条目主媒体源的 MP4 虚拟 faststart/hvc1 偏移、关键帧索引与 480px 主图缩略图，减少详情打开与首帧起播等待。",
+		`{"item_id":"<item-id>","media_source_id":"<source-id>","mp4_patched_offsets":2,"faststart_ready":true,"keyframe_count":2160,"thumbnail_warmed":true,"elapsed_ms":4}`,
 		`{"warm_thumbnail":true}`, false,
 		id,
 		body("media_source_id", "string", "指定媒体源 ID；省略时选择条目的主媒体源。", false),
 		body("warm_thumbnail", "boolean", "是否同时预生成 480px Primary 缩略图，默认 true。", false))
 	addErrors("POST", "/api/v1/items/{id}/prewarm",
+		nativeDocError(CodeMediaNotFound, "条目不存在。"),
+		nativeDocError(CodeMediaSourceMissing, "指定媒体源不存在。"),
+		nativeDocError(CodeNoPlayableSource, "条目没有可播放的媒体源。"))
+	set("GET", "/api/v1/items/{id}/keyframes", "返回条目主媒体源的 MP4 关键帧时间戳列表（毫秒，基于 stts/stss 解析并内存缓存），供客户端把拖动缩略图与播放器 Seek 对齐到同一关键帧。",
+		`{"item_id":"<item-id>","media_source_id":"<source-id>","keyframes_ms":[0,3840],"count":2,"source":"mp4_stss"}`,
+		id, query("media_source_id", "string", "指定媒体源 ID；省略时选择条目的主媒体源。"))
+	addErrors("GET", "/api/v1/items/{id}/keyframes",
 		nativeDocError(CodeMediaNotFound, "条目不存在。"),
 		nativeDocError(CodeMediaSourceMissing, "指定媒体源不存在。"),
 		nativeDocError(CodeNoPlayableSource, "条目没有可播放的媒体源。"))

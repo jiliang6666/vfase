@@ -83,13 +83,16 @@ func (s *Server) resolveItemMediaSource(itemID, sourceID string) (model.Item, mo
 	return item, model.MediaSource{}, CodeMediaSourceMissing
 }
 
-// hev1PatchCache 缓存 MP4 文件里 hev1 fourcc 的位置。
-// moov 动辄十几 MB，每次请求都重新解析不可接受。
-var hev1PatchCache = mp4fix.NewCache()
+// hev1PatchCache 缓存 MP4 文件里 hev1 fourcc 的位置，
+// faststartCache 缓存 moov 在尾部的 MP4 重排头部前缀（零落盘、限额 128MB）。
+var (
+	hev1PatchCache = mp4fix.NewCache()
+	faststartCache = mp4fix.NewFaststartCache()
+)
 
 // mediaETagVersion 是改写表示形式的版本号。
 // 改写规则变化时必须递增，否则客户端会复用旧表示形式的缓存。
-const mediaETagVersion = "mp4fix-1"
+const mediaETagVersion = "mp4fix-2"
 
 func serveMediaFile(w http.ResponseWriter, r *http.Request, path string) bool {
 	if path == "" {
@@ -126,12 +129,14 @@ func mediaETag(info os.FileInfo) string {
 
 // mediaContent 返回媒体读取器，以及该响应是否经过改写。
 //
-// HEVC 的 MP4 会把 stsd 里的 hev1 就地改写成 hvc1：
-// AVFoundation 只认 hvc1，遇到 hev1 会直接报 AVErrorNoSourceTrack(-11869)，
-// 导致拖动进度条时完全取不到预览图。改写是等长替换，原始文件不受影响。
+// 优先检查 moov 位于文件尾部的 MP4 并进行内存虚拟 faststart 重排（顺带把 hev1 改写为 hvc1）；
+// 若 moov 已在文件头，再退回 hev1 原地等长改写。原始文件保持只读不动。
 func mediaContent(file *os.File, path string, info os.FileInfo) (io.ReadSeeker, bool) {
 	if !mp4fix.IsPatchablePath(path) {
 		return file, false
+	}
+	if plan, err := faststartCache.Locate(file, path, info.Size(), info.ModTime()); err == nil && plan != nil {
+		return mp4fix.NewFaststartReader(file, plan), true
 	}
 	offsets, err := hev1PatchCache.Locate(file, path, info.Size(), info.ModTime())
 	if err != nil || len(offsets) == 0 {

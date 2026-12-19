@@ -600,6 +600,7 @@ func (s *Server) Handler() http.Handler {
 	// 原生播放协商、直放流、HLS Remux/转码、字幕与转码管理。
 	s.route(mux, "POST /api/v1/items/{id}/playback", s.require(accessRead, s.handleNativePlayback))
 	s.route(mux, "POST /api/v1/items/{id}/prewarm", s.require(accessRead, s.handleItemPrewarm))
+	s.route(mux, "GET /api/v1/items/{id}/keyframes", s.require(accessRead, s.handleItemKeyframes))
 	s.route(mux, "GET /api/v1/items/{id}/stream", s.require(accessRead, s.handleNativeStream))
 	s.route(mux, "GET /api/v1/items/{id}/master.m3u8", s.require(accessRead, s.handleNativeMasterPlaylist))
 	s.route(mux, "GET /api/v1/items/{id}/hls/{sessionId}/{file}", s.require(accessRead, s.handleNativeHLSFile))

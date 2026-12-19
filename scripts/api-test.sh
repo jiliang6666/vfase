@@ -3436,6 +3436,14 @@ request POST /api/v1/items/missing-item/prewarm "$READ" ""
 expect_status 404 "prewarm missing item"
 expect_code 1600 "prewarm missing item"
 
+request GET "/api/v1/items/$WAVE3_ITEM_ID/keyframes" "$READ"
+expect_status 200 "item keyframes"
+expect_code 0 "item keyframes"
+expect_contains '"keyframes_ms":' "item keyframes array"
+request GET /api/v1/items/missing-item/keyframes "$READ"
+expect_status 404 "item keyframes missing"
+expect_code 1600 "item keyframes missing"
+
 BY_IMG_FILE="$TMP/wave3-live/WV-001/poster.png"
 BY_IMG_CT="image/png"
 if [ -s "$TMP/thumb.jpg" ]; then
